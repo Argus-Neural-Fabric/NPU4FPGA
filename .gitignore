@@ -1,0 +1,16 @@
+/build/
+/runtime/models/
+/bitstreams/
+__pycache__/
+.venv/
+*.exe
+*.onnx
+*.so
+*.bit
+*.hwh
+*.dcp
+*.jou
+*.log
+.Xil/
+xsim.dir/
+.codegraph/
