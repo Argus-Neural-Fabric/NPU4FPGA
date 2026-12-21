@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="714" viewBox="0 0 1800 714" role="img" aria-labelledby="title desc">
+<title id="title">KV260 ANF hardware architecture</title><desc id="desc">HP0 feeds the instruction ring and data bridge. ANF-ISA v1 dispatches loads, stores, convolution and vector work through four queues. Each activation bank contains four dual-port subbanks. A four-pixel fetcher feeds the dual-MAC array. Both DDR bars refer to the same memory.</desc>
+<defs><marker id="control" orient="auto-start-reverse" viewBox="0 0 10 10" markerWidth="3.3" markerHeight="3.3" refX="9.6" refY="5"><path fill="#8034bd" d="M0 0L10 5L0 10Z"/></marker></defs>
+<defs><marker id="read" orient="auto-start-reverse" viewBox="0 0 10 10" markerWidth="3.3" markerHeight="3.3" refX="9.6" refY="5"><path fill="#008556" d="M0 0L10 5L0 10Z"/></marker></defs>
+<defs><marker id="write" orient="auto-start-reverse" viewBox="0 0 10 10" markerWidth="3.3" markerHeight="3.3" refX="9.6" refY="5"><path fill="#cd480b" d="M0 0L10 5L0 10Z"/></marker></defs>
+<defs><marker id="local" orient="auto-start-reverse" viewBox="0 0 10 10" markerWidth="3.3" markerHeight="3.3" refX="9.6" refY="5"><path fill="#125db8" d="M0 0L10 5L0 10Z"/></marker></defs>
+<rect width="1800" height="714" fill="white"/>
+<g font-family="Arial, Helvetica, sans-serif" font-size="23" fill="#080808" text-anchor="middle">
+<rect x="24" y="21" width="1752" height="48" fill="#ccc" stroke="#111" stroke-width="2"/>
+<text x="900" y="53" font-size="26" text-anchor="middle">DDR4</text>
+<rect x="24" y="645" width="1752" height="48" fill="#ccc" stroke="#111" stroke-width="2"/>
+<text x="900" y="677" font-size="26" text-anchor="middle">DDR4</text>
+<text x="1776" y="96" font-size="23" text-anchor="end">v1.0.0  ·  250 MHz</text>
+<rect x="24" y="106" width="352" height="508" fill="white" stroke="#111" stroke-width="2"/>
+<text x="39" y="600" font-size="25" text-anchor="start">Instruction Frontend</text>
+<rect x="412" y="106" width="330" height="508" fill="white" stroke="#111" stroke-width="2"/>
+<text x="427" y="600" font-size="25" text-anchor="start">AXI Data Movers</text>
+<rect x="778" y="106" width="384" height="508" fill="white" stroke="#111" stroke-width="2"/>
+<text x="793" y="600" font-size="25" text-anchor="start">On-Chip Memory · 48 URAM</text>
+<rect x="1198" y="106" width="578" height="508" fill="white" stroke="#111" stroke-width="2"/>
+<text x="1213" y="600" font-size="25" text-anchor="start">DNN Compute Core</text>
+<rect x="44" y="127" width="312" height="54" fill="#f6ceca" stroke="#be4640" stroke-width="2"/>
+<text x="200" y="162" font-size="23" text-anchor="middle">AXI4-Lite Registers</text>
+<rect x="44" y="231" width="312" height="60" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<text x="200" y="269" font-size="21" text-anchor="middle">Instruction Ring · 512 × 256 b</text>
+<rect x="82" y="344" width="236" height="56" fill="#e2d6e9" stroke="#9665ac" stroke-width="2"/>
+<text x="200" y="380" font-size="23" text-anchor="middle">ANF-ISA Decode</text>
+<rect x="44" y="437" width="312" height="96" fill="#f6ceca" stroke="#be4640" stroke-width="2"/>
+<text x="200" y="468">DAE Scheduler</text>
+<g font-size="18" font-weight="bold" fill="#76302c">
+<rect x="56" y="480" width="288" height="40" fill="#fff5f4" stroke="#be4640" stroke-width="1.5"/>
+<path d="M121 480V520 M186 480V520 M276 480V520" stroke="#be4640" stroke-width="1.5"/>
+<text x="88" y="507">LD</text><text x="154" y="507">ST</text>
+<text x="231" y="507">CONV</text><text x="310" y="507">VEC</text>
+</g>
+<path d="M200 291V344" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<path d="M200 400V437" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<path d="M200 181V231" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<rect x="432" y="127" width="290" height="49" fill="#ffe7c8" stroke="#da8c00" stroke-width="2"/>
+<text x="577" y="159.5" font-size="23" text-anchor="middle">HP0 Read · Dual ID</text>
+<rect x="432" y="218" width="290" height="54" fill="#e2d6e9" stroke="#9665ac" stroke-width="2"/>
+<text x="577" y="253" font-size="23" text-anchor="middle">NHWC16 Read Bridge</text>
+<rect x="432" y="314" width="290" height="54" fill="#f6ceca" stroke="#be4640" stroke-width="2"/>
+<text x="577" y="349" font-size="23" text-anchor="middle">DMA Control</text>
+<rect x="432" y="410" width="290" height="49" fill="#e2d6e9" stroke="#9665ac" stroke-width="2"/>
+<text x="577" y="442.5" font-size="23" text-anchor="middle">NHWC16 Write Bridge</text>
+<rect x="432" y="501" width="290" height="42" fill="#ffe7c8" stroke="#da8c00" stroke-width="2"/>
+<text x="577" y="530" font-size="23" text-anchor="middle">HP1 Write DMA</text>
+<path d="M577 69V127" stroke="#008556" stroke-width="2.9" fill="none" marker-end="url(#read)"/>
+<path d="M577 176V218" stroke="#008556" stroke-width="2.9" fill="none" marker-end="url(#read)"/>
+<path d="M432 151H394V261H356" stroke="#008556" stroke-width="2.9" fill="none" marker-end="url(#read)"/>
+<path d="M356 482H393V341H432" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<path d="M577 314V272" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<path d="M577 368V410" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+<path d="M577 459V501" stroke="#cd480b" stroke-width="2.9" fill="none" marker-end="url(#write)"/>
+<path d="M675 543V645" stroke="#cd480b" stroke-width="2.9" fill="none" marker-end="url(#write)"/>
+<rect x="798" y="127" width="344" height="76" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<text x="970" y="173" font-size="23" text-anchor="middle">Weight URAM · 512 KiB</text>
+<rect x="798" y="272" width="344" height="66" fill="#e2d6e9" stroke="#9665ac" stroke-width="2"/>
+<text x="970" y="313" font-size="23" text-anchor="middle">ACT Bank Arbitration</text>
+<rect x="798" y="411" width="164" height="104" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<text x="880" y="449" font-size="23" text-anchor="middle">ACT Bank 0</text>
+<rect x="809" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="846" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="883" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="920" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<path d="M880 338V411" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)" marker-start="url(#local)"/>
+<rect x="978" y="411" width="164" height="104" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<text x="1060" y="449" font-size="23" text-anchor="middle">ACT Bank 1</text>
+<rect x="989" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="1026" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="1063" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<rect x="1100" y="466" width="31" height="35" fill="#d6e9d5" stroke="#6eaf4b" stroke-width="2"/>
+<path d="M1060 338V411" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)" marker-start="url(#local)"/>
+<path d="M722 231H760V165H798" stroke="#008556" stroke-width="2.9" fill="none" marker-end="url(#read)"/>
+<path d="M722 258H750V291H798" stroke="#008556" stroke-width="2.9" fill="none" marker-end="url(#read)"/>
+<path d="M798 321H760V435H722" stroke="#cd480b" stroke-width="2.9" fill="none" marker-end="url(#write)"/>
+<g id="systolic-array"><rect x="1218" y="127" width="336" height="184" fill="#dae8fc" stroke="#3f6fae" stroke-width="2.6"/>
+<text x="1386" y="161" font-size="25" font-weight="bold" fill="#163d70">4 × 16 × 16 Systolic Array</text>
+<defs><marker id="flow" orient="auto" refX="5.9" refY="3" markerWidth="4" markerHeight="4" viewBox="0 0 6 6"><path d="M0 0L6 3L0 6Z" fill="#125db8"/></marker>
+<g id="mesh">
+<rect x="0" y="0" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M13 6.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M6.5 13v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="0" y="27" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M13 33.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M6.5 40v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="0" y="54" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M13 60.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M6.5 67v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="0" y="81" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M13 87.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="23" y="0" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M36 6.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M29.5 13v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="23" y="27" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M36 33.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M29.5 40v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="23" y="54" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M36 60.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<path d="M29.5 67v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="23" y="81" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M36 87.5h9" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="46" y="0" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M52.5 13v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="46" y="27" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M52.5 40v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="46" y="54" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+<path d="M52.5 67v13" stroke="#125db8" stroke-width="1.5" marker-end="url(#flow)"/>
+<rect x="46" y="81" width="13" height="13" fill="#f8fbff" stroke="#315b8e" stroke-width="1.6"/>
+</g></defs>
+<use href="#mesh" x="1237" y="190"/>
+<use href="#mesh" x="1317" y="190"/>
+<use href="#mesh" x="1397" y="190"/>
+<use href="#mesh" x="1477" y="190"/>
+</g>
+<rect x="1586" y="127" width="160" height="92" fill="#ffe7c8" stroke="#da8c00" stroke-width="2"/>
+<text x="1666" y="181" font-size="21" text-anchor="middle">4-Pixel Fetcher</text>
+<rect x="1218" y="373" width="336" height="51" fill="#fff2cc" stroke="#d5a235" stroke-width="2"/>
+<text x="1386" y="406.5" font-size="21" text-anchor="middle">64-Lane Epilogue + 8-Page LUT</text>
+<rect x="1586" y="283" width="160" height="141" fill="#ffe7c8" stroke="#da8c00" stroke-width="2"/>
+<text x="1666" y="343" font-size="23" text-anchor="middle">Vector +</text>
+<text x="1666" y="374" font-size="23" text-anchor="middle">Repack</text>
+<rect x="1218" y="485" width="528" height="48" fill="#e2d6e9" stroke="#9665ac" stroke-width="2"/>
+<text x="1482" y="517" font-size="23" text-anchor="middle">ACT Interface</text>
+<path d="M1142 165H1218" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)"/>
+<path d="M1586 173H1554" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)"/>
+<path d="M1386 311V373" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)"/>
+<path d="M1386 424V485" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)"/>
+<path d="M1586 399H1554" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)" marker-start="url(#local)"/>
+<path d="M1666 424V485" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)" marker-start="url(#local)"/>
+<path d="M1746 509H1762V173H1746" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)"/>
+<path d="M1142 305H1180V509H1218" stroke="#125db8" stroke-width="2.9" fill="none" marker-end="url(#local)" marker-start="url(#local)"/>
+<path d="M200 533V565H665 M685 565H1180V539H1198" stroke="#8034bd" stroke-width="2.9" fill="none" marker-end="url(#control)" stroke-dasharray="8 5"/>
+</g></svg>
