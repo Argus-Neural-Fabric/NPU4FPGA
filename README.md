@@ -1,6 +1,6 @@
 <div align="center">
 
-**English** · [简体中文](docs/README.zh-CN.md)
+**English** · [简体中文](docs/overview/README.zh-CN.md)
 
 <img src="docs/assets/npu4fpga-banner.png" alt="Argus Neural Fabric · NPU4FPGA" width="100%">
 
@@ -168,8 +168,9 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | [`hw/fpga/kv260/`](hw/fpga/kv260) | Vivado 2023.2 build, wrapper, out-of-context synthesis and timing scripts |
 | [`compiler/`](compiler) | [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md), C++17 core, Go frontend and language catalogs |
 | [`runtime/`](runtime) | ANF-Runner, optional AArch64 NEON helper, launcher and benchmark |
+| [`docs/overview/`](docs/overview) | Chinese repository README |
 | [`docs/arch/`](docs/arch) | Hardware and system diagrams in SVG |
-| [`docs/compiler/`](docs/compiler) | English and Chinese user manuals |
+| [`docs/compiler/`](docs/compiler) | Chinese compiler README and bilingual user manuals |
 | [`docs/dev_logs/`](docs/dev_logs) | Bilingual development logs starting with v1.0.0 |
 | [`docs/assets/`](docs/assets) | Banner, legends and badges |
 
@@ -186,5 +187,5 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 NPU4FPGA is released under the [Apache License 2.0](LICENSE).
 
 <div align="center">
-<sub>English · <a href="docs/README.zh-CN.md">简体中文</a></sub>
+<sub>English · <a href="docs/overview/README.zh-CN.md">简体中文</a></sub>
 </div>

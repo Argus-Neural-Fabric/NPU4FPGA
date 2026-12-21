@@ -1,6 +1,6 @@
 # ANF-Compiler 用户使用手册（ANF-ISA v1）
 
-[English](ANF_COMPILER_MANUAL.md) · **简体中文** · [返回仓库 README](../README.zh-CN.md) · [编译器开发说明](../../compiler/README.zh-CN.md)
+[English](ANF_COMPILER_MANUAL.md) · **简体中文** · [返回仓库 README](../overview/README.zh-CN.md) · [编译器开发说明](README.zh-CN.md)
 
 **ANF-Compiler** 是面向 AMD Kria KV260（`ANF-ISA v1`）NPU 加速器的原生主机编译器工具链。它将静态 ONNX 模型编译为逐字节兼容的 ANF 部署包（`manifest.json`、`program.bin`、`ddr_image.bin`、`golden*`），**运行期无需安装 Python、NumPy 或 ONNX 环境**。
 

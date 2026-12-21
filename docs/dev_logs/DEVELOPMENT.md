@@ -15,4 +15,4 @@ Initial Apache-2.0 release of **NPU4FPGA**, featuring the **ANF-ISA v1** neural 
   - `compiler/cli/` (`anf`): Pure Go (`CGO_ENABLED=0`) unified CLI, SSH-friendly interactive TUI, and zero-CDN offline embedded Web UI with decoupled `zh-CN`/`en-US` JSON i18n.
   - Deterministic cross-platform builds across Windows `x86_64` (static), Linux `x86_64` (`glibc >= 2.17`), and Linux `aarch64`.
 - **ANF-Runner (`runtime/`)**: PYNQ-based KV260 runtime (`anf_runtime.py`), AArch64 NEON layout library (`layout_neon.c`), and on-board validation harness (`bench.py`, `run.sh`).
-- **Documentation (`docs/`)**: [ANF-Compiler User Manual](../compiler/ANF_COMPILER_MANUAL.md) · [Compiler Developer Notes](../../compiler/README.md) · [Chinese README](../README.zh-CN.md)
+- **Documentation (`docs/`)**: [ANF-Compiler User Manual](../compiler/ANF_COMPILER_MANUAL.md) · [Compiler Developer Notes](../../compiler/README.md) · [Chinese README](../overview/README.zh-CN.md)

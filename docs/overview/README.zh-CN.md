@@ -1,13 +1,13 @@
 <div align="center">
 
-[English](../README.md) · **简体中文**
+[English](../../README.md) · **简体中文**
 
-<img src="assets/npu4fpga-banner.png" alt="Argus Neural Fabric · NPU4FPGA 横幅" width="100%">
+<img src="../assets/npu4fpga-banner.png" alt="Argus Neural Fabric · NPU4FPGA 横幅" width="100%">
 
 <p>
-  <img src="assets/badges/target.png" alt="目标: AMD Kria KV260" height="20">
-  <img src="assets/badges/flow.png" alt="流程: Vivado 2023.2" height="20">
-  <a href="../LICENSE">Apache-2.0</a>
+  <img src="../assets/badges/target.png" alt="目标: AMD Kria KV260" height="20">
+  <img src="../assets/badges/flow.png" alt="流程: Vivado 2023.2" height="20">
+  <a href="../../LICENSE">Apache-2.0</a>
 </p>
 
 **面向 AMD Kria KV260 的开源图模式 INT8 NPU 加速器。**
@@ -19,7 +19,7 @@
 > [!IMPORTANT]
 > 本仓库仅提供源码，不包含位流、ONNX 模型或预构建部署包。实板运行需要自行使用 Vivado 2023.2 构建位流，并提供兼容的 ONNX 模型。
 
-**快速跳转：** [架构](#架构) · [快速开始](#快速开始) · [ANF-Compiler 用户手册](compiler/ANF_COMPILER_MANUAL.zh-CN.md) · [支持的算子](#支持的算子) · [仓库结构](#仓库结构) · [验证](#验证) · [开发日志](dev_logs/DEVELOPMENT.zh-CN.md) · [许可证](#许可证)
+**快速跳转：** [架构](#架构) · [快速开始](#快速开始) · [ANF-Compiler 用户手册](../compiler/ANF_COMPILER_MANUAL.zh-CN.md) · [支持的算子](#支持的算子) · [仓库结构](#仓库结构) · [验证](#验证) · [开发日志](../dev_logs/DEVELOPMENT.zh-CN.md) · [许可证](#许可证)
 
 ## 设计速览
 
@@ -42,15 +42,15 @@
 
 ## 架构
 
-[系统架构（浅色）](arch/npu4fpga-architecture-light.svg) · [系统架构（深色）](arch/npu4fpga-architecture-dark.svg)
+[系统架构（浅色）](../arch/npu4fpga-architecture-light.svg) · [系统架构（深色）](../arch/npu4fpga-architecture-dark.svg)
 
-<img src="arch/anf-hardware.svg" alt="KV260 ANF 硬件架构。HP0 为环形取指缓存和 URAM 供数，DAE 调度器向 LD、ST、CONV 和 VEC 四个队列分发指令，HP1 将结果写回 DDR4。" width="100%">
+<img src="../arch/anf-hardware.svg" alt="KV260 ANF 硬件架构。HP0 为环形取指缓存和 URAM 供数，DAE 调度器向 LD、ST、CONV 和 VEC 四个队列分发指令，HP1 将结果写回 DDR4。" width="100%">
 
-**图例** &nbsp; <img src="assets/legend-control.svg" alt="" width="40"> 控制流 &nbsp; · &nbsp; <img src="assets/legend-read.svg" alt="" width="40"> AXI 读入（HP0） &nbsp; · &nbsp; <img src="assets/legend-write.svg" alt="" width="40"> AXI 写回（HP1） &nbsp; · &nbsp; <img src="assets/legend-local.svg" alt="" width="40"> 片上数据流
+**图例** &nbsp; <img src="../assets/legend-control.svg" alt="" width="40"> 控制流 &nbsp; · &nbsp; <img src="../assets/legend-read.svg" alt="" width="40"> AXI 读入（HP0） &nbsp; · &nbsp; <img src="../assets/legend-write.svg" alt="" width="40"> AXI 写回（HP1） &nbsp; · &nbsp; <img src="../assets/legend-local.svg" alt="" width="40"> 片上数据流
 
 上下两条 DDR4 表示同一片内存。每个 ACT Bank 中的四个小方框代表四个双口子存储体。指令预取和数据加载共享 HP0 读带宽，HP1 将结果写回同一块 DDR4 缓冲区。四像素取数器向两个 16 × 16 物理阵列供数，每个阵列通过双 INT8 MAC 并行处理两个像素。卷积和向量引擎共享 8 页激活 LUT。
 
-- **主机编译器（ANF-Compiler）** — [ANF-Compiler](compiler/ANF_COMPILER_MANUAL.zh-CN.md)（`compiler/core/` 零依赖 C++17 `anf-cc` 核心 + `compiler/cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 前端）为静态 ONNX 图生成单段 256-bit ANF-ISA v1 指令流并内置全图算子兼容性预检，支持 NHWC16、WP486 双行权重打包（`[-127, +127]`）、首层 Space-to-Depth 折叠、反向 `clear_tail` 裁剪、多阶段 Conv/ConvTranspose 条带链（Mode A 乒乓 / Mode B 跨 Bank）、Concat + 1×1 检测头融合及权重预取。
+- **主机编译器（ANF-Compiler）** — [ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)（`compiler/core/` 零依赖 C++17 `anf-cc` 核心 + `compiler/cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 前端）为静态 ONNX 图生成单段 256-bit ANF-ISA v1 指令流并内置全图算子兼容性预检，支持 NHWC16、WP486 双行权重打包（`[-127, +127]`）、首层 Space-to-Depth 折叠、反向 `clear_tail` 裁剪、多阶段 Conv/ConvTranspose 条带链（Mode A 乒乓 / Mode B 跨 Bank）、Concat + 1×1 检测头融合及权重预取。
 - **板端运行时（ANF-Runner）** — 将 DDR 镜像装入连续 CMA 内存，核验 `isa`、`min_hw_version` 与布局兼容性，通过 AXI4-Lite 写入指令流偏移和长度并读取结果。`runtime/layout_neon.c` 提供可选 AArch64 NEON/OpenMP FP64 量化与布局转换，同时支持 INT8 NHWC16 和零拷贝 CMA 输入。
 - **PL 加速器** — 512 条 256-bit 环形取指缓存向 LD、ST、CONV、VEC 四个深度 16 的队列供指令。**PP=4 × 16 × 16 WP486 双 MAC 脉动阵列**（512 颗 DSP48E2，1,024 INT8 MACs/cyc）搭配 64 路尾处理负责卷积和 GEMM；8 页常驻 256 项激活 LUT、64 字节并行向量引擎及 NHWC16 重排引擎负责激活、池化、逐元素运算、缩放、切分/拼接和 DepthToSpace。
 - **调度模式** — `SERIAL` 逐条顺序执行；`OVERLAP` 根据依赖、存储区域和资源冲突检查，允许 DMA、卷积、向量与重排命令并发。AXI 异常触发安全排空或不可恢复超时锁定。
@@ -85,14 +85,14 @@ vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs 250 1
 
 ### 2. 编译 ONNX 模型（ANF-Compiler）
 
-使用原生 **[ANF-Compiler](compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`anf` + `anf-cc`，运行期无需 Python/NumPy/ONNX）进行预检与编译，亦可运行 `anf tui` 启动 SSH 交互界面或 `anf web` 启动离线内嵌 Web UI：
+使用原生 **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`anf` + `anf-cc`，运行期无需 Python/NumPy/ONNX）进行预检与编译，亦可运行 `anf tui` 启动 SSH 交互界面或 `anf web` 启动离线内嵌 Web UI：
 
 ```bash
 anf inspect --onnx path/to/resnet18.onnx
 anf compile --onnx path/to/resnet18.onnx  --out models/resnet18 --verify
 ```
 
-完整构建、独立发布包、TUI/Web UI 使用、全图算子兼容性检查及多语言（`zh-CN`/`en-US`）配置请参阅 [ANF-Compiler 用户使用手册](compiler/ANF_COMPILER_MANUAL.zh-CN.md)。
+完整构建、独立发布包、TUI/Web UI 使用、全图算子兼容性检查及多语言（`zh-CN`/`en-US`）配置请参阅 [ANF-Compiler 用户使用手册](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)。
 
 检测模型默认启用双 Bank，并可通过 `--sample` 指定标定输入。输出 `manifest.json` 包含 `isa: "ANF-ISA-v1"` 与 `min_hw_version: "1.0"`。
 
@@ -145,7 +145,7 @@ sudo ./runtime/run.sh --bit hw/
 
 ### 检测路径（`--pipeline detection`）
 
-[ANF-Compiler](compiler/ANF_COMPILER_MANUAL.zh-CN.md#7-支持算子全图兼容性预检与改图指南) 在 `anf inspect` 与 `anf compile` 阶段均执行**全图算子兼容性预检**（一次性列出全部不支持节点、原因及修改建议，绝不静默跳过）。接收静态单输入 NCHW 图，要求 batch = 1。
+[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md#7-支持算子全图兼容性预检与改图指南) 在 `anf inspect` 与 `anf compile` 阶段均执行**全图算子兼容性预检**（一次性列出全部不支持节点、原因及修改建议，绝不静默跳过）。接收静态单输入 NCHW 图，要求 batch = 1。
 
 | 算子或模式 | 适用条件 |
 | --- | --- |
@@ -159,20 +159,21 @@ sudo ./runtime/run.sh --bit hw/
 | `Split`、`Concat` | 沿通道轴切分或拼接，按 16 通道对齐。拼接输入的高宽必须一致。 |
 | `Constant` | 编译期读取，不在硬件中执行。 |
 
-[向量引擎](../hw/rtl/postproc/nhwc_vec_engine.sv) 与 [重排引擎](../hw/rtl/postproc/nhwc_repack.sv) 还实现逐元素乘、减、最小、最大、平均池化、切片及 DepthToSpace 指令。检测编译器可在特定模式中使用这些指令。
+[向量引擎](../../hw/rtl/postproc/nhwc_vec_engine.sv) 与 [重排引擎](../../hw/rtl/postproc/nhwc_repack.sv) 还实现逐元素乘、减、最小、最大、平均池化、切片及 DepthToSpace 指令。检测编译器可在特定模式中使用这些指令。
 
 ## 仓库结构
 
 | 路径 | 内容 |
 | --- | --- |
-| [`hw/rtl/`](../hw/rtl) | 板卡无关的可综合 SystemVerilog RTL（`anf_npu_top`：ANF-ISA v1、环形取指、四队列 DAE、PP4×16×16 WP486 阵列、64 路尾处理、48-URAM 4-SubBank TDP） |
-| [`hw/fpga/kv260/`](../hw/fpga/kv260) | KV260 Vivado 2023.2 工程与位流 Tcl、Verilog 封装、OOC/时序检查 Tcl |
-| [`compiler/`](../compiler) | **[ANF-Compiler](compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 与双语词典） |
-| [`runtime/`](../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
-| [`docs/arch/`](arch) | 硬件与系统架构图及 SVG 源文件 |
-| [`docs/compiler/`](compiler) | 中英文 `ANF_COMPILER_MANUAL` 用户使用手册 |
-| [`docs/dev_logs/`](dev_logs) | 中英文孪生开发日志（从 `v1.0.0` 起） |
-| [`docs/assets/`](assets) | 横幅、图例与徽章 |
+| [`hw/rtl/`](../../hw/rtl) | 板卡无关的可综合 SystemVerilog RTL（`anf_npu_top`：ANF-ISA v1、环形取指、四队列 DAE、PP4×16×16 WP486 阵列、64 路尾处理、48-URAM 4-SubBank TDP） |
+| [`hw/fpga/kv260/`](../../hw/fpga/kv260) | KV260 Vivado 2023.2 工程与位流 Tcl、Verilog 封装、OOC/时序检查 Tcl |
+| [`compiler/`](../../compiler) | **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 与双语词典） |
+| [`runtime/`](../../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
+| [`docs/overview/`](.) | 中文仓库首页 README |
+| [`docs/arch/`](../arch) | 硬件与系统架构图及 SVG 源文件 |
+| [`docs/compiler/`](../compiler) | 中文版编译器 README 与中英文 `ANF_COMPILER_MANUAL` 用户使用手册 |
+| [`docs/dev_logs/`](../dev_logs) | 中英文孪生开发日志（从 `v1.0.0` 起） |
+| [`docs/assets/`](../assets) | 横幅、图例与徽章 |
 
 ## 验证
 
@@ -184,8 +185,8 @@ sudo ./runtime/run.sh --bit hw/
 
 ## 许可证
 
-本项目采用 [Apache License 2.0](../LICENSE) 开源许可。
+本项目采用 [Apache License 2.0](../../LICENSE) 开源许可。
 
 <div align="center">
-<sub><a href="../README.md">English</a> · 简体中文</sub>
+<sub><a href="../../README.md">English</a> · 简体中文</sub>
 </div>

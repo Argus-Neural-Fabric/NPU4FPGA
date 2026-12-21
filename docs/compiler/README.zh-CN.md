@@ -1,6 +1,6 @@
 # ANF-Compiler (`compiler`)
 
-[English](README.md) · **简体中文** · **[完整用户使用手册](../docs/compiler/ANF_COMPILER_MANUAL.zh-CN.md)**
+[English](../../compiler/README.md) · **简体中文** · **[完整用户使用手册](ANF_COMPILER_MANUAL.zh-CN.md)**
 
 本目录包含面向 `ANF-ISA v1` 的原生 **ANF-Compiler** 工具链：
 

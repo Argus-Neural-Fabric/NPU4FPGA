@@ -1,6 +1,6 @@
 # ANF-Compiler (`compiler`)
 
-**English** · [简体中文](README.zh-CN.md) · **[Full User Manual](../docs/compiler/ANF_COMPILER_MANUAL.md)**
+**English** · [简体中文](../docs/compiler/README.zh-CN.md) · **[Full User Manual](../docs/compiler/ANF_COMPILER_MANUAL.md)**
 
 This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 
