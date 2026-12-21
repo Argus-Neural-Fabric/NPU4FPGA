@@ -1,0 +1,137 @@
+# ANF-Compiler (`compiler`)
+
+**English** · [简体中文](README.zh-CN.md) · **[Full User Manual](../docs/compiler/ANF_COMPILER_MANUAL.md)**
+
+This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
+
+- **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool` and `Reshape`, full-graph operator compatibility preflight with actionable modification hints, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
+- **`cli/` (`anf`)** — Pure Go (`CGO_ENABLED=0`) unified frontend providing:
+  - Scriptable CLI (`anf compile`, `inspect`, `analyze`, `verify`, `targets`)
+  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss)
+  - Offline zero-CDN embedded Web UI (`anf web`, REST + SSE progress stream + browser `.onnx`/`.npy` upload + `.zip` bundle download)
+  - Decoupled multi-language JSON catalogs (`locales/zh-CN.json`, `locales/en-US.json`, plus runtime `--locales-dir` override)
+
+## 1. Technical Feasibility Evaluation (C++ vs. Go vs. Python vs. CGO)
+
+| Criterion | Python | Pure Go | C++17 + CGO in Go | **C++17 Core + Go Frontend (Zero-CGO)** |
+| --- | --- | --- | --- | --- |
+| Tensor/quantization compute & memory control | Relies on NumPy/Python runtime | Good, less natural for SIMD/DSP packing | Good | **Optimal** (native `-O3`, deterministic IEEE-754 `rint_even`, zero runtime deps) |
+| Standalone Win/Linux distribution | Requires Python + NumPy + ONNX env | Best (`CGO_ENABLED=0` static binary) | Painful cross-OS C/C++ linker & MinGW/glibc ABI | **Clean** (Go cross-compiles statically; C++17 builds with CMake on each OS with zero external libs) |
+| Frontend/core evolution & maintainability | Tightly coupled scripts | Single binary | Tight ABI coupling | **Best** (versioned JSON/NDJSON protocol + self-describing `TargetSchema` + generic `--param key=val`) |
+| SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI, SSH TUI, and embedded offline Web UI) |
+| Compile speed (synthetic ResNet-18) | ~3.8s (NumPy) | — | — | **~1.3s** (deterministic across platforms) |
+
+**Conclusion**: A **zero-CGO two-process architecture** (`anf-cc` C++17 core + `anf` Go frontend communicating over JSON/NDJSON) avoids cross-platform CGO/ABI pain while achieving bit-exact determinism across platforms and supporting both SSH-only terminals and graphical browser workflows.
+
+## 2. Build & Standalone Packaging
+
+### C++17 Core (`anf-cc`)
+Requirements: A C++17 compiler (GCC >= 8, Clang >= 7, MSVC, or MinGW-w64) and optionally CMake 3.16+. Zero third-party libraries are required.
+
+```bash
+# Linux (auto-detects GCC >= 8 / /opt/rh/devtoolset-{11,10,9,8} / Clang >= 7;
+# falls back to direct g++ compilation if CMake >= 3.16 is absent, e.g. CentOS 7)
+bash compiler/core/scripts/build.sh
+```
+
+```powershell
+# Windows (with MSYS2 UCRT64 or MinGW/Clang/MSVC on PATH)
+powershell -File compiler/core/scripts/build.ps1
+```
+
+On Windows with MinGW-w64 (`-DANF_STATIC=ON`), `anf-cc.exe` is linked with `-static` and has zero external DLL dependencies. On CentOS 7 (`devtoolset-11`, `glibc 2.17`), `build.sh` automatically prepends the devtoolset toolchain to `PATH` and probes `-static-libstdc++` support.
+
+### Go Unified Frontend (`anf`)
+Requirements: Go 1.22+ (`CGO_ENABLED=0`). Both build scripts cross-compile `windows-amd64`, `linux-amd64`, and `linux-arm64`.
+
+```powershell
+# Windows, Linux x86_64, and Linux ARM64 frontend binaries
+powershell -File compiler/cli/scripts/build.ps1
+```
+
+```bash
+# Linux x86_64, Linux ARM64, and Windows frontend binaries
+bash compiler/cli/scripts/build.sh
+```
+
+Standalone package layout:
+- `anf` / `anf.exe`
+- `anf-cc` / `anf-cc.exe` (discovered automatically next to `anf`, via `--core-bin`, `ANF_CORE_BIN`, `../core/build/`, or `PATH`)
+- `locales/` (optional external JSON override directory; `zh-CN.json` and `en-US.json` are already embedded in `anf`)
+
+## 3. Usage
+
+### Unified CLI
+```bash
+anf targets                                              # Inspect hardware backend & parameter schema
+anf inspect --onnx model.onnx                            # Show graph summary, shapes, opset, and compatibility report
+anf compile --onnx model.onnx --out bundle_dir --verify  # Preflight check, compile, and run built-in VM check
+anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --verify
+anf analyze --bundle bundle_dir --freq 250               # MACs, DDR traffic, URAM/LUT peaks, 4-queue DAE latency
+anf verify --bundle bundle_dir                           # Verify physical outputs against golden
+```
+
+The core (`anf-cc`) also accepts repeatable `--param <id>=<value>` flags matching the schema returned by `anf-cc targets --json`, enabling future target backends to expose new tuning knobs without modifying Go frontend code.
+
+### Interactive SSH TUI (`anf tui`)
+```bash
+anf tui --onnx model.onnx --out bundle_dir
+```
+
+- `Tab` / `Shift+Tab`: Switch between Compile, Parameters, Logs, and Analysis tabs
+- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit dynamic schema-driven parameters
+- `i`: Inspect ONNX model · `c`: Compile bundle & stream live progress · `L`: Instant live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
+
+### Embedded Offline Web UI (`anf web`)
+```bash
+anf web --addr 127.0.0.1:8080
+```
+Over SSH, forward the port locally and open `http://127.0.0.1:8080`:
+```bash
+ssh -L 8080:127.0.0.1:8080 user@host
+```
+The Web UI serves embedded assets with zero external CDNs and supports server-side paths, browser `.onnx`/`.npy` uploads, real-time SSE progress/logs, interactive URAM/DDR/4-queue DAE latency/opcode charts, VM verification, and `.zip` bundle download (validated to require `manifest.json`).
+
+## 4. Multi-Language (`i18n`) & Backend Extensibility
+
+- **Decoupled i18n**: No user-facing text is hardcoded in the TUI or Web UI. All labels, diagnostics (`diag.ANF_E_*`), progress stages (`log.stage.*`), and metric titles live in `cli/locales/zh-CN.json` and `cli/locales/en-US.json`. Add a new language by dropping `<lang>.json` into an external directory and passing `--locales-dir <dir> --lang <lang>`.
+- **Backend Registry (`TargetBackend` / `OpLoweringRegistry`)**: Implement `TargetBackend` in `core/include/anf/target_registry.hpp`, declare its `memory_banks()` and `param_schemas()`, and register it in `register_builtin_targets()`. Both the TUI and Web UI dynamically render the new backend's controls and memory bank gauges without frontend code changes.
+- **No Dynamic `.so`/`.dll` ABI Plugins (by design)**: To avoid cross-platform ABI fragility while maintaining strong version-evolution maintainability, extensibility uses a versioned JSON/NDJSON schema boundary + internal C++ registry.
+
+## 5. Verification
+
+Run the built-in unit tests for both the C++17 core (`ctest` / `test_native_core`) and Go frontend (`go test ./...`):
+
+```bash
+ctest --test-dir compiler/core/build --output-on-failure
+(cd compiler/cli && go test ./...)
+```
+
+To verify a compiled deployment bundle against its golden outputs using the built-in functional VM:
+
+```bash
+anf verify --bundle /path/to/bundle_dir
+```
+
+## 6. Empirical Verification Summary
+
+### Cross-Platform Build & Bit-Exact Determinism
+
+All 9 generated binary outputs (`program.bin`, `ddr_image.bin`, `golden.bin` across ResNet-18, VFE-S, and LeNet) produced **100% identical SHA-256 hashes** across all three platforms and matched pre-deployed KV260 reference bundles byte-for-byte (`resnet18`, `vfe-s`):
+
+| Platform | Toolchain & Linkage | Unit Tests | ResNet-18 Compile | VFE-S Compile | LeNet Compile | Web UI Probe |
+| --- | --- | --- | --- | --- | --- | --- |
+| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0 (`-static`) | 6/6 C++ · 100% Go | 1.32s (`143` ins) | 1.94s (`850` ins) | 0.009s (`11` ins) | Pass |
+| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1 (max `GLIBC_2.17`, direct build) | 6/6 C++ | 1.57s (`143` ins) | 2.54s (`850` ins) | 0.005s (`11` ins) | HTTP 200 |
+| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1 (`libm`/`libc` only) | 1/1 CTest | 14.64s (`143` ins) | 24.38s (`850` ins) | 0.038s (`11` ins) | HTTP 200 |
+
+### Real 250 MHz KV260 Hardware Verification (`anf_npu_dualhp_250mhz.bit`, `PL_CLK0=249.998 MHz`, NEON layout, `iters=10`)
+
+| Model | Mode | Mismatches | HW (ms) | Wall (ms) | FPS | Cycles |
+| --- | --- | --- | --- | --- | --- | --- |
+| ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
+| ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
+| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
+| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
+| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
+| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |

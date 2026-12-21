@@ -1,0 +1,137 @@
+# ANF-Compiler (`compiler`)
+
+[English](README.md) · **简体中文** · **[完整用户使用手册](../docs/compiler/ANF_COMPILER_MANUAL.zh-CN.md)**
+
+本目录包含面向 `ANF-ISA v1` 的原生 **ANF-Compiler** 工具链：
+
+- **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 的静态形状推导、全图算子兼容性体检与修改建议、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
+- **`cli/`（`anf`）**：纯 Go（`CGO_ENABLED=0`）统一前端，单二进制同时提供：
+  - 脚本化 CLI（`anf compile`、`inspect`、`analyze`、`verify`、`targets`）
+  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss）
+  - 离线零 CDN 的内嵌轻量 Web UI（`anf web`，REST + SSE 实时进度流 + 浏览器上传 `.onnx`/`.npy` + `.zip` 部署包下载）
+  - 解耦的多语言 JSON 词典（内置 `locales/zh-CN.json`、`locales/en-US.json`，支持运行时 `--locales-dir` 外部覆盖与扩展）
+
+## 1. 语言与架构技术可行性评估（C++ vs Go vs Python vs CGO）
+
+| 评估维度 | Python | 纯 Go | C++17 + CGO | **C++17 核心 + Go 前端（无 CGO 双进程）** |
+| --- | --- | --- | --- | --- |
+| 张量/量化计算与内存控制 | 依赖 NumPy 与 Python 环境 | 可用，但打包与 SIMD 生态弱 | 强 | **最优**（原生 `-O3`、精确 IEEE-754 `rint_even`、零运行时依赖） |
+| Win/Linux 独立单文件分发 | 需配 Python/NumPy/ONNX 环境 | 最优（`CGO_ENABLED=0`） | 跨平台交叉链接与 ABI 极易踩坑 | **清晰可控**（Go 零成本交叉编译；C++17 零外部库 CMake 本地构建） |
+| 前端/核心解耦与演进可维护性 | 强耦合脚本 | 单体二进制 | ABI 紧耦合 | **最优**（版本化 JSON/NDJSON 协议 + 自描述 `TargetSchema` + 通用 `--param key=val`） |
+| SSH 与图形界面适应性 | 仅命令行 | 优秀（TUI + Web） | 优秀 | **优秀**（单一 `anf` 可执行文件兼顾 CLI、SSH TUI 与内嵌离线 Web UI） |
+| 编译耗时（合成 ResNet-18） | ~3.8s（NumPy） | — | — | **~1.3s**（三平台输出逐字节一致） |
+
+**结论**：采用 **无 CGO 的 C++17 核心 + Go 统一前端** 双进程架构，通过 Schema 自描述 JSON/NDJSON 协议解耦，规避跨平台 CGO/ABI 维护风险，同时满足独立分发、SSH 轻量操作与图形化编译需求，并在三平台保持逐字节确定性一致。
+
+## 2. 构建与独立打包
+
+### C++17 核心（`anf-cc`）
+依赖：支持 C++17 的编译器（GCC >= 8 / Clang >= 7 / MSVC / MinGW-w64），以及可选的 CMake 3.16+；**无需任何第三方 C/C++ 库**。
+
+```bash
+# Linux 构建（自动识别 GCC >= 8 / /opt/rh/devtoolset-{11,10,9,8} / Clang >= 7；
+# 若系统无 CMake >= 3.16，如 CentOS 7，将自动回退为直接 g++ 编译）
+bash compiler/core/scripts/build.sh
+```
+
+```powershell
+# Windows 构建（PATH 中需包含 MSYS2 UCRT64 / MinGW / Clang / MSVC）
+powershell -File compiler/core/scripts/build.ps1
+```
+
+在 Windows MinGW-w64 下启用 `-DANF_STATIC=ON` 会使用 `-static` 静态链接，生成的 `anf-cc.exe` 无外部 DLL 依赖（已在空 `PATH` 下验证通过）。在 CentOS 7（`devtoolset-11`、`glibc 2.17`）下，`build.sh` 会自动将 devtoolset 工具链加入 `PATH` 并探测 `-static-libstdc++` 可用性。
+
+### Go 统一前端（`anf`）
+依赖：Go 1.22+（`CGO_ENABLED=0`）。构建脚本会同时交叉编译 `windows-amd64`、`linux-amd64` 与 `linux-arm64` 三个目标。
+
+```powershell
+# 交叉构建 Windows、Linux x86_64 与 Linux ARM64 前端二进制
+powershell -File compiler/cli/scripts/build.ps1
+```
+
+```bash
+# 交叉构建 Linux x86_64、Linux ARM64 与 Windows 前端二进制
+bash compiler/cli/scripts/build.sh
+```
+
+独立发布包结构：
+- `anf` / `anf.exe`
+- `anf-cc` / `anf-cc.exe`（自动按 `--core-bin` → `ANF_CORE_BIN` → 同目录 → `../core/build/` → `PATH` 顺序查找）
+- `locales/`（可选外部覆盖目录；`zh-CN.json` 与 `en-US.json` 已通过 `go:embed` 内嵌于二进制中）
+
+## 3. 使用指南
+
+### 统一 CLI
+```bash
+anf targets                                              # 查看硬件后端与自描述参数 Schema
+anf inspect --onnx model.onnx                            # 解析 ONNX 模型摘要、形状、Opset 与算子兼容性体检报告
+anf compile --onnx model.onnx --out bundle_dir --verify  # 编译前全图体检、生成部署包并执行内置虚拟机校验
+anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --verify
+anf analyze --bundle bundle_dir --freq 250               # 计算量、DDR 流量、URAM/LUT 峰值与 4 队列延时分析
+anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟机校验
+```
+
+`anf-cc compile` 支持可重复的 `--param <id>=<value>` 参数，与 `anf-cc targets --json` 返回的 Schema 直接对应；后续新增后端参数时 Go 前端无需修改代码。
+
+### 交互式 SSH 终端界面（`anf tui`）
+```bash
+anf tui --onnx model.onnx --out bundle_dir
+```
+
+- `Tab` / `Shift+Tab`：在「模型编译 / 参数配置 / 进度与日志 / 性能分析」页签间切换
+- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：选择并修改由 Schema 动态渲染的编译参数
+- `i`：解析模型 · `c`：编译并实时展示进度 · `L`：运行中热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
+
+### 内嵌离线 Web UI（`anf web`）
+```bash
+anf web --addr 127.0.0.1:8080
+```
+远程 SSH 使用时，在本地做端口转发后打开 `http://127.0.0.1:8080`：
+```bash
+ssh -L 8080:127.0.0.1:8080 user@host
+```
+Web UI 所有静态资源均已内嵌且无任何外部 CDN 依赖；支持服务器路径与浏览器上传（`.onnx` / `.npy`）、SSE 实时进度与日志、URAM/DDR/4-Queue DAE 延时/算子分布可视化、VM 校验以及 `.zip` 部署包下载（下载接口强制校验 `manifest.json` 存在，防止任意目录打包）。
+
+## 4. 多语言（i18n）与后端可扩展性
+
+- **非硬编码多语言**：TUI 与 Web UI 中的所有界面文字、错误诊断（`diag.ANF_E_*`）、阶段日志（`log.stage.*`）与指标标题均来自 `cli/locales/zh-CN.json` 与 `cli/locales/en-US.json`（单元测试强制校验双语键名与占位符 100% 一致）。社区新增语言时只需放入 `<lang>.json` 并通过 `--locales-dir <dir> --lang <lang>` 加载，无需重新编译。
+- **后端与算子注册表（`TargetBackend` / `OpLoweringRegistry`）**：后续演进硬件版本时，只需在 `core/include/anf/target_registry.hpp` 接口下实现新 `TargetBackend`、声明其 `memory_banks()` 与 `param_schemas()` 并注册到 `register_builtin_targets()`，TUI 与 Web UI 即可自动适配新参数与存储水位条。
+- **暂不做动态 `.so/.dll` 插件**：为避免跨平台动态库 ABI 碎裂风险，本版以「Schema 驱动协议边界 + 内部 C++ 注册表」兼顾演进可维护性与社区易贡献度。
+
+## 5. 校验与测试
+
+运行 C++17 核心（`ctest` / `test_native_core`）与 Go 前端（`go test ./...`）的单元测试：
+
+```bash
+ctest --test-dir compiler/core/build --output-on-failure
+(cd compiler/cli && go test ./...)
+```
+
+使用内置功能 VM 校验已生成的部署包与 golden 输出：
+
+```bash
+anf verify --bundle /path/to/bundle_dir
+```
+
+## 6. 实测验证结果
+
+### 三平台构建与逐字节确定性（SHA-256 三方一致）
+
+ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制产物（`program.bin`、`ddr_image.bin`、`golden.bin`）在以下三个平台上生成的 **SHA-256 100% 完全一致**，且 `resnet18` 与 `vfe-s` 与 KV260 板上预置 KV260 参考包逐字节 0 差异：
+
+| 平台 | 工具链与链接方式 | 单元测试 | ResNet-18 编译耗时 | VFE-S 编译耗时 | LeNet 编译耗时 | Web UI 探活 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0（`-static`） | 6/6 C++ · 100% Go | 1.32s（`143` 条指令） | 1.94s（`850` 条指令） | 0.009s（`11` 条指令） | 通过 |
+| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1（最高 `GLIBC_2.17`，直编回退） | 6/6 C++ | 1.57s（`143` 条指令） | 2.54s（`850` 条指令） | 0.005s（`11` 条指令） | HTTP 200 |
+| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1（仅依赖 `libm`/`libc`） | 1/1 CTest | 14.64s（`143` 条指令） | 24.38s（`850` 条指令） | 0.038s（`11` 条指令） | HTTP 200 |
+
+### KV260 250 MHz 实板上板验证（`anf_npu_dualhp_250mhz.bit`，`PL_CLK0=249.998 MHz`，NEON 布局库，`iters=10`）
+
+| 模型 | 模式 | Mismatches | HW (ms) | Wall (ms) | FPS | Cycles |
+| --- | --- | --- | --- | --- | --- | --- |
+| ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
+| ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
+| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
+| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
+| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
+| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |

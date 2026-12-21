@@ -1,0 +1,402 @@
+package coreclient
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Client invokes the standalone native compiler core (anf-cc) via JSON/NDJSON subprocess protocol (zero CGO).
+type Client struct {
+	CoreBin string
+}
+
+// SchemaDocument mirrors `anf-cc targets --json`.
+type SchemaDocument struct {
+	SchemaVersion int            `json:"schema_version"`
+	CoreVersion   string         `json:"core_version"`
+	Targets       []TargetSchema `json:"targets"`
+}
+
+// TargetSchema describes a hardware target backend and its dynamic parameter schema.
+type TargetSchema struct {
+	ID             string           `json:"id"`
+	DisplayName    string           `json:"display_name"`
+	ISA            string           `json:"isa"`
+	MinHWVersion   string           `json:"min_hw_version"`
+	ArchVersion    string           `json:"arch_version"`
+	DefaultFreqMHz float64          `json:"default_freq_mhz"`
+	LUTPageLimit   int              `json:"lut_page_limit"`
+	URAMTotal      int              `json:"uram_total"`
+	MemoryBanks    []MemoryBankSpec `json:"memory_banks"`
+	SupportedOps   []string         `json:"supported_ops"`
+	Params         []ParamSchema    `json:"params"`
+}
+
+// MemoryBankSpec describes an on-chip memory bank for frontend gauges.
+type MemoryBankSpec struct {
+	ID            string `json:"id"`
+	LabelKey      string `json:"label_key"`
+	DefaultLabel  string `json:"default_label"`
+	CapacityBytes uint64 `json:"capacity_bytes"`
+	ColorHint     string `json:"color_hint"`
+}
+
+// ParamChoice represents an enum choice.
+type ParamChoice struct {
+	Value    string `json:"value"`
+	LabelKey string `json:"label_key"`
+}
+
+// ParamSchema self-describes a configurable backend parameter.
+type ParamSchema struct {
+	ID           string        `json:"id"`
+	Type         string        `json:"type"` // bool, enum, number, path
+	GroupKey     string        `json:"group_key"`
+	LabelKey     string        `json:"label_key"`
+	DescKey      string        `json:"desc_key"`
+	DefaultLabel string        `json:"default_label"`
+	DefaultDesc  string        `json:"default_desc"`
+	Default      any           `json:"default"`
+	Min          *float64      `json:"min,omitempty"`
+	Max          *float64      `json:"max,omitempty"`
+	Step         *float64      `json:"step,omitempty"`
+	Choices      []ParamChoice `json:"choices,omitempty"`
+	Advanced     bool          `json:"advanced"`
+}
+
+// CoreEvent represents a single NDJSON event emitted by `anf-cc compile --json-events`.
+type CoreEvent struct {
+	Event    string         `json:"event"` // progress, result, error
+	Stage    string         `json:"stage,omitempty"`
+	Percent  int            `json:"percent,omitempty"`
+	I18nKey  string         `json:"i18n_key,omitempty"`
+	Code     string           `json:"code,omitempty"`
+	Message  string           `json:"message,omitempty"`
+	Issues   []map[string]any `json:"issues,omitempty"`
+	Raw      map[string]any   `json:"-"`
+	Bundle   string           `json:"bundle_dir,omitempty"`
+	OK       bool             `json:"ok,omitempty"`
+	Manifest map[string]any   `json:"manifest,omitempty"`
+	Analysis map[string]any   `json:"analysis,omitempty"`
+	Verify   map[string]any   `json:"verify,omitempty"`
+}
+
+// CoreError carries structured diagnostic details and optional node-level issues from anf-cc.
+type CoreError struct {
+	Code    string
+	Message string
+	Issues  []map[string]any
+}
+
+func (e *CoreError) Error() string {
+	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
+}
+
+// CompileRequest holds a dynamic schema-driven compilation request.
+type CompileRequest struct {
+	Target   string         `json:"target"`
+	ONNXPath string         `json:"onnx_path"`
+	OutDir   string         `json:"out_dir"`
+	Params   map[string]any `json:"params"`
+}
+
+// DiscoverCoreBin locates anf-cc / anf-cc.exe via explicit flag -> env -> sibling/build dirs -> PATH.
+func DiscoverCoreBin(explicit string) (string, error) {
+	if explicit != "" {
+		if abs, err := filepath.Abs(explicit); err == nil {
+			if st, err := os.Stat(abs); err == nil && !st.IsDir() {
+				return abs, nil
+			}
+		}
+		if st, err := os.Stat(explicit); err == nil && !st.IsDir() {
+			return explicit, nil
+		}
+		return "", fmt.Errorf("explicit core binary not found: %s", explicit)
+	}
+	if env := os.Getenv("ANF_CORE_BIN"); env != "" {
+		if st, err := os.Stat(env); err == nil && !st.IsDir() {
+			return env, nil
+		}
+	}
+	name := "anf-cc"
+	if runtime.GOOS == "windows" {
+		name = "anf-cc.exe"
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates := []string{
+			filepath.Join(dir, name),
+			filepath.Join(dir, "..", "core", "build", name),
+			filepath.Join(dir, "..", "core", "build", "Release", name),
+		}
+		for _, c := range candidates {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				if abs, err := filepath.Abs(c); err == nil {
+					return abs, nil
+				}
+				return c, nil
+			}
+		}
+	}
+	cwdCandidates := []string{
+		filepath.Join("..", "core", "build", name),
+		filepath.Join("core", "build", name),
+		filepath.Join(".", name),
+	}
+	for _, c := range cwdCandidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs, nil
+			}
+			return c, nil
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p, nil
+	}
+	return "", errors.New("anf-cc not found")
+}
+
+// NewClient constructs a Client using DiscoverCoreBin.
+func NewClient(explicit string) (*Client, error) {
+	bin, err := DiscoverCoreBin(explicit)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{CoreBin: bin}, nil
+}
+
+// SanitizeInputPath strips NUL/control characters, BOM/BiDi marks, surrounding
+// whitespace, and matching surrounding quotes (e.g. Windows "Copy as path").
+func SanitizeInputPath(s string) string {
+	cleaned := sanitizeArg(s)
+	cleaned = strings.TrimSpace(cleaned)
+	if len(cleaned) >= 2 {
+		first, last := cleaned[0], cleaned[len(cleaned)-1]
+		if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+			cleaned = strings.TrimSpace(cleaned[1 : len(cleaned)-1])
+		}
+	}
+	return cleaned
+}
+
+// sanitizeArg strips NUL, ASCII control characters, and Unicode BOM/directional marks
+// that cause CreateProcess on Windows to fail with "fork/exec ...: invalid argument".
+func sanitizeArg(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == '\ufeff' || r == '\u200e' || r == '\u200f' ||
+			(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (c *Client) runJSON(ctx context.Context, args ...string) ([]byte, error) {
+	safeArgs := make([]string, len(args))
+	for i, a := range args {
+		safeArgs[i] = sanitizeArg(a)
+	}
+	cmd := exec.CommandContext(ctx, c.CoreBin, safeArgs...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if stdout.Len() > 0 {
+			return stdout.Bytes(), fmt.Errorf("anf-cc failed (%s): %w: %s", c.CoreBin, err, strings.TrimSpace(stdout.String()))
+		}
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("anf-cc failed (%s): %w: %s", c.CoreBin, err, strings.TrimSpace(stderr.String()))
+		}
+		return nil, fmt.Errorf("anf-cc failed (%s): %w", c.CoreBin, err)
+	}
+	return stdout.Bytes(), nil
+}
+
+// GetTargets fetches the self-describing backend & parameter schema from anf-cc.
+func (c *Client) GetTargets(ctx context.Context) (*SchemaDocument, error) {
+	raw, err := c.runJSON(ctx, "targets", "--json")
+	if err != nil {
+		return nil, err
+	}
+	var doc SchemaDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("invalid targets schema JSON: %w", err)
+	}
+	return &doc, nil
+}
+
+// InspectModel runs `anf-cc inspect`.
+func (c *Client) InspectModel(ctx context.Context, onnxPath string) (map[string]any, error) {
+	raw, err := c.runJSON(ctx, "inspect", "--onnx", SanitizeInputPath(onnxPath), "--json")
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AnalyzeBundle runs `anf-cc analyze`.
+func (c *Client) AnalyzeBundle(ctx context.Context, bundleDir string, freqMHz float64) (map[string]any, error) {
+	args := []string{"analyze", "--bundle", SanitizeInputPath(bundleDir), "--json"}
+	if freqMHz > 0 {
+		args = append(args, "--freq", strconv.FormatFloat(freqMHz, 'f', -1, 64))
+	}
+	raw, err := c.runJSON(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// VerifyBundle runs `anf-cc verify`.
+func (c *Client) VerifyBundle(ctx context.Context, bundleDir string) (map[string]any, error) {
+	raw, err := c.runJSON(ctx, "verify", "--bundle", SanitizeInputPath(bundleDir), "--json")
+	if err != nil && len(raw) == 0 {
+		return nil, err
+	}
+	var out map[string]any
+	if jerr := json.Unmarshal(raw, &out); jerr != nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, jerr
+	}
+	return out, err
+}
+
+// BuildCompileArgs translates a schema-driven CompileRequest into generic --param flags so future backends need no frontend changes.
+func BuildCompileArgs(req CompileRequest) []string {
+	args := []string{
+		"compile",
+		"--onnx", SanitizeInputPath(req.ONNXPath),
+		"--out", SanitizeInputPath(req.OutDir),
+		"--json-events",
+	}
+	if req.Target != "" {
+		args = append(args, "--target", sanitizeArg(req.Target))
+	}
+	if len(req.Params) == 0 {
+		return args
+	}
+	keys := make([]string, 0, len(req.Params))
+	for k := range req.Params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := req.Params[k]
+		if v == nil {
+			continue
+		}
+		var formatted string
+		switch x := v.(type) {
+		case bool:
+			formatted = strconv.FormatBool(x)
+		case string:
+			if k == "sample" {
+				x = SanitizeInputPath(x)
+			} else {
+				x = strings.TrimSpace(sanitizeArg(x))
+			}
+			if x == "" {
+				continue
+			}
+			formatted = x
+		case float64:
+			formatted = strconv.FormatFloat(x, 'f', -1, 64)
+		case int:
+			formatted = strconv.Itoa(x)
+		case int64:
+			formatted = strconv.FormatInt(x, 10)
+		default:
+			formatted = sanitizeArg(fmt.Sprint(x))
+		}
+		args = append(args, "--param", sanitizeArg(k)+"="+formatted)
+	}
+	return args
+}
+
+// CompileStream runs `anf-cc compile --json-events` and invokes onEvent for each NDJSON event.
+func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent func(CoreEvent)) (*CoreEvent, error) {
+	args := BuildCompileArgs(req)
+	cmd := exec.CommandContext(ctx, c.CoreBin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("anf-cc start failed (%s): %w", c.CoreBin, err)
+	}
+
+	var result *CoreEvent
+	var errEvent *CoreEvent
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev CoreEvent
+		if jerr := json.Unmarshal([]byte(line), &ev); jerr != nil {
+			continue
+		}
+		var raw map[string]any
+		_ = json.Unmarshal([]byte(line), &raw)
+		ev.Raw = raw
+		if onEvent != nil {
+			onEvent(ev)
+		}
+		switch ev.Event {
+		case "result":
+			cp := ev
+			result = &cp
+		case "error":
+			cp := ev
+			errEvent = &cp
+		}
+	}
+	waitErr := cmd.Wait()
+	if errEvent != nil {
+		return nil, &CoreError{
+			Code:    errEvent.Code,
+			Message: errEvent.Message,
+			Issues:  errEvent.Issues,
+		}
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("anf-cc compile failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	if result == nil {
+		return nil, errors.New("anf-cc exited without result event")
+	}
+	return result, nil
+}
