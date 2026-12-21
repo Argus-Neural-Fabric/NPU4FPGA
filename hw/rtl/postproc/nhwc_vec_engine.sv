@@ -1,0 +1,627 @@
+// =============================================================================
+// nhwc_vec_engine.sv - 4-SubBank NHWC16 Vector & Pooling Engine
+//
+// Accelerates all non-conv ops natively in 4-SubBank ACT_URAM (0 DSPs!):
+//   - Elementwise Ops (64-byte / 4-pixel x 16-ch parallel across all 4 SubBanks!):
+//       MODE_EW_ADD (2), MODE_RELU (3), MODE_EW_SUB (4), MODE_EW_MUL (5, +broadcast),
+//       MODE_EW_MIN (6), MODE_EW_MAX (7), MODE_ACT_LUT (10, via shared 64-lane LUT)
+//       + optional fused ReLU (flags[3]) or fused ACT_LUT (flags[4])!
+//   - Pooling Ops (16-ch parallel with native 4-SubBank addressing):
+//       MODE_MAXPOOL (0): arbitrary kh, kw, sh, sw, pad_top, pad_left, odd W
+//       MODE_AVGPOOL (1): exact 24-bit shift-subtractor divider (zero comb div)
+// =============================================================================
+`default_nettype none
+
+module nhwc_vec_engine #(
+    parameter int SB_AW = 13
+)(
+    input  wire               clk,
+    input  wire               rst_n,
+
+    input  wire               cmd_valid,
+    input  wire [3:0]         cmd_mode,
+    input  wire               cmd_src0_bank,
+    input  wire               cmd_src1_bank,
+    input  wire               cmd_dst_bank,
+    input  wire [SB_AW-1:0]   cmd_src0_sbase,
+    input  wire [SB_AW-1:0]   cmd_src1_sbase,
+    input  wire [SB_AW-1:0]   cmd_dst_sbase,
+    input  wire [7:0]         cmd_c_blks,      // ceil(C / 16)
+    input  wire [15:0]        cmd_in_h,
+    input  wire [15:0]        cmd_in_w,
+    input  wire [15:0]        cmd_out_h,
+    input  wire [15:0]        cmd_out_w,
+    input  wire [7:0]         cmd_kh,
+    input  wire [7:0]         cmd_kw,          // Also shift amount for EW_MUL
+    input  wire [7:0]         cmd_sh,
+    input  wire [7:0]         cmd_sw,
+    input  wire [7:0]         cmd_pad_top,
+    input  wire [7:0]         cmd_pad_left,
+    input  wire [15:0]        cmd_num_sb_words,// For EW: H * Wq * Cb (shared SubBank word count)
+    input  wire [7:0]         cmd_flags,       // [0]=bcast(MUL), [3]=relu, [4]=act_lut
+
+    // 4-SubBank ACT_URAM Port A Read (2-cycle latency)
+    output logic              act_rd_bank,
+    output logic [3:0]        act_rd_en,
+    output logic [SB_AW-1:0]  act_rd_addr [0:3],
+    input  wire  [127:0]      act_rd_data [0:3],
+
+    // 4-SubBank ACT_URAM Port B Write
+    output logic              act_wr_bank,
+    output logic [3:0]        act_wr_en,
+    output logic [15:0]       act_wr_wstrb [0:3],
+    output logic [SB_AW-1:0]  act_wr_addr  [0:3],
+    output logic [127:0]      act_wr_data  [0:3],
+
+    // Shared 64-lane ACT_LUT lookup port (1-cycle latency)
+    output logic              ext_lut_en,
+    output logic [511:0]      ext_lut_indices,
+    input  wire  [511:0]      ext_lut_values,
+
+    output logic              busy,
+    output logic              done
+);
+    localparam logic [3:0] MODE_MAXPOOL = 4'd0;
+    localparam logic [3:0] MODE_AVGPOOL = 4'd1;
+    localparam logic [3:0] MODE_EW_ADD  = 4'd2;
+    localparam logic [3:0] MODE_RELU    = 4'd3;
+    localparam logic [3:0] MODE_EW_SUB  = 4'd4;
+    localparam logic [3:0] MODE_EW_MUL  = 4'd5;
+    localparam logic [3:0] MODE_EW_MIN  = 4'd6;
+    localparam logic [3:0] MODE_EW_MAX  = 4'd7;
+    localparam logic [3:0] MODE_ACT_LUT = 4'd10;
+
+    typedef enum logic [4:0] {
+        ST_IDLE        = 5'd0,
+        ST_POOL_SETUP1 = 5'd1,
+        ST_POOL_SETUP2 = 5'd2,
+        ST_POOL_INIT1  = 5'd3,
+        ST_POOL_INIT2  = 5'd4,
+        ST_POOL_INIT3  = 5'd5,
+        ST_POOL_TAP    = 5'd6,
+        ST_POOL_D1     = 5'd7,
+        ST_POOL_D2     = 5'd8,
+        ST_AVG_DIV_LD  = 5'd9,
+        ST_AVG_DIV_IT  = 5'd10,
+        ST_DIV_ROUND   = 5'd11,
+        ST_DIV_STORE   = 5'd12,
+        ST_POOL_WR     = 5'd13,
+        ST_EW_RD_A     = 5'd14,
+        ST_EW_RD_B     = 5'd15,
+        ST_EW_CAP_A    = 5'd16,
+        ST_EW_CAP_B    = 5'd17,
+        ST_EW_EXEC     = 5'd18,
+        ST_MUL_ADD     = 5'd19,
+        ST_MUL_SHIFT   = 5'd20,
+        ST_EW_LUT_REQ  = 5'd21,
+        ST_EW_LUT_WAIT = 5'd22,
+        ST_EW_LUT_CAP  = 5'd23,
+        ST_EW_WR       = 5'd24,
+        ST_DONE        = 5'd25,
+        ST_POOL_D3     = 5'd26,
+        ST_EW_RELU     = 5'd27
+    } state_t;
+
+    state_t state;
+
+    logic [3:0]       r_mode;
+    logic             r_src0_bank, r_src1_bank, r_dst_bank;
+    logic [SB_AW-1:0] r_src0_sbase, r_src1_sbase, r_dst_sbase;
+    logic [7:0]       r_c_blks;
+    logic [15:0]      r_in_h, r_in_w, r_out_h, r_out_w;
+    logic [13:0]      r_in_wq, r_out_wq;
+    logic [7:0]       r_kh, r_kw, r_sh, r_sw, r_pad_top, r_pad_left;
+    logic [15:0]      r_num_words;
+    logic             r_relu_en, r_lut_en, r_bcast;
+    logic [SB_AW-1:0] r_in_row_sb, r_out_row_sb;
+    logic [15:0]      r_pool_div;
+    logic signed [16:0] mul_round;
+
+    wire binary_ew = (r_mode == MODE_EW_ADD) || ((r_mode >= 4'd4) && (r_mode <= 4'd7));
+
+    // Pool iteration indices
+    logic [15:0]      oh, ow;
+    logic [7:0]       c_blk, ky, kx;
+    logic [SB_AW-1:0] dst_row_base, dst_grp_base;
+    logic [1:0]       dst_sb;
+    logic signed [16:0] tap_y, tap_x, win_x0;
+    logic [SB_AW-1:0] tap_row_base; // precomputed ih * r_in_row_sb (updated on ky step)
+    logic [SB_AW-1:0] tap_grp_off, win_grp_off0; // precomputed floor(tap_x/4) * r_c_blks
+    logic [SB_AW-1:0] tap_addr_row, tap_addr; // 0-LUT registered URAM addr!
+    logic             tap_inb_r;
+
+    wire p_inb = !tap_y[16] && (tap_y[15:0] < r_in_h) &&
+                 !tap_x[16] && (tap_x[15:0] < r_in_w);
+
+    // Pool 2-cycle URAM delay pipe + 1-cycle registered capture (breaks URAM -> 24b CARRY8!)
+    logic         pd1_v, pd2_v, pd3_v, pd1_inb, pd2_inb, pd3_inb;
+    logic [1:0]   pd1_sb, pd2_sb;
+    logic [127:0] tap_data_r;
+    logic         p_more_c, p_more_w, p_more_h;
+
+    // 16-channel pool accumulators
+    logic signed [7:0]  max_vec [0:15];
+    logic signed [23:0] sum_vec [0:15];
+    logic [127:0]       pool_wr_buf;
+
+    // 24-bit shift-subtractor divider for AvgPool
+    logic [3:0]  div_ch;
+    logic [4:0]  div_bit;
+    logic        div_neg;
+    logic [23:0] div_rem, div_quot, div_num, div_q_rnd;
+
+    // 64-byte (4 x 128b) Elementwise buffers
+    logic [15:0]  ew_idx;
+    // Running word addresses avoid an address adder in the ACT port mux.
+    logic [SB_AW-1:0] ew_src0_addr, ew_src1_addr, ew_dst_addr;
+    logic [511:0] ew_vec_a, ew_vec_b, ew_wr_buf;
+    (* use_dsp = "no" *) logic signed [15:0] products [0:63];
+    logic signed [16:0] prod_rnd [0:63];
+
+    assign busy = (state != ST_IDLE);
+    assign done = (state == ST_DONE);
+
+    function automatic logic signed [7:0] sat_add_i8(input logic signed [7:0] a, input logic signed [7:0] b);
+        logic signed [8:0] s = 9'(a) + 9'(b);
+        if (s > 9'sd127)       return 8'sd127;
+        else if (s < -9'sd128) return -8'sd128;
+        else                   return s[7:0];
+    endfunction
+
+    function automatic logic signed [7:0] sat_sub_i8(input logic signed [7:0] a, input logic signed [7:0] b);
+        logic signed [8:0] s = 9'(a) - 9'(b);
+        if (s > 9'sd127)       return 8'sd127;
+        else if (s < -9'sd128) return -8'sd128;
+        else                   return s[7:0];
+    endfunction
+
+    // Combinational URAM & shared ACT_LUT port drives
+    always_comb begin
+        act_rd_bank = r_src0_bank;
+        act_rd_en   = 4'b0000;
+        for (int sb = 0; sb < 4; sb++) act_rd_addr[sb] = '0;
+
+        act_wr_bank = r_dst_bank;
+        act_wr_en   = 4'b0000;
+        for (int sb = 0; sb < 4; sb++) begin
+            act_wr_wstrb[sb] = 16'hFFFF;
+            act_wr_addr[sb]  = '0;
+            act_wr_data[sb]  = ew_wr_buf[sb*128 +: 128];
+        end
+
+        ext_lut_en      = (state == ST_EW_LUT_REQ);
+        ext_lut_indices = ew_wr_buf;
+
+        case (state)
+            ST_POOL_TAP: begin
+                act_rd_bank             = r_src0_bank;
+                act_rd_en[tap_x[1:0]]   = tap_inb_r;
+                act_rd_addr[tap_x[1:0]] = tap_addr;
+            end
+            ST_POOL_WR: begin
+                act_wr_bank         = r_dst_bank;
+                act_wr_en[dst_sb]   = 1'b1;
+                act_wr_addr[dst_sb] = dst_grp_base + SB_AW'(c_blk);
+                if (r_mode == MODE_MAXPOOL) begin
+                    for (int i = 0; i < 16; i++)
+                        act_wr_data[dst_sb][i*8 +: 8] = max_vec[i];
+                end else begin
+                    act_wr_data[dst_sb] = pool_wr_buf;
+                end
+            end
+            ST_EW_RD_A: begin
+                act_rd_bank = r_src0_bank;
+                act_rd_en   = 4'b1111;
+                for (int sb = 0; sb < 4; sb++)
+                    act_rd_addr[sb] = ew_src0_addr;
+            end
+            ST_EW_RD_B: begin
+                if (binary_ew) begin
+                    act_rd_bank = r_src1_bank;
+                    if (r_bcast) begin
+                        act_rd_en      = 4'b0001;
+                        act_rd_addr[0] = ew_src1_addr;
+                    end else begin
+                        act_rd_en = 4'b1111;
+                        for (int sb = 0; sb < 4; sb++)
+                            act_rd_addr[sb] = ew_src1_addr;
+                    end
+                end
+            end
+            ST_EW_WR: begin
+                act_wr_bank = r_dst_bank;
+                act_wr_en   = 4'b1111;
+                for (int sb = 0; sb < 4; sb++) begin
+                    act_wr_addr[sb] = ew_dst_addr;
+                    act_wr_data[sb] = ew_wr_buf[sb*128 +: 128];
+                end
+            end
+            default: ;
+        endcase
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state        <= ST_IDLE;
+            r_mode       <= '0;
+            r_src0_bank  <= 1'b0; r_src1_bank <= 1'b0; r_dst_bank <= 1'b0;
+            r_src0_sbase <= '0;   r_src1_sbase <= '0;  r_dst_sbase <= '0;
+            r_c_blks     <= 8'd1;
+            r_in_h       <= '0;   r_in_w <= '0; r_out_h <= '0; r_out_w <= '0;
+            r_in_wq      <= '0;   r_out_wq <= '0;
+            r_kh         <= 8'd1; r_kw <= 8'd1; r_sh <= 8'd1; r_sw <= 8'd1;
+            r_pad_top    <= '0;   r_pad_left <= '0;
+            r_num_words  <= '0;
+            r_relu_en    <= 1'b0; r_lut_en <= 1'b0; r_bcast <= 1'b0;
+            r_in_row_sb  <= '0;   r_out_row_sb <= '0; r_pool_div <= 16'd1;
+            mul_round    <= '0;
+            oh <= '0; ow <= '0; c_blk <= '0; ky <= '0; kx <= '0;
+            dst_row_base <= '0; dst_grp_base <= '0; dst_sb <= '0;
+            tap_y <= '0; tap_x <= '0; win_x0 <= '0;
+            tap_row_base <= '0; tap_grp_off <= '0; win_grp_off0 <= '0;
+            tap_addr_row <= '0; tap_addr <= '0; tap_inb_r <= 1'b0;
+            pd1_v <= 1'b0; pd2_v <= 1'b0; pd3_v <= 1'b0;
+            pd1_inb <= 1'b0; pd2_inb <= 1'b0; pd3_inb <= 1'b0;
+            pd1_sb <= '0; pd2_sb <= '0;
+            tap_data_r <= '0;
+            p_more_c <= 1'b0; p_more_w <= 1'b0; p_more_h <= 1'b0;
+            pool_wr_buf <= '0;
+            div_ch <= '0; div_bit <= '0; div_neg <= 1'b0;
+            div_rem <= '0; div_quot <= '0; div_num <= '0; div_q_rnd <= '0;
+            ew_src0_addr <= '0; ew_src1_addr <= '0; ew_dst_addr <= '0;
+            ew_idx <= '0; ew_vec_a <= '0; ew_vec_b <= '0; ew_wr_buf <= '0;
+            for (int i = 0; i < 16; i++) begin
+                max_vec[i] <= -8'sd128;
+                sum_vec[i] <= 24'sd0;
+            end
+            for (int i = 0; i < 64; i++) begin
+                products[i] <= '0;
+                prod_rnd[i] <= '0;
+            end
+        end else begin
+            // Pool 2-cycle URAM latency pipeline + 1-cycle capture reg
+            pd1_v   <= (state == ST_POOL_TAP);
+            pd1_inb <= tap_inb_r;
+            pd1_sb  <= tap_x[1:0];
+            pd2_v   <= pd1_v;
+            pd2_inb <= pd1_inb;
+            pd2_sb  <= pd1_sb;
+            pd3_v   <= pd2_v;
+            pd3_inb <= pd2_inb;
+            if (pd2_v && pd2_inb)
+                tap_data_r <= act_rd_data[pd2_sb];
+
+            if (pd3_v && pd3_inb) begin
+                for (int i = 0; i < 16; i++) begin
+                    automatic logic signed [7:0] v = signed'(tap_data_r[i*8 +: 8]);
+                    if (r_mode == MODE_MAXPOOL) begin
+                        if (v > max_vec[i]) max_vec[i] <= v;
+                    end else begin
+                        sum_vec[i] <= sum_vec[i] + {{16{v[7]}}, v};
+                    end
+                end
+            end
+
+            case (state)
+                ST_IDLE: begin
+                    if (cmd_valid) begin
+                        automatic logic [15:0] in_wq_t  = (cmd_in_w  + 16'd3) >> 2;
+                        automatic logic [15:0] out_wq_t = (cmd_out_w + 16'd3) >> 2;
+                        r_mode       <= cmd_mode;
+                        r_src0_bank  <= cmd_src0_bank;
+                        r_src1_bank  <= cmd_src1_bank;
+                        r_dst_bank   <= cmd_dst_bank;
+                        r_src0_sbase <= cmd_src0_sbase;
+                        r_src1_sbase <= cmd_src1_sbase;
+                        r_dst_sbase  <= cmd_dst_sbase;
+                        r_c_blks     <= (cmd_c_blks == 8'd0) ? 8'd1 : cmd_c_blks;
+                        r_in_h       <= cmd_in_h;
+                        r_in_w       <= cmd_in_w;
+                        r_out_h      <= cmd_out_h;
+                        r_out_w      <= cmd_out_w;
+                        r_in_wq      <= in_wq_t[13:0];
+                        r_out_wq     <= out_wq_t[13:0];
+                        r_kh         <= cmd_kh;
+                        r_kw         <= cmd_kw;
+                        r_sh         <= cmd_sh;
+                        r_sw         <= cmd_sw;
+                        r_pad_top    <= cmd_pad_top;
+                        r_pad_left   <= cmd_pad_left;
+                        r_num_words  <= cmd_num_sb_words;
+                        r_bcast      <= cmd_flags[0] && (cmd_mode == MODE_EW_MUL);
+                        r_relu_en    <= cmd_flags[3];
+                        r_lut_en     <= cmd_flags[4] || (cmd_mode == MODE_ACT_LUT);
+                        mul_round    <= (cmd_kw == 8'd0) ? 17'sd0 : (17'sd1 <<< (cmd_kw[3:0] - 4'd1));
+                        ew_src0_addr <= cmd_src0_sbase;
+                        ew_src1_addr <= cmd_src1_sbase;
+                        ew_dst_addr  <= cmd_dst_sbase;
+                        ew_idx       <= 16'd0;
+                        c_blk        <= 8'd0;
+
+                        if ((cmd_mode == MODE_MAXPOOL) || (cmd_mode == MODE_AVGPOOL))
+                            state <= ST_POOL_SETUP1;
+                        else if (cmd_num_sb_words == 16'd0)
+                            state <= ST_DONE;
+                        else
+                            state <= ST_EW_RD_A;
+                    end
+                end
+
+                // =============================================================
+                // Pooling FSM (MaxPool2D / AvgPool2D)
+                // =============================================================
+                ST_POOL_SETUP1: begin
+                    r_in_row_sb  <= SB_AW'(r_in_wq)  * SB_AW'(r_c_blks);
+                    r_out_row_sb <= SB_AW'(r_out_wq) * SB_AW'(r_c_blks);
+                    r_pool_div   <= {8'd0, r_kh} * {8'd0, r_kw};
+                    state        <= ST_POOL_SETUP2;
+                end
+
+                ST_POOL_SETUP2: begin
+                    oh <= 16'd0; ow <= 16'd0; c_blk <= 8'd0;
+                    dst_row_base <= r_dst_sbase;
+                    dst_grp_base <= r_dst_sbase;
+                    dst_sb       <= 2'd0;
+                    if (r_out_h == 16'd0 || r_out_w == 16'd0 || r_pool_div == 16'd0)
+                        state <= ST_DONE;
+                    else
+                        state <= ST_POOL_INIT1;
+                end
+
+                ST_POOL_INIT1: begin
+                    automatic logic signed [16:0] ty0 = $signed({1'b0, oh}) * $signed({9'd0, r_sh}) - $signed({9'd0, r_pad_top});
+                    automatic logic signed [16:0] tx0 = $signed({1'b0, ow}) * $signed({9'd0, r_sw}) - $signed({9'd0, r_pad_left});
+                    for (int i = 0; i < 16; i++) begin
+                        max_vec[i] <= -8'sd128;
+                        sum_vec[i] <= 24'sd0;
+                    end
+                    ky     <= 8'd0;
+                    kx     <= 8'd0;
+                    tap_y  <= ty0;
+                    tap_x  <= tx0;
+                    win_x0 <= tx0;
+                    state  <= ST_POOL_INIT2;
+                end
+
+                ST_POOL_INIT2: begin
+                    automatic logic signed [16:0] gx0 = tap_x >>> 2;
+                    automatic logic [SB_AW-1:0]   go0 = SB_AW'(gx0 * $signed({9'd0, r_c_blks}));
+                    tap_grp_off  <= go0;
+                    win_grp_off0 <= go0;
+                    tap_row_base <= SB_AW'(tap_y * $signed({1'b0, r_in_row_sb}));
+                    p_more_c     <= (c_blk + 8'd1 < r_c_blks);
+                    p_more_w     <= (ow + 16'd1 < r_out_w);
+                    p_more_h     <= (oh + 16'd1 < r_out_h);
+                    state        <= ST_POOL_INIT3;
+                end
+
+                ST_POOL_INIT3: begin
+                    automatic logic [SB_AW-1:0] a0 = r_src0_sbase + tap_row_base + tap_grp_off + SB_AW'(c_blk);
+                    tap_addr_row <= a0;
+                    tap_addr     <= a0;
+                    tap_inb_r    <= p_inb;
+                    state        <= ST_POOL_TAP;
+                end
+
+                ST_POOL_TAP: begin
+                    if (kx + 8'd1 < r_kw) begin
+                        automatic logic signed [16:0] nx = tap_x + 17'sd1;
+                        kx       <= kx + 8'd1;
+                        tap_x    <= nx;
+                        if (tap_x[1:0] == 2'd3)
+                            tap_addr <= tap_addr + SB_AW'(r_c_blks);
+                        tap_inb_r <= !tap_y[16] && (tap_y[15:0] < r_in_h) &&
+                                     !nx[16] && (nx[15:0] < r_in_w);
+                    end else begin
+                        kx    <= 8'd0;
+                        tap_x <= win_x0;
+                        if (ky + 8'd1 < r_kh) begin
+                            automatic logic signed [16:0] ny = tap_y + 17'sd1;
+                            automatic logic [SB_AW-1:0]   nr = tap_addr_row + r_in_row_sb;
+                            ky           <= ky + 8'd1;
+                            tap_y        <= ny;
+                            tap_addr_row <= nr;
+                            tap_addr     <= nr;
+                            tap_inb_r    <= !ny[16] && (ny[15:0] < r_in_h) &&
+                                            !win_x0[16] && (win_x0[15:0] < r_in_w);
+                        end else begin
+                            state <= ST_POOL_D1;
+                        end
+                    end
+                end
+
+                ST_POOL_D1: state <= ST_POOL_D2;
+                ST_POOL_D2: state <= ST_POOL_D3;
+
+                ST_POOL_D3: begin
+                    if (r_mode == MODE_MAXPOOL) begin
+                        state <= ST_POOL_WR;
+                    end else begin
+                        div_ch <= 4'd0;
+                        state  <= ST_AVG_DIV_LD;
+                    end
+                end
+
+                ST_AVG_DIV_LD: begin
+                    automatic logic signed [23:0] sv = sum_vec[div_ch];
+                    div_neg  <= sv[23];
+                    div_num  <= sv[23] ? (-sv) : sv;
+                    div_rem  <= 24'd0;
+                    div_quot <= 24'd0;
+                    div_bit  <= 5'd23;
+                    state    <= ST_AVG_DIV_IT;
+                end
+
+                ST_AVG_DIV_IT: begin
+                    automatic logic [23:0] rem_n = {div_rem[22:0], div_num[div_bit]};
+                    if (rem_n >= {8'd0, r_pool_div}) begin
+                        div_rem  <= rem_n - {8'd0, r_pool_div};
+                        div_quot <= {div_quot[22:0], 1'b1};
+                    end else begin
+                        div_rem  <= rem_n;
+                        div_quot <= {div_quot[22:0], 1'b0};
+                    end
+                    if (div_bit == 5'd0)
+                        state <= ST_DIV_ROUND;
+                    else
+                        div_bit <= div_bit - 5'd1;
+                end
+
+                ST_DIV_ROUND: begin
+                    div_q_rnd <= div_quot + (((div_rem << 1) >= {8'd0, r_pool_div}) ? 24'd1 : 24'd0);
+                    state     <= ST_DIV_STORE;
+                end
+
+                ST_DIV_STORE: begin
+                    automatic logic signed [7:0] q8;
+                    if (div_neg) begin
+                        if (div_q_rnd >= 24'd128) q8 = -8'sd128;
+                        else                      q8 = -signed'(div_q_rnd[7:0]);
+                    end else begin
+                        if (div_q_rnd >= 24'd127) q8 = 8'sd127;
+                        else                      q8 = signed'(div_q_rnd[7:0]);
+                    end
+                    pool_wr_buf[div_ch*8 +: 8] <= q8;
+                    if (div_ch == 4'd15)
+                        state <= ST_POOL_WR;
+                    else begin
+                        div_ch <= div_ch + 4'd1;
+                        state  <= ST_AVG_DIV_LD;
+                    end
+                end
+
+                ST_POOL_WR: begin
+                    if (p_more_c) begin
+                        c_blk <= c_blk + 8'd1;
+                        state <= ST_POOL_INIT1;
+                    end else begin
+                        c_blk <= 8'd0;
+                        if (p_more_w) begin
+                            ow     <= ow + 16'd1;
+                            dst_sb <= dst_sb + 2'd1;
+                            if (dst_sb == 2'd3)
+                                dst_grp_base <= dst_grp_base + SB_AW'(r_c_blks);
+                            state <= ST_POOL_INIT1;
+                        end else begin
+                            ow <= 16'd0;
+                            dst_sb <= 2'd0;
+                            dst_row_base <= dst_row_base + r_out_row_sb;
+                            dst_grp_base <= dst_row_base + r_out_row_sb;
+                            if (p_more_h) begin
+                                oh    <= oh + 16'd1;
+                                state <= ST_POOL_INIT1;
+                            end else begin
+                                state <= ST_DONE;
+                            end
+                        end
+                    end
+                end
+
+                // =============================================================
+                // 64-Byte (4-SubBank Parallel) Elementwise FSM
+                // =============================================================
+                ST_EW_RD_A: state <= ST_EW_RD_B;
+                ST_EW_RD_B: state <= ST_EW_CAP_A;
+
+                ST_EW_CAP_A: begin
+                    automatic logic [511:0] va = {act_rd_data[3], act_rd_data[2], act_rd_data[1], act_rd_data[0]};
+                    ew_vec_a <= va;
+                    if (!binary_ew) begin
+                        // Capture URAM data without an arithmetic mux;
+                        // unary ReLU uses the existing registered RELU stage.
+                        ew_wr_buf <= va;
+                        state <= (r_mode == MODE_RELU) ? ST_EW_RELU :
+                                 (r_lut_en ? ST_EW_LUT_REQ : ST_EW_WR);
+                    end else begin
+                        state <= ST_EW_CAP_B;
+                    end
+                end
+
+                ST_EW_CAP_B: begin
+                    ew_vec_b <= r_bcast
+                        ? {4{act_rd_data[0]}}
+                        : {act_rd_data[3], act_rd_data[2], act_rd_data[1], act_rd_data[0]};
+                    state <= ST_EW_EXEC;
+                end
+
+                ST_EW_EXEC: begin
+                    if (r_mode == MODE_EW_MUL) begin
+                        for (int i = 0; i < 64; i++)
+                            products[i] <= signed'(ew_vec_a[i*8 +: 8]) * signed'(ew_vec_b[i*8 +: 8]);
+                        state <= ST_MUL_ADD;
+                    end else begin
+                        for (int i = 0; i < 64; i++) begin
+                            automatic logic signed [7:0] a = signed'(ew_vec_a[i*8 +: 8]);
+                            automatic logic signed [7:0] b = signed'(ew_vec_b[i*8 +: 8]);
+                            automatic logic signed [7:0] r;
+                            case (r_mode)
+                                MODE_EW_ADD: r = sat_add_i8(a, b);
+                                MODE_EW_SUB: r = sat_sub_i8(a, b);
+                                MODE_EW_MIN: r = (a < b) ? a : b;
+                                MODE_EW_MAX: r = (a > b) ? a : b;
+                                default:     r = a;
+                            endcase
+                            ew_wr_buf[i*8 +: 8] <= r;
+                        end
+                        state <= r_relu_en ? ST_EW_RELU : (r_lut_en ? ST_EW_LUT_REQ : ST_EW_WR);
+                    end
+                end
+
+                ST_MUL_ADD: begin
+                    for (int i = 0; i < 64; i++)
+                        prod_rnd[i] <= 17'(products[i]) + mul_round;
+                    state <= ST_MUL_SHIFT;
+                end
+
+                ST_MUL_SHIFT: begin
+                    for (int i = 0; i < 64; i++) begin
+                        automatic logic signed [16:0] sh = prod_rnd[i] >>> r_kw[3:0];
+                        automatic logic signed [7:0]  q;
+                        if (sh > 17'sd127)       q = 8'sd127;
+                        else if (sh < -17'sd128) q = -8'sd128;
+                        else                     q = sh[7:0];
+                        ew_wr_buf[i*8 +: 8] <= q;
+                    end
+                    state <= r_relu_en ? ST_EW_RELU : (r_lut_en ? ST_EW_LUT_REQ : ST_EW_WR);
+                end
+
+                ST_EW_RELU: begin
+                    for (int i = 0; i < 64; i++) begin
+                        if (ew_wr_buf[i*8 + 7])
+                            ew_wr_buf[i*8 +: 8] <= 8'd0;
+                    end
+                    state <= r_lut_en ? ST_EW_LUT_REQ : ST_EW_WR;
+                end
+
+                ST_EW_LUT_REQ:  state <= ST_EW_LUT_WAIT;
+                ST_EW_LUT_WAIT: state <= ST_EW_LUT_CAP;
+
+                ST_EW_LUT_CAP: begin
+                    ew_wr_buf <= ext_lut_values;
+                    state     <= ST_EW_WR;
+                end
+
+                ST_EW_WR: begin
+                    if (ew_idx + 16'd1 < r_num_words) begin
+                        ew_idx <= ew_idx + 16'd1;
+                        ew_src0_addr <= ew_src0_addr + SB_AW'(1);
+                        ew_dst_addr  <= ew_dst_addr + SB_AW'(1);
+                        if (r_bcast && c_blk + 8'd1 == r_c_blks)
+                            ew_src1_addr <= r_src1_sbase;
+                        else
+                            ew_src1_addr <= ew_src1_addr + SB_AW'(1);
+                        c_blk  <= (c_blk + 8'd1 == r_c_blks) ? 8'd0 : (c_blk + 8'd1);
+                        state  <= ST_EW_RD_A;
+                    end else begin
+                        state <= ST_DONE;
+                    end
+                end
+
+                ST_DONE: state <= ST_IDLE;
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+endmodule
+
+`default_nettype wire
