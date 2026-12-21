@@ -1,0 +1,333 @@
+# ANF-Compiler User Manual (ANF-ISA v1)
+
+**English** · [简体中文](ANF_COMPILER_MANUAL.zh-CN.md) · [Back to README](../../README.md) · [Compiler Developer Notes](../../compiler/README.md)
+
+**ANF-Compiler** is the native host compiler toolchain for the AMD Kria KV260 (`ANF-ISA v1`) NPU accelerator. It converts static ONNX models into bit-exact ANF deployment bundles (`manifest.json`, `program.bin`, `ddr_image.bin`, `golden*`) with **zero runtime Python/NumPy/ONNX dependencies**.
+
+---
+
+## 1. Overview & Architecture
+
+ANF-Compiler uses a decoupled **zero-CGO two-process architecture**:
+
+| Component | Binary | Language & Dependencies | Responsibilities |
+| --- | --- | --- | --- |
+| **Compiler Core** | `anf-cc` / `anf-cc.exe` | C++17 (zero third-party libraries) | ONNX Protobuf parsing, static shape inference, full-graph operator compatibility preflight, IEEE-754 round-half-to-even (`rint_even`) quantization, WP486 `[-127, +127]` packing, fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduling, workload/DDR/URAM/4-Queue DAE latency analysis, and built-in VM verification |
+| **Unified Frontend** | `anf` / `anf.exe` | Pure Go (`CGO_ENABLED=0`) | Single standalone binary providing scriptable **CLI**, SSH-friendly interactive **TUI**, and embedded offline zero-CDN **Web UI**, with decoupled JSON multi-language catalogs (`zh-CN`, `en-US`, plus `--locales-dir` overrides) |
+
+The frontend discovers target backends, memory banks, supported operators, and tuning parameters dynamically from `anf-cc targets --json` and forwards compile options via generic `--param <id>=<value>` flags over a versioned JSON/NDJSON protocol. New hardware revisions can add backend parameters in C++ without modifying Go frontend code.
+
+---
+
+## 2. Installation & Building from Source
+
+### 2.1 Using Standalone Release Archives
+
+Three pre-packaged standalone archives are supported (source repository itself remains source-only):
+
+| Platform | Archive | Runtime Requirements |
+| --- | --- | --- |
+| Windows 10/11 `x86_64` | `anf-compiler-v1.0.0-windows-amd64.zip` | None (statically linked, zero external DLLs) |
+| Linux `x86_64` | `anf-compiler-v1.0.0-linux-amd64.tar.gz` | `glibc >= 2.17` (tested on CentOS 7.9, Ubuntu 16.04–24.04) |
+| Linux `aarch64` | `anf-compiler-v1.0.0-linux-arm64.tar.gz` | `glibc` `libm`/`libc` (runs natively on KV260 Ubuntu 22.04) |
+
+Verify integrity and extract:
+
+```bash
+# Verify checksum against SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+
+# Linux
+tar -xzf anf-compiler-v1.0.0-linux-amd64.tar.gz
+cd anf-compiler-v1.0.0-linux-amd64
+./anf targets
+```
+
+```powershell
+# Windows (PowerShell)
+Expand-Archive anf-compiler-v1.0.0-windows-amd64.zip -DestinationPath .
+cd anf-compiler-v1.0.0-windows-amd64
+.\anf.exe targets
+```
+
+Package contents:
+- `anf` / `anf.exe` — Unified CLI / TUI / Web UI frontend
+- `anf-cc` / `anf-cc.exe` — Native C++17 compiler core (auto-discovered next to `anf`, via `--core-bin`, `ANF_CORE_BIN`, `../core/build/`, or `PATH`)
+- `locales/zh-CN.json`, `locales/en-US.json` — External JSON language catalogs (also embedded inside `anf`)
+- `ANF_COMPILER_MANUAL.md`, `ANF_COMPILER_MANUAL.zh-CN.md` — Offline bilingual manuals
+
+### 2.2 Building from Source
+
+**Requirements:**
+- C++17 compiler (GCC >= 8, Clang >= 7, MSVC, or MinGW-w64); CMake 3.16+ is optional on Linux.
+- Go 1.22+ for the frontend (`CGO_ENABLED=0`).
+
+```bash
+# Linux (auto-detects GCC >= 8 / /opt/rh/devtoolset-{11,10,9,8} / Clang >= 7;
+# falls back to direct g++ compilation if CMake >= 3.16 is missing, e.g. CentOS 7)
+bash compiler/core/scripts/build.sh
+
+# Cross-compile Go frontend for linux-amd64, linux-arm64, and windows-amd64
+bash compiler/cli/scripts/build.sh
+```
+
+```powershell
+# Windows (with MSYS2 UCRT64 or MinGW/Clang/MSVC on PATH; links -static on MinGW)
+powershell -File compiler/core/scripts/build.ps1
+
+# Cross-compile Go frontend for windows-amd64, linux-amd64, and linux-arm64
+powershell -File compiler/cli/scripts/build.ps1
+```
+
+> **Note for CentOS 7 (`glibc 2.17`):** `build.sh` automatically prepends `/opt/rh/devtoolset-*` to `PATH` and probes `-static-libstdc++` support. If `devtoolset-11-gcc-c++` is not installed, install it first so `g++` >= 8 is available.
+
+---
+
+## 3. Five-Minute Quick Start
+
+1. **Inspect your ONNX model and run full-graph compatibility preflight:**
+
+   ```bash
+   anf inspect --onnx resnet18.onnx
+   ```
+
+   Check `"compatible": true` and `"unsupported_count": 0`. If any node is incompatible, follow the reported `hint_key` / modification hints in Section 7 before compiling.
+
+2. **Compile into a ANF deployment bundle and verify on the built-in ANF-ISA VM:**
+
+   ```bash
+   # Classification (e.g. ResNet-18, LeNet)
+   anf compile --onnx resnet18.onnx --pipeline classification --out ./models/resnet18 --verify
+
+   # Detection (e.g. VFE-S, VFE-M) with optional calibration input sample
+   anf compile --onnx vfe_s.onnx --pipeline detection --sample input_nchw.npy --out ./models/vfe_s --verify
+   ```
+
+3. **Copy the generated bundle directory to KV260 and run on 250 MHz hardware:**
+
+   ```bash
+   # On KV260
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s --iters 30
+   ```
+
+---
+
+## 4. CLI Reference
+
+### 4.1 Global Flags
+
+Global flags may be placed **either before or after** the subcommand (for example, both `anf --lang zh-CN targets` and `anf targets --lang zh-CN` work):
+
+| Flag | Description |
+| --- | --- |
+| `--lang <code>` | Active locale code (`zh-CN`, `en-US`, or a custom `<lang>.json` code) |
+| `--locales-dir <dir>` | External directory of JSON locale files overriding/extending built-in catalogs |
+| `--core-bin <path>` | Explicit path to the `anf-cc` / `anf-cc.exe` executable |
+| `-h`, `--help` | Print localized usage summary |
+
+### 4.2 Frontend Subcommands (`anf`)
+
+| Command | Usage & Purpose |
+| --- | --- |
+| `tui` *(default)* | Launch interactive SSH terminal workbench (`anf` or `anf tui --onnx m.onnx --out ./out`) |
+| `web` | Start embedded offline Web UI (`anf web --addr 127.0.0.1:8080`) |
+| `targets` | Print JSON target schema, memory banks, supported ops, and parameter specs |
+| `inspect` | Parse ONNX graph and print shapes, opset, parameter count, suggested pipeline, and full-graph `compatibility` report |
+| `compile` | Run preflight compatibility check, compile ONNX to a v1.0.0 bundle, analyze metrics, and optionally verify on VM |
+| `analyze` | Compute MACs, DDR read/write traffic, URAM/LUT peaks, and 4-Queue DAE latency for an existing bundle |
+| `verify` | Run built-in ANF-ISA v1 VM verification comparing physical NHWC16 outputs against `golden*` |
+
+### 4.3 `anf compile` Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--onnx <path>` | *(required)* | Input static ONNX model file (batch = 1, NCHW) |
+| `--out <dir>` | *(required)* | Output directory for the ANF deployment bundle |
+| `--target <id>` | `kv260` | Target hardware backend ID |
+| `--pipeline <mode>` | `auto` | `auto` \| `classification` \| `detection` |
+| `--sample <path>` | *(synthetic)* | Optional `float32` NCHW `.npy` calibration sample |
+| `--freq <MHz>` | `250.0` | Target PL clock frequency used for latency estimation |
+| `--single-bank` | `false` | Disable `ACT_BANK1` (restricts execution to single activation bank) |
+| `--no-strip-fuse` | `false` | Disable multi-layer Conv/ConvTranspose strip fusion |
+| `--no-concat-fuse` | `false` | Disable detection-head Concat + 1×1 fusion |
+| `--no-wgt-cache` | `false` | Disable weight Ping/Pong residency & prefetching |
+| `--no-clear-tail` | `false` | Disable backward `clear_tail` zero-DMA pruning |
+| `--max-halo-overhead <f>` | `0.18` | Maximum allowed MAC recomputation ratio for strip chaining (`0.0–1.0`) |
+| `--verify` | `false` | Run built-in ANF-ISA VM verification immediately after compilation |
+
+### 4.4 Direct Core CLI (`anf-cc`)
+
+Advanced scripts can invoke `anf-cc` directly with `--json-events` (streaming NDJSON progress/result/error events), repeatable `--param <id>=<value>`, and `disassemble`:
+
+```bash
+anf-cc targets --json
+anf-cc compile --onnx model.onnx --out ./out --param pipeline=auto --param verify=true --json-events
+anf-cc disassemble --program ./out/program.bin --json
+```
+
+### 4.5 Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (and VM verification passed if requested) |
+| `1` | Compilation/inspection/CLI error (including `ANF_E_UNSUPPORTED_OP` with structured `issues` array) |
+| `2` | Invalid command flags or VM verification mismatch (`verify` failed) |
+
+---
+
+## 5. Interactive SSH TUI Guide (`anf tui`)
+
+Launch the TUI directly over local terminals or SSH sessions:
+
+```bash
+anf tui --onnx model.onnx --out ./bundle_out
+```
+
+- **Responsive Hero Header:** On terminals with width ≥ 92 columns and height ≥ 28 rows, the left side displays the colored `ANF / Compiler` ASCII banner alongside a right-hand status card (target backend, core version, active language pill, and live compatibility status). Smaller terminals automatically collapse to a compact single-line header.
+- **Four Workbench Tabs:**
+  1. **Compile** — Choose target hardware, edit `.onnx` path and output directory, inspect model summary and full-graph operator compatibility report (with per-node reasons and `→` modification hints).
+  2. **Parameters** — Dynamically generated from the backend's `TargetSchema` (pipeline, calibration `.npy`, PL clock, dual bank, fusion toggles, Halo limit, VM verify).
+  3. **Logs** — Live progress bar and streaming timestamped compiler diagnostics (including full incompatible-node listings if compilation is blocked).
+  4. **Analysis** — Logical/physical MACs, instruction counts, CJK-aligned URAM/WGT/LUT utilization gauges, DDR traffic, 4-Queue DAE `SERIAL` vs `OVERLAP` latency, and opcode distribution.
+
+### Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` or `1`–`4` | Switch tabs |
+| `↑` / `↓` (`k` / `j`) | Move selection cursor |
+| `Enter` / `Space` | Edit path/number, toggle boolean, or cycle enum/target |
+| `Esc` | Cancel current inline edit |
+| `i` | Inspect ONNX model & run full-graph compatibility preflight |
+| `c` | Compile bundle with live progress stream |
+| `L` / `l` | Toggle UI language live (`zh-CN` ↔ `en-US` / loaded locales) |
+| `q` / `Ctrl+C` | Quit |
+
+---
+
+## 6. Embedded Offline Web UI Guide (`anf web`)
+
+Start the zero-CDN embedded Web UI on localhost (or a headless Linux server):
+
+```bash
+anf web --addr 127.0.0.1:8080
+```
+
+When running on a remote Linux host or KV260 over SSH, forward the port locally and open `http://127.0.0.1:8080` in your browser:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 user@host
+```
+
+Key capabilities:
+- **Dual Input Modes:** Enter a server-side `.onnx` / `.npy` path or drag-and-drop upload directly from your browser.
+- **Live Compatibility Panel:** Clicking **Inspect Model** renders green “All compatible” status or red per-node issue cards with localized reasons and actionable modification hints (updates live when switching languages).
+- **Real-Time SSE Compilation:** Streams stage progress and full diagnostics without page reloads.
+- **Interactive Analysis & Export:** Visual KPI cards, URAM/WGT/LUT bars, DDR breakdown, 4-Queue DAE queue finish cycles, fused schedule table, one-click VM verify, and `.zip` bundle download (validated to require `manifest.json`).
+
+---
+
+## 7. Supported Operators, Compatibility Preflight & Graph Modification Guide
+
+### 7.1 Strict Full-Graph Preflight Behavior
+
+Both `anf inspect` and `anf compile` scan **every node** in the ONNX graph **before quantization**:
+- **Never silently skips unsupported nodes.**
+- Lists **every** incompatible node in one pass with: `node_index`, `node_name`, `op_type`, `reason_key`, `hint_key`, and technical `detail`.
+- Blocks `compile` immediately at `[5%]` with error code `ANF_E_UNSUPPORTED_OP` if any violation is found.
+
+### 7.2 Supported Operators (`kv260`)
+
+| Operator | Classification Pipeline | Detection Pipeline | Hardware / Attribute Constraints |
+| --- | :---: | :---: | --- |
+| `Conv` | Yes | Yes | Static weights, `group=1`, `dilations=[1,1]`, explicit padding or `VALID`, output width ≤ 1024 |
+| `ConvTranspose` | — | Yes | `group=1`, `dilations=[1,1]`, square kernel == stride (`1`/`2`/`4`), zero pad, upsample `Cout % 16 == 0` |
+| `BatchNormalization` | Yes | Yes | Inference mode; folded into preceding `Conv`/`ConvTranspose` |
+| `Relu`, `Sigmoid`, `HardSwish`, `LeakyRelu`, `SiLU` | Yes | Yes | Fused into convolution / 8-page activation LUT |
+| `Mul` *(fused SiLU only)* | — | Yes | Only accepted when directly matching `Sigmoid(x) * x` |
+| `Add` | Yes | Yes | Two same-shape inputs (no broadcasting) |
+| `MaxPool` | Yes | Yes | Single output, floor mode, `dilations=[1,1]` |
+| `AveragePool`, `GlobalAveragePool` | Yes | — | Classification head pooling |
+| `Flatten`, `Reshape`, `Gemm` | Yes | — | Classification head lowering |
+| `Resize` | — | Yes | Integer nearest-neighbor only (`mode='nearest'`, `asymmetric`, `floor`) |
+| `Split`, `Concat` | — | Yes | Channel axis, 16-channel aligned, matching H×W |
+| `Constant` | Yes | Yes | Read at compile time (not executed on PL) |
+
+### 7.3 Common Incompatible Operators & Actionable Fixes
+
+| Reported Issue / Op | Reason | Recommended Fix |
+| --- | --- | --- |
+| `Softmax` / `LogSoftmax` | Not implemented on PL | Move trailing Softmax to PS/CPU post-processing; export logits |
+| `Gelu` / `QuickGelu` / `Mish` / `Elu` / `Selu` / `Tanh` / `Softplus` / `Clip` | Unsupported activation | Replace with `Relu`, `Sigmoid`, `SiLU`, `HardSwish`, or `LeakyRelu` |
+| `LayerNormalization` / `GroupNormalization` / `InstanceNormalization` | Unsupported norm | Replace with `BatchNormalization` before export so it folds into Conv |
+| `MatMul` | Unsupported standalone matmul | Rewrite as `Gemm` (classification) or `1×1 Conv` |
+| `Transpose` / `Squeeze` / `Unsqueeze` / `Slice` / `Gather` | Layout transform unsupported | Simplify redundant shape ops; `Reshape`/`Flatten` only in classification head |
+| `Sub` / `Div` / `Pow` / `ReduceMean` / `ReduceSum` | Unsupported elementwise/reduce | Fold constant scaling into Conv/BN or offload to PS |
+| Standalone `Mul` | Only `Sigmoid(x)*x` SiLU is fused | Ensure `Mul` pairs with `Sigmoid(x)` or fold constant scale into Conv/BN |
+| `Conv` / `ConvTranspose` with `group != 1` | No grouped/depthwise Conv | Replace with standard `group=1` convolution before export |
+| `Conv` / `ConvTranspose` with `dilations != [1,1]` | No dilated Conv | Replace with standard `dilations=[1,1]` convolution |
+| `Resize` with `mode != 'nearest'` | Non-nearest interpolation | Re-export `Resize` with `mode='nearest'` |
+| Pipeline mismatch | Op belongs to the other pipeline | Switch `--pipeline` to `detection`, `classification`, or `auto` |
+
+---
+
+## 8. Multi-Language (`i18n`) & Community Translations
+
+No user-facing text is hardcoded in the Go frontend. All UI labels, diagnostics (`diag.*`), compatibility reasons/hints (`compat.*`), and progress logs (`log.stage.*`) live in JSON files under `locales/`.
+
+To add or customize a language without recompiling `anf`:
+1. Copy `locales/en-US.json` to `<my_locales>/ja-JP.json`.
+2. Translate all values while keeping **every key** and **`{placeholder}`** token unchanged (e.g. `{count}`, `{ins}`, `{bytes}`, `{bad}`, `{port}`, `{path}`).
+3. Launch with:
+
+   ```bash
+   anf --locales-dir /path/to/my_locales --lang ja-JP
+   ```
+
+---
+
+## 9. Deployment Bundle Layout & KV260 Execution
+
+A compiled bundle directory contains:
+
+| File | Description |
+| --- | --- |
+| `manifest.json` | ABI metadata (`isa: "ANF-ISA-v1"`, `min_hw_version: "1.0"`, `layout: "nhwc16"`), tensor offsets, scales, and segment pointers |
+| `program.bin` | Contiguous 256-bit `ANF-ISA v1` instruction stream |
+| `ddr_image.bin` | Initial packed DDR4 image (weights, LUTs, embedded program, and golden/input layout) |
+| `golden.bin`, `golden.npy` | Expected physical INT8 NHWC16 output bytes |
+| `golden_p16.npy` *(classification)* / `golden_heads.npz` *(detection)* | Logical expected outputs (`cls`, `box`, `dir` for VFE detection models) |
+| `sample_input.npy`, `input_nchw.npy` | Quantized NHWC16 and float32 NCHW sample inputs used for verification |
+
+On KV260, `runtime/run.sh` supports `--input-mode int8_nhwc16`, `fp32_nchw`, and `zero_copy`, plus `--iters <N>` and `--json <report.json>`. If `AXI_HUNG_LOCK` occurs on hardware, the runtime retains CMA memory and requires a system-level reset.
+
+---
+
+## 10. Troubleshooting & Empirical Verification
+
+### Common Issues
+
+| Symptom | Cause & Fix |
+| --- | --- |
+| `anf-cc not found` | Place `anf-cc` next to `anf`, set `ANF_CORE_BIN`, or pass `--core-bin <path>` |
+| `ANF_E_WP486_TRAP` | Weight value `-128` generated; WP486 dual-MAC strictly enforces `[-127, +127]` |
+| `ANF_E_ACT_OVERFLOW` / `WGT_OVERFLOW` | Strip/weight exceeds URAM bank capacity; verify `--dual-bank` is enabled (disable `--single-bank`) |
+| `ANF_E_LUT_OVERFLOW` | More than 8 distinct activation LUT pages required in one graph |
+| Garbled borders or clipped hero in TUI | Enlarge terminal to ≥ 92×28 for full ASCII hero (smaller terminals auto-collapse) |
+| `CentOS 7`: `No C++17-capable compiler` | Install `devtoolset-11-gcc-c++` (or `devtoolset-8/9/10`), then re-run `core/scripts/build.sh` |
+
+### Empirical Verification Summary
+
+All 9 generated outputs (`program.bin`, `ddr_image.bin`, `golden.bin` across ResNet-18, VFE-S, and LeNet) produced **100% identical SHA-256 hashes** across Windows 11 `x86_64`, CentOS 7.9 `x86_64` (`glibc 2.17`), and KV260 Ubuntu 22.04 `aarch64`, and matched pre-deployed KV260 reference bundles byte-for-byte.
+
+| Model | Mode | Mismatches (249.998 MHz HW) | HW (ms) | Wall (ms) | FPS | Cycles |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
+| ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
+| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
+| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
+| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
+| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |
+
+*Note on real VFE-M:* `vfe_m.onnx` was substituted with `vfe_s.onnx` for real-ONNX testing; wide multi-chunk VFE-M compilation was additionally verified using a synthetic VFE-M fixture.

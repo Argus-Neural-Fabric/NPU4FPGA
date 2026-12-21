@@ -1,0 +1,333 @@
+# ANF-Compiler 用户使用手册（ANF-ISA v1）
+
+[English](ANF_COMPILER_MANUAL.md) · **简体中文** · [返回仓库 README](../README.zh-CN.md) · [编译器开发说明](../../compiler/README.zh-CN.md)
+
+**ANF-Compiler** 是面向 AMD Kria KV260（`ANF-ISA v1`）NPU 加速器的原生主机编译器工具链。它将静态 ONNX 模型编译为逐字节兼容的 ANF 部署包（`manifest.json`、`program.bin`、`ddr_image.bin`、`golden*`），**运行期无需安装 Python、NumPy 或 ONNX 环境**。
+
+---
+
+## 1. 概述与架构
+
+ANF-Compiler 采用解耦的 **无 CGO 双进程架构**：
+
+| 组件 | 可执行文件 | 语言与依赖 | 核心职责 |
+| --- | --- | --- | --- |
+| **编译器核心** | `anf-cc` / `anf-cc.exe` | C++17（零第三方库） | ONNX Protobuf 线协议解析、静态形状推导、全图算子兼容性预检、匹配 NumPy 的 IEEE-754 偶舍入（`rint_even`）对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 调度、算力/DDR/URAM/4-Queue DAE 延时分析，以及内置虚拟机校验 |
+| **统一前端** | `anf` / `anf.exe` | 纯 Go（`CGO_ENABLED=0`） | 单文件同时提供脚本化 **CLI**、适配 SSH 的交互式 **TUI**，以及离线零 CDN 内嵌 **Web UI**，并内置解耦 JSON 多语言词典（`zh-CN`、`en-US`，支持 `--locales-dir` 外部覆盖扩展） |
+
+前端通过 `anf-cc targets --json` 动态获取硬件目标、片上存储 Bank、支持算子和可调参数 Schema，并通过通用 `--param <id>=<value>` 透传编译选项（版本化 JSON/NDJSON 协议）。后续演进硬件版本或新增参数时，无需修改 Go 前端代码。
+
+---
+
+## 2. 安装与源码构建
+
+### 2.1 使用独立发布压缩包
+
+支持以下三个平台的独立免安装压缩包（源码仓库本身保持 pure source-only）：
+
+| 平台 | 压缩包文件名 | 运行环境要求 |
+| --- | --- | --- |
+| Windows 10/11 `x86_64` | `anf-compiler-v1.0.0-windows-amd64.zip` | 无（`-static` 静态链接，零外部 DLL 依赖） |
+| Linux `x86_64` | `anf-compiler-v1.0.0-linux-amd64.tar.gz` | `glibc >= 2.17`（已于 CentOS 7.9 实测，兼容主流发行版） |
+| Linux `aarch64` | `anf-compiler-v1.0.0-linux-arm64.tar.gz` | 仅依赖 `libm`/`libc`（可直接在 KV260 Ubuntu 22.04 原生运行） |
+
+校验完整性并解压：
+
+```bash
+# 对照 SHA256SUMS.txt 校验压缩包哈希
+sha256sum -c SHA256SUMS.txt
+
+# Linux
+tar -xzf anf-compiler-v1.0.0-linux-amd64.tar.gz
+cd anf-compiler-v1.0.0-linux-amd64
+./anf targets
+```
+
+```powershell
+# Windows (PowerShell)
+Expand-Archive anf-compiler-v1.0.0-windows-amd64.zip -DestinationPath .
+cd anf-compiler-v1.0.0-windows-amd64
+.\anf.exe targets
+```
+
+压缩包目录结构：
+- `anf` / `anf.exe` — 统一 CLI / TUI / Web UI 前端
+- `anf-cc` / `anf-cc.exe` — 原生 C++17 编译器核心（按 `--core-bin` → `ANF_CORE_BIN` → 同目录 → `../core/build/` → `PATH` 顺序自动查找）
+- `locales/zh-CN.json`、`locales/en-US.json` — 外部多语言词典（二进制内已通过 `go:embed` 内嵌一份）
+- `ANF_COMPILER_MANUAL.md`、`ANF_COMPILER_MANUAL.zh-CN.md` — 离线中英双语手册
+
+### 2.2 从源码构建
+
+**环境要求：**
+- 支持 C++17 的编译器（GCC ≥ 8、Clang ≥ 7、MSVC 或 MinGW-w64）；Linux 上 CMake 3.16+ 为可选依赖。
+- Go 1.22+（`CGO_ENABLED=0`）。
+
+```bash
+# Linux 构建（自动识别 GCC >= 8 / /opt/rh/devtoolset-{11,10,9,8} / Clang >= 7；
+# 若系统无 CMake >= 3.16，如 CentOS 7，将自动回退为直接 g++ 编译）
+bash compiler/core/scripts/build.sh
+
+# 交叉编译三平台 Go 前端（linux-amd64 / linux-arm64 / windows-amd64）
+bash compiler/cli/scripts/build.sh
+```
+
+```powershell
+# Windows 构建（PATH 中需有 MSYS2 UCRT64 / MinGW / Clang / MSVC；MinGW 下默认 -static）
+powershell -File compiler/core/scripts/build.ps1
+
+# 交叉编译三平台 Go 前端（windows-amd64 / linux-amd64 / linux-arm64）
+powershell -File compiler/cli/scripts/build.ps1
+```
+
+> **CentOS 7（`glibc 2.17`）提示：** `build.sh` 会自动将 `/opt/rh/devtoolset-*` 前置到 `PATH` 并探测 `-static-libstdc++` 支持。若系统尚未安装 `devtoolset-11-gcc-c++`，请先安装后再执行构建脚本。
+
+---
+
+## 3. 五分钟快速上手
+
+1. **解析 ONNX 模型并执行全图算子兼容性体检：**
+
+   ```bash
+   anf inspect --onnx resnet18.onnx
+   ```
+
+   确认输出中包含 `"compatible": true` 与 `"unsupported_count": 0`。若发现不兼容节点，请根据返回的 `hint_key` 及本文第 7 节的改图建议调整后再编译。
+
+2. **编译生成 ANF 部署包，并使用内置虚拟机校验物理输出：**
+
+   ```bash
+   # 图像分类（如 ResNet-18、LeNet）
+   anf compile --onnx resnet18.onnx --pipeline classification --out ./models/resnet18 --verify
+
+   # 目标检测（如 VFE-S、VFE-M），可选传入校准样本 .npy
+   anf compile --onnx vfe_s.onnx --pipeline detection --sample input_nchw.npy --out ./models/vfe_s --verify
+   ```
+
+3. **拷贝部署包至 KV260 并在 250 MHz 硬件上验收：**
+
+   ```bash
+   # 在 KV260 板端执行
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s --iters 30
+   ```
+
+---
+
+## 4. 命令行参考（CLI）
+
+### 4.1 通用全局选项
+
+全局选项可放在子命令**之前或之后**（例如 `anf --lang zh-CN targets` 与 `anf targets --lang zh-CN` 均有效）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--lang <code>` | 界面语言代码（`zh-CN`、`en-US` 或外部词典文件名） |
+| `--locales-dir <dir>` | 外部 JSON 多语言词典目录，用于覆盖或新增语言 |
+| `--core-bin <path>` | 显式指定 `anf-cc` / `anf-cc.exe` 可执行文件路径 |
+| `-h`、`--help` | 输出当前语言的帮助说明 |
+
+### 4.2 前端子命令（`anf`）
+
+| 子命令 | 用法与说明 |
+| --- | --- |
+| `tui` *（默认）* | 启动交互式 SSH 终端工作台（`anf` 或 `anf tui --onnx m.onnx --out ./out`） |
+| `web` | 启动内嵌离线轻量 Web UI（`anf web --addr 127.0.0.1:8080`） |
+| `targets` | 输出硬件后端、存储 Bank、支持算子与参数 Schema JSON |
+| `inspect` | 解析 ONNX 图结构，输出形状、Opset、参数量、推荐流水线与全图 `compatibility` 体检报告 |
+| `compile` | 执行编译前全图体检、编译生成 ANF 部署包、输出分析报告并可选执行 VM 校验 |
+| `analyze` | 分析已有部署包的 MACs、DDR 读写流量、URAM/LUT 峰值与 4-Queue DAE 延时 |
+| `verify` | 在内置 ANF-ISA v1 虚拟机上逐字节核对物理 NHWC16 输出与 `golden*` |
+
+### 4.3 `anf compile` 参数详解
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--onnx <path>` | *（必填）* | 输入静态 ONNX 模型路径（batch = 1，NCHW） |
+| `--out <dir>` | *（必填）* | 输出 ANF 部署包目录 |
+| `--target <id>` | `kv260` | 目标硬件后端 ID |
+| `--pipeline <mode>` | `auto` | `auto` \| `classification` \| `detection` |
+| `--sample <path>` | *（合成样本）* | 可选 `float32` NCHW `.npy` 校准输入样本 |
+| `--freq <MHz>` | `250.0` | 用于延时评估的目标 PL 时钟频率 |
+| `--single-bank` | `false` | 禁用 `ACT_BANK1`（仅使用单个激活 Bank） |
+| `--no-strip-fuse` | `false` | 关闭连续 Conv/ConvTranspose Strip 条带融合 |
+| `--no-concat-fuse` | `false` | 关闭检测头 Concat + 1×1 融合 |
+| `--no-wgt-cache` | `false` | 关闭权重 Ping/Pong 驻留与跨层预取 |
+| `--no-clear-tail` | `false` | 关闭反向 `clear_tail` 尾部清零裁剪 |
+| `--max-halo-overhead <f>` | `0.18` | 条带融合允许的最大 Halo MAC 重算比例（`0.0–1.0`） |
+| `--verify` | `false` | 编译完成后立即运行内置 ANF-ISA 虚拟机校验 |
+
+### 4.4 直接调用底层核心（`anf-cc`）
+
+自动化脚本可直接调用 `anf-cc` 并启用 `--json-events`（输出 NDJSON 流式进度/结果/错误事件）、可重复的 `--param <id>=<value>` 以及 `disassemble`：
+
+```bash
+anf-cc targets --json
+anf-cc compile --onnx model.onnx --out ./out --param pipeline=auto --param verify=true --json-events
+anf-cc disassemble --program ./out/program.bin --json
+```
+
+### 4.5 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 执行成功（若指定 `--verify`，则代表校验 0 不匹配） |
+| `1` | 解析、编译或参数错误（包括附带结构化 `issues` 数组的 `ANF_E_UNSUPPORTED_OP`） |
+| `2` | 命令行标志语法错误，或 VM 校验发现物理输出不匹配 |
+
+---
+
+## 5. 交互式 SSH 终端界面（`anf tui`）
+
+直接在本机终端或 SSH 会话中启动：
+
+```bash
+anf tui --onnx model.onnx --out ./bundle_out
+```
+
+- **响应式 Hero 艺术字顶栏：** 当终端宽度 ≥ 92 列且高度 ≥ 28 行时，左侧显示青蓝渐变 `ANF / Compiler` ASCII 艺术字，右侧显示圆角信息卡（目标硬件、核心版本、语言胶囊与实时算子兼容性徽章）；更小的终端窗口会自动折叠为紧凑单行标题栏。
+- **四个工作台页签：**
+  1. **模型编译**：切换目标后端、编辑 `.onnx` 路径与输出目录、查看模型摘要与全图算子兼容性体检报告（含问题节点编号、名称、原因与 `→` 改图建议）。
+  2. **参数配置**：根据后端 `TargetSchema` 动态渲染所有基础与高级编译选项。
+  3. **进度与日志**：实时显示彩色进度条、时间戳阶段日志以及编译拦截时的完整不兼容节点清单。
+  4. **性能分析**：展示逻辑/物理 MACs、指令数、CJK 对齐的 URAM/WGT/LUT 水位条、DDR 流量、4-Queue DAE `SERIAL` 与 `OVERLAP` 预估延时及算子分布。
+
+### 快捷键一览
+
+| 按键 | 功能 |
+| --- | --- |
+| `Tab` / `Shift+Tab` 或 `1`–`4` | 切换页签 |
+| `↑` / `↓`（`k` / `j`） | 上下移动光标 |
+| `Enter` / `Space` | 编辑路径/数值、开关布尔项或循环切换枚举/目标 |
+| `Esc` | 取消当前行内编辑 |
+| `i` | 解析 ONNX 模型并执行全图算子兼容性体检 |
+| `c` | 开始编译并实时流式刷新进度与日志 |
+| `L` / `l` | 运行中热切换界面语言（`zh-CN` ↔ `en-US` / 已加载词典） |
+| `q` / `Ctrl+C` | 退出工作台 |
+
+---
+
+## 6. 内嵌离线 Web UI 指南（`anf web`）
+
+在本机或无桌面 Linux 服务器启动零 CDN 内嵌 Web UI：
+
+```bash
+anf web --addr 127.0.0.1:8080
+```
+
+远程 SSH 使用时，在本地做端口转发后浏览器打开 `http://127.0.0.1:8080`：
+
+```bash
+ssh -L 8080:127.0.0.1:8080 user@host
+```
+
+主要功能：
+- **双输入模式**：支持直接填写服务器本地 `.onnx` / `.npy` 路径，或通过浏览器拖拽上传文件。
+- **实时兼容性体检卡片**：点击「解析模型」后显示绿色「全部兼容」徽章或红色逐节点问题卡片（包含原因与改图建议，切换语言时实时重新渲染）。
+- **SSE 实时编译日志**：流式更新进度条、日志与错误信息，无需刷新页面。
+- **可视化分析与打包导出**：提供 KPI 卡片、URAM/WGT/LUT 水位图、DDR 分布、4-Queue DAE 队列完成周期、融合调度表、一键 VM 校验以及 `.zip` 部署包下载（下载接口强制校验 `manifest.json` 存在）。
+
+---
+
+## 7. 支持算子、全图兼容性预检与改图指南
+
+### 7.1 全图预检策略
+
+`anf inspect` 与 `anf compile` 均会在进入量化之前扫描**全图所有节点**：
+- **绝不静默跳过**任何不支持的算子或非法属性。
+- 一次性汇总**全部**问题节点，结构化输出 `node_index`、`node_name`、`op_type`、`reason_key`、`hint_key` 与 `detail`。
+- `compile` 阶段若检测到任意不兼容节点，将在 `[5%]` 立即以 `ANF_E_UNSUPPORTED_OP` 阻断编译。
+
+### 7.2 支持算子矩阵（`kv260`）
+
+| 算子 | 分类流水线 | 检测流水线 | 硬件 / 属性约束 |
+| --- | :---: | :---: | --- |
+| `Conv` | 支持 | 支持 | 常量权重、`group=1`、`dilations=[1,1]`、显式填充或 `VALID`、输出宽度 ≤ 1024 |
+| `ConvTranspose` | — | 支持 | `group=1`、`dilations=[1,1]`、方核且核长 == 步幅（`1`/`2`/`4`）、无填充、放大时 `Cout % 16 == 0` |
+| `BatchNormalization` | 支持 | 支持 | 推理模式，编译期折叠进前置 `Conv`/`ConvTranspose` |
+| `Relu`、`Sigmoid`、`HardSwish`、`LeakyRelu`、`SiLU` | 支持 | 支持 | 融合进卷积通路 / 8 页常驻激活 LUT |
+| `Mul` *（仅 SiLU 融合）* | — | 支持 | 仅当严格匹配 `Sigmoid(x) * x` 模式时允许 |
+| `Add` | 支持 | 支持 | 双输入同形状，不支持广播 |
+| `MaxPool` | 支持 | 支持 | 单输出、floor 模式、`dilations=[1,1]` |
+| `AveragePool`、`GlobalAveragePool` | 支持 | — | 分类头部池化 |
+| `Flatten`、`Reshape`、`Gemm` | 支持 | — | 分类头部展平与全连接映射 |
+| `Resize` | — | 支持 | 仅整数倍最近邻上采样（`mode='nearest'`、`asymmetric`、`floor`） |
+| `Split`、`Concat` | — | 支持 | 通道轴切分/拼接，16 通道对齐，输入高宽一致 |
+| `Constant` | 支持 | 支持 | 编译期读取，不在 PL 侧执行 |
+
+### 7.3 常见不兼容算子与修改建议
+
+| 报错算子 / 约束 | 原因 | 推荐修改方式 |
+| --- | --- | --- |
+| `Softmax` / `LogSoftmax` | PL 侧未实现 | 将末端 Softmax 移至 PS/CPU 后处理，仅导出前置 Logits |
+| `Gelu` / `QuickGelu` / `Mish` / `Elu` / `Selu` / `Tanh` / `Softplus` / `Clip` | 激活函数未支持 | 替换为硬件原生支持的 `Relu`、`Sigmoid`、`SiLU`、`HardSwish` 或 `LeakyRelu` |
+| `LayerNormalization` / `GroupNormalization` / `InstanceNormalization` | 归一化算子未支持 | 导出前替换为 `BatchNormalization` 以便折叠进卷积权重 |
+| `MatMul` | 独立矩阵乘未支持 | 改写为 `Gemm`（分类流水线）或 `1×1 Conv` |
+| `Transpose` / `Squeeze` / `Unsqueeze` / `Slice` / `Gather` | 布局变换未支持 | 简化多余维度变换；`Reshape`/`Flatten` 仅在分类头部支持 |
+| `Sub` / `Div` / `Pow` / `ReduceMean` / `ReduceSum` | 逐元素/归约未支持 | 将常量缩放折叠进 Conv/BN 或移至 PS 侧执行 |
+| 独立 `Mul` | 仅融合 `Sigmoid(x)*x` | 确认是否匹配 SiLU 模式，否则将常量缩放折叠进 Conv/BN |
+| `Conv` / `ConvTranspose`（`group != 1`） | 不支持分组/深度可分离卷积 | 导出前改为标准 `group=1` 卷积 |
+| `Conv` / `ConvTranspose`（`dilations != [1,1]`） | 不支持空洞卷积 | 改用 `dilations=[1,1]` 标准卷积 |
+| `Resize`（`mode != 'nearest'`） | 不支持双线性等插值 | 重新导出为 `mode='nearest'` |
+| 流水线不匹配 | 算子仅属于另一条流水线 | 将 `--pipeline` 切换为 `detection`、`classification` 或 `auto` |
+
+---
+
+## 8. 多语言（`i18n`）配置与社区翻译
+
+Go 前端无硬编码界面文字。所有标签、错误诊断（`diag.*`）、兼容性原因/建议（`compat.*`）与阶段日志（`log.stage.*`）均保存在 `locales/*.json` 中。
+
+无需重新编译即可新增或覆盖语言：
+1. 复制 `locales/en-US.json` 为 `<my_locales>/ja-JP.json`。
+2. 翻译文本值，同时保持**全部键名**与**`{占位符}`**（如 `{count}`、`{ins}`、`{bytes}`、`{bad}`、`{port}`、`{path}`）完全一致。
+3. 启动时指定：
+
+   ```bash
+   anf --locales-dir /path/to/my_locales --lang ja-JP
+   ```
+
+---
+
+## 9. 部署包结构与 KV260 板端运行
+
+编译输出目录包含以下文件：
+
+| 文件 | 说明 |
+| --- | --- |
+| `manifest.json` | ABI 元数据（`isa: "ANF-ISA-v1"`、`min_hw_version: "1.0"`、`layout: "nhwc16"`）、张量偏移、量化系数与指令段信息 |
+| `program.bin` | 连续 256-bit `ANF-ISA v1` 指令流 |
+| `ddr_image.bin` | 初始打包 DDR4 镜像（权重、LUT、内嵌指令流与缓冲布局） |
+| `golden.bin`、`golden.npy` | 期望物理 INT8 NHWC16 输出 |
+| `golden_p16.npy`（分类）/ `golden_heads.npz`（检测） | 期望逻辑输出（VFE 检测模型包含 `cls`、`box`、`dir`） |
+| `sample_input.npy`、`input_nchw.npy` | 量化后 NHWC16 与原始 float32 NCHW 校验样本 |
+
+KV260 上 `runtime/run.sh` 支持 `--input-mode int8_nhwc16`、`fp32_nchw`、`zero_copy` 以及 `--iters <N>`、`--json <report.json>`。若硬件触发 `AXI_HUNG_LOCK`，运行时会保留 CMA 缓冲区并需执行系统级复位。
+
+---
+
+## 10. 常见问题排查与实测验证汇总
+
+### 常见问题
+
+| 现象 | 原因与解决方法 |
+| --- | --- |
+| `anf-cc not found` | 将 `anf-cc` 放在 `anf` 同目录、设置 `ANF_CORE_BIN` 或传入 `--core-bin <path>` |
+| `ANF_E_WP486_TRAP` | 生成了 `-128` 非法权重；WP486 双 MAC 严格约束权重在 `[-127, +127]` |
+| `ANF_E_ACT_OVERFLOW` / `WGT_OVERFLOW` | 条带或权重超出 URAM 容量；确认未误开 `--single-bank` |
+| `ANF_E_LUT_OVERFLOW` | 单个模型需要的激活 LUT 页数超过硬件 8 页上限 |
+| TUI 边框错位或未显示大艺术字 | 将终端窗口放大至 ≥ 92×28（小屏会自动折叠为紧凑单行顶栏） |
+| CentOS 7 报缺少 C++17 编译器 | 安装 `devtoolset-11-gcc-c++`（或 `devtoolset-8/9/10`）后重跑 `core/scripts/build.sh` |
+
+### 实测验证结果
+
+ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制文件（`program.bin`、`ddr_image.bin`、`golden.bin`）在 Windows 11 `x86_64`、CentOS 7.9 `x86_64`（`glibc 2.17`）与 KV260 Ubuntu 22.04 `aarch64` 三个平台上生成的 **SHA-256 100% 完全一致**，且 `resnet18`、`vfe-s` 与 KV260 板上预置 KV260 参考包逐字节 0 差异。
+
+| 模型 | 模式 | 249.998 MHz 实板 Mismatches | HW (ms) | Wall (ms) | FPS | Cycles |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
+| ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
+| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
+| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
+| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
+| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |
+
+*VFE-M 说明：* 本地未提供真实 `vfe_m.onnx`，真实模型实测以 `vfe_s.onnx` 替代；宽通道多 chunk VFE-M 编译已通过合成模型完成功能校验。
