@@ -36,10 +36,11 @@ module nhwc_repack
         RP_IDLE   = 3'd0,
         RP_SETUP1 = 3'd1,
         RP_SETUP2 = 3'd2,
-        RP_RUN_4P = 3'd3, // 4-pixel parallel fast copy/slice/concat
-        RP_RUN_1P = 3'd4, // 1-pixel Depth2Space / Resize
-        RP_DRAIN  = 3'd5,
-        RP_DONE   = 3'd6
+        RP_SETUP3 = 3'd3,
+        RP_RUN_4P = 3'd4, // 4-pixel parallel fast copy/slice/concat
+        RP_RUN_1P = 3'd5, // 1-pixel Depth2Space / Resize
+        RP_DRAIN  = 3'd6,
+        RP_DONE   = 3'd7
     } rp_state_t;
 
     rp_state_t st;
@@ -55,6 +56,8 @@ module nhwc_repack
     logic [SB_AW-1:0] r_in_row_stride;  // in_wq * src_step
     logic [SB_AW-1:0] r_out_row_stride; // out_wq * dst_step
     logic [31:0]      r_total_grps;     // h * in_wq (for 4-pix fast copy)
+    logic [31:0]      r_last_grp;       // r_total_grps - 1 (cuts 32b add+cmp!)
+    (* dont_touch = "yes" *) logic busy_r;
 
     // 4-pixel fast loop counters
     logic [31:0]      fp_grp_idx;
@@ -69,15 +72,15 @@ module nhwc_repack
     logic [SB_AW-1:0] p_src_row_base, p_src_grp_base;
     logic [SB_AW-1:0] p_dst_row_base, p_dst_grp_base;
 
-    // 3-cycle URAM read latency pipeline (1-cyc registered req + 2-cyc URAM read)
-    logic             d0_v, d1_v, d2_v;
-    logic             d0_4p, d1_4p, d2_4p;
-    logic [1:0]       d0_src_sb, d1_src_sb, d2_src_sb;
-    logic [1:0]       d0_dst_sb, d1_dst_sb, d2_dst_sb;
-    logic [SB_AW-1:0] d0_dst_addr, d1_dst_addr, d2_dst_addr;
+    // 4-cycle URAM read latency pipeline (1 req reg + 2 URAM + 1 bank demux reg)
+    logic             d0_v, d1_v, d2_v, d3_v;
+    logic             d0_4p, d1_4p, d2_4p, d3_4p;
+    logic [1:0]       d0_src_sb, d1_src_sb, d2_src_sb, d3_src_sb;
+    logic [1:0]       d0_dst_sb, d1_dst_sb, d2_dst_sb, d3_dst_sb;
+    logic [SB_AW-1:0] d0_dst_addr, d1_dst_addr, d2_dst_addr, d3_dst_addr;
     logic [2:0]       drain_cnt;
 
-    assign busy        = (st != RP_IDLE);
+    assign busy        = busy_r;
     assign done        = (st == RP_DONE);
     assign act_rd.bank = r_src_bank;
     assign act_wr.bank = r_dst_bank;
@@ -127,17 +130,19 @@ module nhwc_repack
         if (!rst_n) begin
             wr_en_r <= 0;
         end else begin
-            wr_en_r <= d2_v ? (d2_4p ? 4'b1111 : (4'b0001 << d2_dst_sb)) : 0;
+            wr_en_r <= d3_v ? (d3_4p ? 4'b1111 : (4'b0001 << d3_dst_sb)) : 0;
         end
         for (int sb = 0; sb < 4; sb++) begin
-            wr_addr_r[sb] <= d2_dst_addr;
-            wr_data_r[sb] <= d2_4p ? act_rd.data[sb] : act_rd.data[d2_src_sb];
+            wr_addr_r[sb] <= d3_dst_addr;
+            wr_data_r[sb] <= d3_4p ? act_rd.data[sb] : act_rd.data[d3_src_sb];
         end
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st               <= RP_IDLE;
+            busy_r           <= 1'b0;
+            r_last_grp       <= '0;
             r_mode           <= '0;
             r_src_bank       <= 1'b0; r_dst_bank <= 1'b0;
             r_src_sbase      <= '0;   r_dst_sbase <= '0;
@@ -159,18 +164,18 @@ module nhwc_repack
             p_dst_row_base   <= '0;   p_dst_grp_base <= '0;
             rd_en_r          <= 4'b0000;
             rd_addr_r        <= '0;
-            d0_v             <= 1'b0; d1_v <= 1'b0; d2_v <= 1'b0;
-            d0_4p            <= 1'b0; d1_4p <= 1'b0; d2_4p <= 1'b0;
-            d0_src_sb        <= '0;   d1_src_sb <= '0; d2_src_sb <= '0;
-            d0_dst_sb        <= '0;   d1_dst_sb <= '0; d2_dst_sb <= '0;
-            d0_dst_addr      <= '0;   d1_dst_addr <= '0; d2_dst_addr <= '0;
+            d0_v             <= 1'b0; d1_v <= 1'b0; d2_v <= 1'b0; d3_v <= 1'b0;
+            d0_4p            <= 1'b0; d1_4p <= 1'b0; d2_4p <= 1'b0; d3_4p <= 1'b0;
+            d0_src_sb        <= '0;   d1_src_sb <= '0; d2_src_sb <= '0; d3_src_sb <= '0;
+            d0_dst_sb        <= '0;   d1_dst_sb <= '0; d2_dst_sb <= '0; d3_dst_sb <= '0;
+            d0_dst_addr      <= '0;   d1_dst_addr <= '0; d2_dst_addr <= '0; d3_dst_addr <= '0;
             drain_cnt        <= '0;
         end else begin
             // Stage 0: registered URAM read request (0 LUTs before top mux!)
             rd_en_r <= n_rd_en;
             for (int sb = 0; sb < 4; sb++) rd_addr_r[sb] <= n_rd_addr[sb];
 
-            // Advance 3-cycle pipe (1 req reg + 2 URAM latency)
+            // Advance 4-cycle pipe (1 req reg + 2 URAM latency + 1 bank demux reg)
             d0_v        <= (st == RP_RUN_4P) || (st == RP_RUN_1P);
             d0_4p       <= (st == RP_RUN_4P);
             d0_src_sb   <= p_x[1:0];
@@ -188,6 +193,12 @@ module nhwc_repack
             d2_src_sb   <= d1_src_sb;
             d2_dst_sb   <= d1_dst_sb;
             d2_dst_addr <= d1_dst_addr;
+
+            d3_v        <= d2_v;
+            d3_4p       <= d2_4p;
+            d3_src_sb   <= d2_src_sb;
+            d3_dst_sb   <= d2_dst_sb;
+            d3_dst_addr <= d2_dst_addr;
 
             case (st)
                 RP_IDLE: begin
@@ -208,6 +219,7 @@ module nhwc_repack
                         r_src_step   <= (cmd.src_step == 8'd0) ? 8'd1 : cmd.src_step;
                         r_dst_step   <= (cmd.dst_step == 8'd0) ? 8'd1 : cmd.dst_step;
                         r_groups     <= (cmd.groups == 8'd0) ? 8'd1 : cmd.groups;
+                        busy_r       <= 1'b1;
                         st           <= RP_SETUP1;
                     end
                 end
@@ -222,8 +234,13 @@ module nhwc_repack
 
                 RP_SETUP2: begin
                     automatic logic [15:0] out_wq_t = (r_out_w + 16'd3) >> 2;
-                    r_out_wq         <= out_wq_t[13:0];
-                    r_out_row_stride <= SB_AW'(out_wq_t[13:0]) * SB_AW'(r_dst_step);
+                    r_out_wq <= out_wq_t[13:0];
+                    st       <= RP_SETUP3;
+                end
+
+                RP_SETUP3: begin
+                    r_out_row_stride <= SB_AW'(r_out_wq) * SB_AW'(r_dst_step);
+                    r_last_grp       <= r_total_grps - 32'd1;
 
                     fp_grp_idx     <= 32'd0;
                     fp_g           <= 8'd0;
@@ -252,12 +269,12 @@ module nhwc_repack
                         fp_g <= fp_g + 8'd1;
                     end else begin
                         fp_g <= 8'd0;
-                        if (fp_grp_idx + 32'd1 < r_total_grps) begin
+                        if (fp_grp_idx != r_last_grp) begin
                             fp_grp_idx  <= fp_grp_idx + 32'd1;
                             fp_src_base <= fp_src_base + SB_AW'(r_src_step);
                             fp_dst_base <= fp_dst_base + SB_AW'(r_dst_step);
                         end else begin
-                            drain_cnt <= 3'd4;
+                            drain_cnt <= 3'd5;
                             st        <= RP_DRAIN;
                         end
                     end
@@ -304,7 +321,7 @@ module nhwc_repack
                                     if (p_y + 16'd1 < r_h) begin
                                         p_y <= p_y + 16'd1;
                                     end else begin
-                                        drain_cnt <= 3'd4;
+                                        drain_cnt <= 3'd5;
                                         st        <= RP_DRAIN;
                                     end
                                 end
@@ -320,7 +337,10 @@ module nhwc_repack
                         drain_cnt <= drain_cnt - 3'd1;
                 end
 
-                RP_DONE: st <= RP_IDLE;
+                RP_DONE: begin
+                    busy_r <= 1'b0;
+                    st     <= RP_IDLE;
+                end
                 default: st <= RP_IDLE;
             endcase
         end

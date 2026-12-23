@@ -17,15 +17,17 @@ module npu_ifetch_ring (
     logic [6:0] inflight;
     logic [127:0] lower;
     logic second;
+    logic [5:0] n_q;
+    logic [7:0] len_q;
     wire [7:0] room = 8'd128-{1'b0,addr[11:5]};
-    wire [5:0] batch = remaining > 32 ? 6'd32 : remaining[5:0];
+    wire [5:0] batch = (|remaining[31:6] || remaining[5]) ? 6'd32 : remaining[5:0];
     wire [5:0] n = room < {2'b0,batch} ? room[5:0] : batch;
     wire [9:0] occupancy = reserved-head;
     wire take = request && grant;
     wire put = beat && second;
     wire pop = (head != tail) && (!valid || consume);
     assign idle = inflight == 0 && !request;
-    assign len = {1'b0,n,1'b0}-1'b1;
+    assign len = len_q;
 
     always_ff @(posedge clk) begin
         if (!rst_n || start) begin
@@ -37,17 +39,22 @@ module npu_ifetch_ring (
             inflight <= 0;
             second <= 0;
             request <= 0;
+            n_q <= 0;
+            len_q <= 0;
             valid <= 0;
             error <= 0;
         end else begin
             if (abort_i) remaining <= request && !grant ? remaining : 0;
             if (take) begin
-                remaining <= abort_i ? 0 : remaining-{26'b0,n};
-                addr <= addr+{29'b0,n,5'b0};
-                reserved <= reserved+{4'b0,n};
+                remaining <= abort_i ? 0 : remaining-{26'b0,n_q};
+                addr <= addr+{29'b0,n_q,5'b0};
+                reserved <= reserved+{4'b0,n_q};
                 request <= 0;
-            end else if (!abort_i && occupancy <= 480 && remaining != 0 && inflight < 8)
+            end else if (!abort_i && !request && occupancy <= 480 && remaining != 0 && inflight < 8) begin
                 request <= 1;
+                n_q <= n;
+                len_q <= {1'b0,n,1'b0}-1'b1;
+            end
             case ({take,beat && last})
                 2'b10: inflight <= inflight+1'b1;
                 2'b01: inflight <= inflight-1'b1;

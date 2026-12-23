@@ -125,6 +125,21 @@ module npu_data_bridge
     assign act_wr.addr  = act_wr_addr_r;
     assign act_wr.data  = act_wr_data_r;
 
+    logic              wgt_wr_en_r;
+    logic [WGT_AW-1:0] wgt_wr_waddr_r;
+    logic [31:0]       wgt_wr_wstrb_r;
+    logic [255:0]      wgt_wr_data_r;
+
+    assign wgt_wr.en    = wgt_wr_en_r;
+    assign wgt_wr.waddr = wgt_wr_waddr_r;
+    assign wgt_wr.wstrb = wgt_wr_wstrb_r;
+    assign wgt_wr.data  = wgt_wr_data_r;
+
+    logic              n_wgt_wr_en;
+    logic [WGT_AW-1:0] n_wgt_wr_waddr;
+    logic [31:0]       n_wgt_wr_wstrb;
+    logic [255:0]      n_wgt_wr_data;
+
     logic             n_act_wr_bank;
     logic [3:0]       n_act_wr_en;
     logic [15:0]      n_act_wr_wstrb [0:3];
@@ -146,10 +161,10 @@ module npu_data_bridge
             n_act_wr_data[sb]  = dma_rd.data_out;
         end
 
-        wgt_wr.en    = 1'b0;
-        wgt_wr.waddr = rd_sram_addr[18:5];
-        wgt_wr.wstrb = 32'h0000_0000;
-        wgt_wr.data  = 256'd0;
+        n_wgt_wr_en    = 1'b0;
+        n_wgt_wr_waddr = rd_sram_addr[18:5];
+        n_wgt_wr_wstrb = 32'h0000_0000;
+        n_wgt_wr_data  = 256'd0;
 
         case (rd_state)
             RD_LD_CMD: begin
@@ -179,24 +194,24 @@ module npu_data_bridge
                     ? 16'hFFFF
                     : ((16'h0001 << rd_bytes_left[3:0]) - 16'd1);
                 dma_rd.data_ready = 1'b1;
-                wgt_wr.en         = dma_rd.data_valid;
-                wgt_wr.waddr      = rd_sram_addr[18:5];
+                n_wgt_wr_en       = dma_rd.data_valid;
+                n_wgt_wr_waddr    = rd_sram_addr[18:5];
                 if (rd_sram_addr[4]) begin
-                    wgt_wr.wstrb = {bmask, 16'h0000};
-                    wgt_wr.data  = {dma_rd.data_out, 128'd0};
+                    n_wgt_wr_wstrb = {bmask, 16'h0000};
+                    n_wgt_wr_data  = {dma_rd.data_out, 128'd0};
                 end else begin
-                    wgt_wr.wstrb = {16'h0000, bmask};
-                    wgt_wr.data  = {128'd0, dma_rd.data_out};
+                    n_wgt_wr_wstrb = {16'h0000, bmask};
+                    n_wgt_wr_data  = {128'd0, dma_rd.data_out};
                 end
             end
 
             RD_LD_WGT_WAIT: dma_rd.data_ready = 1'b1;
 
             RD_LD_WGT_UNPACK: begin
-                wgt_wr.en    = 1'b1;
-                wgt_wr.waddr = rd_sram_addr[18:5];
-                wgt_wr.wstrb = 32'h0000_0001 << rd_sram_addr[4:0];
-                wgt_wr.data  = {32{rd_beat_buf[rd_lane_idx*8 +: 8]}};
+                n_wgt_wr_en    = 1'b1;
+                n_wgt_wr_waddr = rd_sram_addr[18:5];
+                n_wgt_wr_wstrb = 32'h0000_0001 << rd_sram_addr[4:0];
+                n_wgt_wr_data  = {32{rd_beat_buf[rd_lane_idx*8 +: 8]}};
             end
 
             default: ;
@@ -232,9 +247,11 @@ module npu_data_bridge
             act_wr_en_r       <= 4'b0000;
             act_wr_wstrb_r    <= '0;
             act_wr_addr_r     <= '0;
-            act_wr_data_r     <= '0;
+            wgt_wr_en_r       <= 1'b0;
+            wgt_wr_waddr_r    <= '0;
+            wgt_wr_wstrb_r    <= '0;
         end else begin
-            // 1-cycle registered ACT_BANK write port (breaks AXI/AG -> URAM RDB_WR_B!)
+            // 1-cycle registered ACT_BANK & WGT_URAM write ports
             act_wr_bank_r <= n_act_wr_bank;
             act_wr_en_r   <= n_act_wr_en;
             for (int sb = 0; sb < 4; sb++) begin
@@ -242,6 +259,10 @@ module npu_data_bridge
                 act_wr_addr_r[sb]  <= n_act_wr_addr[sb];
                 act_wr_data_r[sb]  <= n_act_wr_data[sb];
             end
+            wgt_wr_en_r    <= n_wgt_wr_en;
+            wgt_wr_waddr_r <= n_wgt_wr_waddr;
+            wgt_wr_wstrb_r <= n_wgt_wr_wstrb;
+            wgt_wr_data_r  <= n_wgt_wr_data;
 
             gp_rd_done        <= 1'b0;
             ag_rd_start       <= 1'b0;
@@ -453,15 +474,15 @@ module npu_data_bridge
     logic [1:0]            ag_wr_bank;
     logic [SB_AW-1:0]      ag_wr_addr;
 
-    // 8-entry ring skid FIFO matching 1-cyc req reg + 2-cyc URAM read latency + AXI backpressure
+    // 8-entry ring skid FIFO matching 1-cyc req reg + 2-cyc URAM + 1-cyc bank demux reg
     logic [127:0]          st_fifo [0:7];
     logic [2:0]            st_rd_ptr, st_wr_ptr;
     logic [3:0]            st_cnt;
-    logic                  st_pipe0_v, st_pipe1_v, st_pipe2_v;
-    logic [1:0]            st_pipe0_sb, st_pipe1_sb, st_pipe2_sb;
+    logic                  st_pipe0_v, st_pipe1_v, st_pipe2_v, st_pipe3_v;
+    logic [1:0]            st_pipe0_sb, st_pipe1_sb, st_pipe2_sb, st_pipe3_sb;
     logic [19:0]           st_rd_words_left, st_tx_words_left;
 
-    wire [3:0] st_occupancy = st_cnt + {3'd0, st_pipe0_v} + {3'd0, st_pipe1_v} + {3'd0, st_pipe2_v};
+    wire [3:0] st_occupancy = st_cnt + {3'd0, st_pipe0_v} + {3'd0, st_pipe1_v} + {3'd0, st_pipe2_v} + {3'd0, st_pipe3_v};
     wire       st_can_issue = (wr_state == WR_ST_FAST) &&
                               (st_rd_words_left != 20'd0) &&
                               ag_wr_active &&
@@ -568,15 +589,16 @@ module npu_data_bridge
             st_pipe0_v       <= 1'b0;
             st_pipe1_v       <= 1'b0;
             st_pipe2_v       <= 1'b0;
+            st_pipe3_v       <= 1'b0;
             st_pipe0_sb      <= 2'd0;
             st_pipe1_sb      <= 2'd0;
             st_pipe2_sb      <= 2'd0;
+            st_pipe3_sb      <= 2'd0;
             st_rd_words_left <= 20'd0;
             st_tx_words_left <= 20'd0;
             act_rd_bank_r    <= 1'b0;
             act_rd_en_r      <= 4'b0000;
             act_rd_addr_r    <= '0;
-            for (int i = 0; i < 8; i++) st_fifo[i] <= 128'd0;
         end else begin
             // 1-cycle registered ACT_BANK read port (breaks AG -> URAM ADDR_A!)
             act_rd_bank_r <= n_act_rd_bank;
@@ -595,6 +617,7 @@ module npu_data_bridge
                 st_pipe0_v <= 1'b0;
                 st_pipe1_v <= 1'b0;
                 st_pipe2_v <= 1'b0;
+                st_pipe3_v <= 1'b0;
                 st_cnt     <= 4'd0;
                 st_rd_ptr  <= 3'd0;
                 st_wr_ptr  <= 3'd0;
@@ -654,13 +677,14 @@ module npu_data_bridge
                             st_pipe0_v       <= 1'b0;
                             st_pipe1_v       <= 1'b0;
                             st_pipe2_v       <= 1'b0;
+                            st_pipe3_v       <= 1'b0;
                             wr_state         <= WR_ST_FAST;
                         end
                     end
 
                     WR_ST_FAST: begin
                         automatic logic do_issue = ag_wr_step;
-                        automatic logic do_push  = st_pipe2_v;
+                        automatic logic do_push  = st_pipe3_v;
                         automatic logic do_pop   = (st_cnt != 4'd0) && dma_wr.data_ready;
 
                         if (dma_wr.done)
@@ -672,12 +696,14 @@ module npu_data_bridge
                         st_pipe1_sb <= st_pipe0_sb;
                         st_pipe2_v  <= st_pipe1_v;
                         st_pipe2_sb <= st_pipe1_sb;
+                        st_pipe3_v  <= st_pipe2_v;
+                        st_pipe3_sb <= st_pipe2_sb;
 
                         if (do_issue)
                             st_rd_words_left <= st_rd_words_left - 20'd1;
 
                         if (do_push) begin
-                            st_fifo[st_wr_ptr] <= act_rd.data[st_pipe2_sb];
+                            st_fifo[st_wr_ptr] <= act_rd.data[st_pipe3_sb];
                             st_wr_ptr          <= st_wr_ptr + 3'd1;
                         end
 

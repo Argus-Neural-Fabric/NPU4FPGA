@@ -173,8 +173,20 @@ module anf_npu_top
     wire host_start_pulse = start && config_ok;
     wire abort_i = draining || locked;
     wire clear_i = start;
-    logic rst_int_n;
-    always_ff @(posedge clk) rst_int_n <= rst_n && !abort_i && !start;
+    // Per-engine dedicated local reset registers (cuts 3.7 ns cross-chip reset tree!)
+    wire rst_int_next = rst_n && !abort_i && !start;
+    (* dont_touch = "yes" *) logic rst_conv_n;
+    (* dont_touch = "yes" *) logic rst_vec_n;
+    (* dont_touch = "yes" *) logic rst_repack_n;
+    (* dont_touch = "yes" *) logic rst_dma_n;
+    (* dont_touch = "yes" *) logic rst_bank_n;
+    always_ff @(posedge clk) begin
+        rst_conv_n   <= rst_int_next;
+        rst_vec_n    <= rst_int_next;
+        rst_repack_n <= rst_int_next;
+        rst_dma_n    <= rst_int_next;
+        rst_bank_n   <= rst_int_next;
+    end
 
     logic         fetch_req, load_req, fetch_grant, load_grant, load_ready, load_valid, bad_id;
     logic [39:0]  fetch_addr, load_addr;
@@ -270,10 +282,12 @@ module anf_npu_top
         .data(m_axi_rdata), .last(m_axi_rlast), .valid(fetched_valid), .idle(fetch_idle),
         .error(fetch_error), .word_o(fetched), .consume(pop)
     );
+    logic [31:0] last_pos;
+    logic        at_last;
     npu_dae_decode decode (
         .clk, .rst_n, .start, .available(valid), .advance(transfer), .checked,
         .word_i(checking), .stream_off_i(stream_off), .limit_i(ddr_limit),
-        .stream_end_i(stream_end[32:0]), .last_i(position == count-1), .fault_o(decode_error)
+        .stream_end_i(stream_end[32:0]), .last_i(at_last), .fault_o(decode_error)
     );
     npu_dae_sched scheduler (
         .clk, .rst_n, .clear_i, .run_i(running), .overlap_i(overlap), .word_i,
@@ -299,12 +313,16 @@ module anf_npu_top
             locked    <= 0;
             cause     <= 0;
             position  <= 0;
+            last_pos  <= 0;
+            at_last   <= 0;
             watchdog  <= 0;
         end else if (start && !busy) begin
             busy      <= config_ok;
             cause     <= config_ok ? 0 : 5;
             completed <= 0;
             position  <= 0;
+            last_pos  <= count - 32'd1;
+            at_last   <= (count == 32'd1);
             watchdog  <= 0;
         end else if (busy && !locked) begin
             if (draining) begin
@@ -319,7 +337,10 @@ module anf_npu_top
             end else if (ended && bus_idle) begin
                 busy      <= 0;
                 completed <= 1;
-            end else if (transfer) position <= position + 1'b1;
+            end else if (transfer) begin
+                position <= position + 1'b1;
+                at_last  <= ((position + 32'd1) == last_pos);
+            end
         end
     end
 
@@ -466,7 +487,7 @@ module anf_npu_top
         .MAX_M_TILE_GRP (512)
     ) u_ws_conv (
         .clk             (clk),
-        .rst_n           (rst_int_n),
+        .rst_n           (rst_conv_n),
         .cmd_valid       (conv_cmd_valid),
         .cmd             (conv_cmd),
         .act_rd0         (cv_rd0_if.master),
@@ -487,7 +508,7 @@ module anf_npu_top
 
     nhwc_repack #(.SB_AW(SB_AW)) u_repack (
         .clk    (clk),
-        .rst_n  (rst_int_n),
+        .rst_n  (rst_repack_n),
         .start  (vec_cmd_valid && repack),
         .cmd    (repack_cmd),
         .act_rd (rp_rd_if.master),
@@ -498,7 +519,7 @@ module anf_npu_top
 
     nhwc_vec_engine #(.SB_AW(SB_AW)) u_nhwc_vec (
         .clk       (clk),
-        .rst_n     (rst_int_n),
+        .rst_n     (rst_vec_n),
         .cmd_valid (vec_cmd_valid && !repack && !loading),
         .cmd       (vec_cmd),
         .act_rd    (vc_rd_if.master),
@@ -518,7 +539,7 @@ module anf_npu_top
         .WGT_AW     (WGT_AW)
     ) u_dma_bridge (
         .clk              (clk),
-        .rst_n            (rst_int_n),
+        .rst_n            (rst_dma_n),
         .host_start_pulse (host_start_pulse),
         .ddr_base         (reg_ddr_base),
         .dma_error        (dma_error),
@@ -544,14 +565,24 @@ module anf_npu_top
     logic cv_rd1_bank_d1,  cv_rd1_bank_d2;
     logic dma_rd_bank_d1,  dma_rd_bank_d2;
 
-    logic [3:0][127:0] comp_act_dout;
+    // 1-cycle registered Bank0/Bank1 read demuxes (breaks URAM288 -> cross-chip 4:1 rotator!)
+    // Total ACT URAM read latency seen by engines: 2-cyc URAM OREG + 1-cyc demux reg = 3 cycles.
+    logic [3:0][127:0] comp_act_dout_r;
+    logic [3:0][127:0] cv_rd1_dout_r;
+    logic [3:0][127:0] dma_act_dout_r;
+
+    always_ff @(posedge clk) begin
+        comp_act_dout_r <= comp_rd_bank_d2 ? act1_rd0_if.data : act0_rd0_if.data;
+        cv_rd1_dout_r   <= cv_rd1_bank_d2  ? act1_rd1_if.data : act0_rd1_if.data;
+        dma_act_dout_r  <= dma_rd_bank_d2  ? act1_rd0_if.data : act0_rd0_if.data;
+    end
+
     always_comb begin
-        comp_act_dout     = comp_rd_bank_d2 ? act1_rd0_if.data : act0_rd0_if.data;
-        cv_rd0_if.data    = comp_act_dout;
-        vc_rd_if.data     = comp_act_dout;
-        rp_rd_if.data     = comp_act_dout;
-        cv_rd1_if.data    = cv_rd1_bank_d2  ? act1_rd1_if.data : act0_rd1_if.data;
-        dma_act_rd_if.data = dma_rd_bank_d2 ? act1_rd0_if.data : act0_rd0_if.data;
+        cv_rd0_if.data     = comp_act_dout_r;
+        vc_rd_if.data      = comp_act_dout_r;
+        rp_rd_if.data      = comp_act_dout_r;
+        cv_rd1_if.data     = cv_rd1_dout_r;
+        dma_act_rd_if.data = dma_act_dout_r;
     end
 
     wire comp_rd_owner = rp_busy || conv_busy || vec_busy;
@@ -693,7 +724,7 @@ module anf_npu_top
 
     // Pipeline read-bank selects 2 cycles to match URAM OREG latency
     always_ff @(posedge clk) begin
-        if (!rst_int_n) begin
+        if (!rst_bank_n) begin
             comp_rd_bank_d1 <= 1'b0;
             comp_rd_bank_d2 <= 1'b0;
             cv_rd1_bank_d1  <= 1'b0;

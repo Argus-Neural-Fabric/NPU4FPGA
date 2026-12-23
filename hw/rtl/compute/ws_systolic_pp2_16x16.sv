@@ -100,7 +100,10 @@ module ws_systolic_pp2_16x16 #(
     (* dont_touch = "yes" *) logic                        w_we_g      [0:NGRP-1];
     (* dont_touch = "yes" *) logic [$clog2(SEG_ROWS)-1:0] w_pair_g    [0:NGRP-1];
     (* dont_touch = "yes" *) logic                        w_wr_bank_g [0:NGRP-1];
-    logic [2*COLS*8-1:0]                                  w_wr_data_r;
+    (* dont_touch = "yes" *) logic signed [7:0]           w_lo_g0     [0:COLS-1];
+    (* dont_touch = "yes" *) logic signed [7:0]           w_lo_g1     [0:COLS-1];
+    (* dont_touch = "yes" *) logic signed [7:0]           w_hi_g0     [0:COLS-1];
+    (* dont_touch = "yes" *) logic signed [7:0]           w_hi_g1     [0:COLS-1];
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -124,7 +127,12 @@ module ws_systolic_pp2_16x16 #(
             else if (w_we && any_neg128)
                 w_illegal_sticky <= 1'b1;
         end
-        w_wr_data_r <= w_wr_data;
+        for (int cc = 0; cc < COLS; cc++) begin
+            w_lo_g0[cc] <= signed'(w_wr_data[cc*8 +: 8]);
+            w_lo_g1[cc] <= signed'(w_wr_data[cc*8 +: 8]);
+            w_hi_g0[cc] <= signed'(w_wr_data[(COLS + cc)*8 +: 8]);
+            w_hi_g1[cc] <= signed'(w_wr_data[(COLS + cc)*8 +: 8]);
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -152,11 +160,13 @@ module ws_systolic_pp2_16x16 #(
                 .ROWS     (ROWS)
             ) u_col (
                 .clk          (clk),
-                .w_we         (w_we_g[G]),
-                .w_pair       (w_pair_g[G]),
-                .w_wr_bank    (w_wr_bank_g[G]),
-                .w_wr_data_lo (signed'(w_wr_data_r[c*8 +: 8])),
-                .w_wr_data_hi (signed'(w_wr_data_r[(COLS + c)*8 +: 8])),
+                .w_we            (w_we_g[G]),
+                .w_pair          (w_pair_g[G]),
+                .w_wr_bank       (w_wr_bank_g[G]),
+                .w_wr_data_lo_0  (w_lo_g0[c]),
+                .w_wr_data_lo_1  (w_lo_g1[c]),
+                .w_wr_data_hi_0  (w_hi_g0[c]),
+                .w_wr_data_hi_1  (w_hi_g1[c]),
                 .a0_in        (a0_mesh[c]),
                 .a1_in        (a1_mesh[c]),
                 .bank_in      (bank_mesh[c]),

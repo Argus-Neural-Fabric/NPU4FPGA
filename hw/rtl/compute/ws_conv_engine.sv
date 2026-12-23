@@ -149,10 +149,11 @@ module ws_conv_engine
     logic [SB_AW-1:0]    a_dst_row_base;
     logic [SB_AW-1:0]    a_dst_addr;
 
-    // Writeback completion counter
+    // Writeback completion counter & registered busy (0-LUT URAM mux select!)
     logic [IDX_W:0]      wb_cnt;
+    (* dont_touch = "yes" *) logic busy_r;
 
-    assign busy = (state != ST_IDLE);
+    assign busy = busy_r;
     assign done = (state == ST_DONE);
 
     function automatic logic signed [16:0] calc_iw0(input logic [7:0] kx, input logic [7:0] pl);
@@ -216,14 +217,14 @@ module ws_conv_engine
         .out_pix     (fetch_out_pix)
     );
 
-    // 4-cycle activation metadata pipe matching 4-cycle act_4pix_fetcher latency
-    logic             ad1_emit,  ad2_emit,  ad3_emit,  ad4_emit;
-    logic             ad1_bank,  ad2_bank,  ad3_bank,  ad4_bank;
-    logic             ad1_first, ad2_first, ad3_first, ad4_first;
-    logic             ad1_last,  ad2_last,  ad3_last,  ad4_last;
-    logic [3:0]       ad1_pv,    ad2_pv,    ad3_pv,    ad4_pv;
-    logic [SB_AW-1:0] ad1_waddr, ad2_waddr, ad3_waddr, ad4_waddr;
-    logic [IDX_W-1:0] ad1_pidx,  ad2_pidx,  ad3_pidx,  ad4_pidx;
+    // 5-cycle activation metadata pipe matching 5-cycle act_4pix_fetcher latency
+    logic             ad1_emit,  ad2_emit,  ad3_emit,  ad4_emit,  ad5_emit;
+    logic             ad1_bank,  ad2_bank,  ad3_bank,  ad4_bank,  ad5_bank;
+    logic             ad1_first, ad2_first, ad3_first, ad4_first, ad5_first;
+    logic             ad1_last,  ad2_last,  ad3_last,  ad4_last,  ad5_last;
+    logic [3:0]       ad1_pv,    ad2_pv,    ad3_pv,    ad4_pv,    ad5_pv;
+    logic [SB_AW-1:0] ad1_waddr, ad2_waddr, ad3_waddr, ad4_waddr, ad5_waddr;
+    logic [IDX_W-1:0] ad1_pidx,  ad2_pidx,  ad3_pidx,  ad4_pidx,  ad5_pidx;
 
     // =========================================================================
     // Quad-Pixel 16x16 WP486 Systolic Array (512 DSP48E2, 1,024 MACs/cyc)
@@ -234,10 +235,10 @@ module ws_conv_engine
     logic signed [31:0] sa_p2 [0:COLS-1];
     logic signed [31:0] sa_p3 [0:COLS-1];
 
-    wire [127:0] sa_act0 = ad4_emit ? fetch_out_pix[0] : 128'd0;
-    wire [127:0] sa_act1 = ad4_emit ? fetch_out_pix[1] : 128'd0;
-    wire [127:0] sa_act2 = ad4_emit ? fetch_out_pix[2] : 128'd0;
-    wire [127:0] sa_act3 = ad4_emit ? fetch_out_pix[3] : 128'd0;
+    wire [127:0] sa_act0 = ad5_emit ? fetch_out_pix[0] : 128'd0;
+    wire [127:0] sa_act1 = ad5_emit ? fetch_out_pix[1] : 128'd0;
+    wire [127:0] sa_act2 = ad5_emit ? fetch_out_pix[2] : 128'd0;
+    wire [127:0] sa_act3 = ad5_emit ? fetch_out_pix[3] : 128'd0;
 
     ws_systolic_pp4_16x16 u_systolic (
         .clk              (clk),
@@ -251,7 +252,7 @@ module ws_conv_engine
         .act1_vec_in      (sa_act1),
         .act2_vec_in      (sa_act2),
         .act3_vec_in      (sa_act3),
-        .act_bank_in      (ad4_bank),
+        .act_bank_in      (ad5_bank),
         .w_illegal_pulse  (sa_ill_pulse),
         .w_illegal_sticky (sa_ill_sticky),
         .p0_out           (sa_p0),
@@ -268,8 +269,8 @@ module ws_conv_engine
     localparam int TAG_DLY = 12;
 
     wire [TAG_W-1:0] tag_in = {
-        ad4_emit, ad4_first, ad4_last,
-        ad4_pv, ad4_waddr, ad4_pidx
+        ad5_emit, ad5_first, ad5_last,
+        ad5_pv, ad5_waddr, ad5_pidx
     };
     logic [TAG_W-1:0] tag_sr [0:TAG_DLY-1];
 
@@ -374,6 +375,7 @@ module ws_conv_engine
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state           <= ST_IDLE;
+            busy_r          <= 1'b0;
             r_src0_bank     <= 1'b0;
             r_dst_bank      <= 1'b0;
             r_dp_rd_avail   <= 1'b0;
@@ -452,19 +454,14 @@ module ws_conv_engine
             a_ih            <= '0; a_iw <= '0;
             a_row_g0_base   <= '0; a_pix_g0 <= '0;
             a_dst_row_base  <= '0; a_dst_addr <= '0;
-            ad1_emit        <= 1'b0; ad2_emit  <= 1'b0; ad3_emit  <= 1'b0; ad4_emit  <= 1'b0;
-            ad1_bank        <= 1'b0; ad2_bank  <= 1'b0; ad3_bank  <= 1'b0; ad4_bank  <= 1'b0;
-            ad1_first       <= 1'b0; ad2_first <= 1'b0; ad3_first <= 1'b0; ad4_first <= 1'b0;
-            ad1_last        <= 1'b0; ad2_last  <= 1'b0; ad3_last  <= 1'b0; ad4_last  <= 1'b0;
-            ad1_pv          <= '0;   ad2_pv    <= '0;   ad3_pv    <= '0;   ad4_pv    <= '0;
-            ad1_waddr       <= '0;   ad2_waddr <= '0;   ad3_waddr <= '0;   ad4_waddr <= '0;
-            ad1_pidx        <= '0;   ad2_pidx  <= '0;   ad3_pidx  <= '0;   ad4_pidx  <= '0;
+            ad1_emit        <= 1'b0; ad2_emit  <= 1'b0; ad3_emit  <= 1'b0; ad4_emit  <= 1'b0; ad5_emit  <= 1'b0;
+            ad1_bank        <= 1'b0; ad2_bank  <= 1'b0; ad3_bank  <= 1'b0; ad4_bank  <= 1'b0; ad5_bank  <= 1'b0;
+            ad1_first       <= 1'b0; ad2_first <= 1'b0; ad3_first <= 1'b0; ad4_first <= 1'b0; ad5_first <= 1'b0;
+            ad1_last        <= 1'b0; ad2_last  <= 1'b0; ad3_last  <= 1'b0; ad4_last  <= 1'b0; ad5_last  <= 1'b0;
+            ad1_pv          <= '0;   ad2_pv    <= '0;   ad3_pv    <= '0;   ad4_pv    <= '0;   ad5_pv    <= '0;
+            ad1_waddr       <= '0;   ad2_waddr <= '0;   ad3_waddr <= '0;   ad4_waddr <= '0;   ad5_waddr <= '0;
+            ad1_pidx        <= '0;   ad2_pidx  <= '0;   ad3_pidx  <= '0;   ad4_pidx  <= '0;   ad5_pidx  <= '0;
             wb_cnt          <= '0;
-            for (int c = 0; c < COLS; c++) begin
-                ch_bias[c]  <= '0;
-                ch_scale[c] <= '0;
-                r_bias[c]   <= '0;
-            end
         end else begin
             // Registered WGT_URAM Port A request + 3-cycle WGT & 4-cycle ACT latency pipes
             wgt_rd_en_r    <= n_wgt_rd_en;
@@ -484,13 +481,13 @@ module ws_conv_engine
             ad1_waddr <= a_dst_addr;
             ad1_pidx  <= a_pidx;
 
-            ad2_emit  <= ad1_emit;  ad3_emit  <= ad2_emit;  ad4_emit  <= ad3_emit;
-            ad2_bank  <= ad1_bank;  ad3_bank  <= ad2_bank;  ad4_bank  <= ad3_bank;
-            ad2_first <= ad1_first; ad3_first <= ad2_first; ad4_first <= ad3_first;
-            ad2_last  <= ad1_last;  ad3_last  <= ad2_last;  ad4_last  <= ad3_last;
-            ad2_pv    <= ad1_pv;    ad3_pv    <= ad2_pv;    ad4_pv    <= ad3_pv;
-            ad2_waddr <= ad1_waddr; ad3_waddr <= ad2_waddr; ad4_waddr <= ad3_waddr;
-            ad2_pidx  <= ad1_pidx;  ad3_pidx  <= ad2_pidx;  ad4_pidx  <= ad3_pidx;
+            ad2_emit  <= ad1_emit;  ad3_emit  <= ad2_emit;  ad4_emit  <= ad3_emit;  ad5_emit  <= ad4_emit;
+            ad2_bank  <= ad1_bank;  ad3_bank  <= ad2_bank;  ad4_bank  <= ad3_bank;  ad5_bank  <= ad4_bank;
+            ad2_first <= ad1_first; ad3_first <= ad2_first; ad4_first <= ad3_first; ad5_first <= ad4_first;
+            ad2_last  <= ad1_last;  ad3_last  <= ad2_last;  ad4_last  <= ad3_last;  ad5_last  <= ad4_last;
+            ad2_pv    <= ad1_pv;    ad3_pv    <= ad2_pv;    ad4_pv    <= ad3_pv;    ad5_pv    <= ad4_pv;
+            ad2_waddr <= ad1_waddr; ad3_waddr <= ad2_waddr; ad4_waddr <= ad3_waddr; ad5_waddr <= ad4_waddr;
+            ad2_pidx  <= ad1_pidx;  ad3_pidx  <= ad2_pidx;  ad4_pidx  <= ad3_pidx;  ad5_pidx  <= ad4_pidx;
 
             if (wb_fire)
                 wb_cnt <= wb_cnt + (IDX_W+1)'(1);
@@ -533,6 +530,7 @@ module ws_conv_engine
                         param_word    <= 2'd0;
                         r_scale       <= cmd.flags[2] ? cmd.imm[7:0] : 8'd1;
                         r_shift       <= cmd.flags[2] ? cmd.imm[15:8] : 8'd0;
+                        busy_r        <= 1'b1;
                         state         <= ST_SETUP;
                     end
                 end
@@ -678,19 +676,15 @@ module ws_conv_engine
                 end
 
                 // -------------------------------------------------------------
-                // 2-Cycle Weight Pre-Issue (matches 3-cyc WGT + 3-cyc PP4 == 4-cyc fetcher + 2!)
+                // 1-Cycle Weight Pre-Issue (matches 3-cyc WGT + 3-cyc PP4 == 5-cyc fetcher + 1!)
                 // -------------------------------------------------------------
                 ST_PRE_W0: begin
                     wgt_ptr <= wgt_ptr + WGT_AW'(1);
                     w_cyc   <= CNT_W'(1);
-                    state   <= ST_PRE_W1;
-                end
-
-                ST_PRE_W1: begin
-                    wgt_ptr <= wgt_ptr + WGT_AW'(1);
-                    w_cyc   <= CNT_W'(2);
                     state   <= ST_RUN;
                 end
+
+                ST_PRE_W1: state <= ST_RUN;
 
                 // -------------------------------------------------------------
                 // Continuous K-Block & 4-Pixel Spatial Streaming
@@ -810,7 +804,10 @@ module ws_conv_engine
                     end
                 end
 
-                ST_DONE: state <= ST_IDLE;
+                ST_DONE: begin
+                    busy_r <= 1'b0;
+                    state  <= ST_IDLE;
+                end
 
                 default: state <= ST_IDLE;
             endcase
