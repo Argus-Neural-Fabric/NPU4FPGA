@@ -118,7 +118,20 @@ module act_4pix_fetcher #(
         end
     end
 
-    // 4-cycle metadata delay pipe (1-cyc req reg + 2-cyc URAM + 1-cyc bank demux reg)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 4-Cycle URAM Read Metadata Pipe & Fanout Cap
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Align subbank rotation/inbound metadata with the 4-cycle read path
+     *         (`1-cyc req reg + 2-cyc URAM OREG + 1-cyc top bank demux reg`),
+     *         producing valid `out_pix` on cycle 5.
+     * @details `(* max_fanout = 32 *)` on `d3_*` limits fanout into the 512-bit
+     *          4x4 barrel rotator; datapath registers `hold_p0/p1` and `out_pix`
+     *          intentionally omit async reset to avoid bloating `rst_conv_n`.
+     * @warning Keep stage count locked to `anf_npu_top.comp_act_dout_r` and
+     *          `ws_conv_engine.ad1..ad5` / `ST_PRE_W0`.
+     */
+    // =========================================================================
     logic       d0_v,     d1_v,     d2_v,     d3_v;
     logic       d0_sw2,   d1_sw2,   d2_sw2;
     logic       d0_dp,    d1_dp,    d2_dp;

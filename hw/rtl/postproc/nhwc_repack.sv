@@ -55,6 +55,18 @@ module nhwc_repack
     logic [7:0]       r_row_phase_step; // sx * groups (for D2S)
     logic [SB_AW-1:0] r_in_row_stride;  // in_wq * src_step
     logic [SB_AW-1:0] r_out_row_stride; // out_wq * dst_step
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Setup Split, Precomputed Bound & Busy Flop
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Break setup DSP-to-DSP cascade (`RP_SETUP2 -> RP_SETUP3`),
+     *         precompute `r_last_grp = r_total_grps - 1` to replace a 32-bit
+     *         increment+compare in `RP_RUN_4P`, and drive `busy` from a
+     *         dedicated `dont_touch` flip-flop (`busy_r`).
+     * @warning Do NOT fold `r_out_row_stride` back into `RP_SETUP2` (causes
+     *          DSP->DSP violation at >260 MHz) or remove `busy_r` `dont_touch`.
+     */
+    // =========================================================================
     logic [31:0]      r_total_grps;     // h * in_wq (for 4-pix fast copy)
     logic [31:0]      r_last_grp;       // r_total_grps - 1 (cuts 32b add+cmp!)
     (* dont_touch = "yes" *) logic busy_r;
@@ -72,7 +84,16 @@ module nhwc_repack
     logic [SB_AW-1:0] p_src_row_base, p_src_grp_base;
     logic [SB_AW-1:0] p_dst_row_base, p_dst_grp_base;
 
-    // 4-cycle URAM read latency pipeline (1 req reg + 2 URAM + 1 bank demux reg)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 4-Cycle URAM Read Pipe (`d0..d3`, `drain=5`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Matches `1-cyc req reg + 2-cyc URAM OREG + 1-cyc top bank demux`
+     *         read latency (`anf_npu_top.comp_act_dout_r`).
+     * @warning LATENCY CONTRACT: Keep `d0..d3` depth and `drain_cnt <= 3'd5`
+     *          locked to `anf_npu_top.comp_act_dout_r`.
+     */
+    // =========================================================================
     logic             d0_v, d1_v, d2_v, d3_v;
     logic             d0_4p, d1_4p, d2_4p, d3_4p;
     logic [1:0]       d0_src_sb, d1_src_sb, d2_src_sb, d3_src_sb;

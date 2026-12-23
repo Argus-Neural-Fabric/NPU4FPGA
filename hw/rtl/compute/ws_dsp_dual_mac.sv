@@ -34,8 +34,18 @@ module ws_dsp_dual_mac_col #(
 )(
     input  wire                        clk,
 
-    // Dual-row shadow weight write port: writes (row = w_pair) and (row = w_pair + SEG_ROWS)
-    // Split into top/bottom half copies to cut vertical routing span inside DSP columns.
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Split Quarter-Column Weight Write Ports
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Accept pre-replicated quarter-column weight copies (`lo_0/lo_1`,
+     *         `hi_0/hi_1`) from `ws_systolic_pp2_16x16` to halve vertical wire
+     *         span along the 16-DSP48E2 column.
+     * @warning Keep the `0..3` / `4..7` split loops intact; collapsing back to
+     *          a single `w_wr_data_lo/hi` port re-exposes the vertical DSP route
+     *          bottleneck at >260 MHz.
+     */
+    // =========================================================================
     input  wire                        w_we,
     input  wire [$clog2(SEG_ROWS)-1:0] w_pair,
     input  wire                        w_wr_bank,

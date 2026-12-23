@@ -149,7 +149,16 @@ module ws_conv_engine
     logic [SB_AW-1:0]    a_dst_row_base;
     logic [SB_AW-1:0]    a_dst_addr;
 
-    // Writeback completion counter & registered busy (0-LUT URAM mux select!)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Registered Engine Busy (`busy_r`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Drive top-level URAM arbitration mux select directly from a
+     *         dedicated `dont_touch` flip-flop instead of `(state != ST_IDLE)`.
+     * @warning Removing `busy_r` or `dont_touch` adds FSM decode LUTs in front
+     *          of the high-fanout ACT URAM Port A/B muxes.
+     */
+    // =========================================================================
     logic [IDX_W:0]      wb_cnt;
     (* dont_touch = "yes" *) logic busy_r;
 
@@ -217,7 +226,19 @@ module ws_conv_engine
         .out_pix     (fetch_out_pix)
     );
 
-    // 5-cycle activation metadata pipe matching 5-cycle act_4pix_fetcher latency
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 5-Cycle Activation Metadata Pipe (`ad1..ad5`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Matches the 5-cycle total `act_4pix_fetcher` latency (`1 req reg`
+     *         + `2 URAM OREG` + `1 top bank demux reg` + `1 fetcher out_pix`).
+     * @warning MUST stay synchronized with `act_4pix_fetcher.d0..d3`,
+     *          `anf_npu_top.comp_act_dout_r`, and `ST_PRE_W0` weight pre-issue.
+     *          Also note `ch_bias`/`ch_scale`/`r_bias` intentionally omit async
+     *          reset (always overwritten during `ST_LOAD_PARAM`) to reduce
+     *          `rst_conv_n` fanout.
+     */
+    // =========================================================================
     logic             ad1_emit,  ad2_emit,  ad3_emit,  ad4_emit,  ad5_emit;
     logic             ad1_bank,  ad2_bank,  ad3_bank,  ad4_bank,  ad5_bank;
     logic             ad1_first, ad2_first, ad3_first, ad4_first, ad5_first;
@@ -675,9 +696,19 @@ module ws_conv_engine
                     state          <= ST_PRE_W0;
                 end
 
+                // =============================================================
+                // [TIMING-CRITICAL @ 300 MHz] 1-Cycle Weight Pre-Issue Alignment
                 // -------------------------------------------------------------
-                // 1-Cycle Weight Pre-Issue (matches 3-cyc WGT + 3-cyc PP4 == 5-cyc fetcher + 1!)
-                // -------------------------------------------------------------
+                /**
+                 * @brief  Align shadow-weight arrival with activation arrival
+                 *         at the systolic array:
+                 *         `WGT path (3-cyc WGT_URAM + 3-cyc PP4 load = 6 cyc)`
+                 *         `== ACT path (5-cyc fetcher + 1-cyc ST_PRE_W0 = 6 cyc)`.
+                 * @warning Do NOT restore the v1.0.0 2-cycle (`ST_PRE_W0 ->
+                 *          ST_PRE_W1`) pre-issue unless the top-level ACT bank
+                 *          demux register (`comp_act_dout_r`) is also removed.
+                 */
+                // =============================================================
                 ST_PRE_W0: begin
                     wgt_ptr <= wgt_ptr + WGT_AW'(1);
                     w_cyc   <= CNT_W'(1);

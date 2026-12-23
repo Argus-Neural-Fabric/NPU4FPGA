@@ -17,6 +17,21 @@ module npu_ifetch_ring (
     logic [6:0] inflight;
     logic [127:0] lower;
     logic second;
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Pre-Registered Burst Length (`n_q`, `len_q`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Latch burst instruction count `n_q` and AXI `arlen` (`len_q`) at
+     *         the cycle `request` rises, and use bit-OR clamp for `batch`.
+     * @details In v1.0.0, `remaining -> batch -> n -> len/addr/reserved` ran
+     *          combinationally on `take` (14 logic levels, worst post-synth
+     *          path at 250 MHz). Pre-registering `n_q`/`len_q` when `!request`
+     *          cuts the grant-to-update path cleanly and requires `!request`
+     *          guard so `n_q`/`len_q` remain stable until `grant`.
+     * @warning Do NOT remove the `!request` guard or compute `len`/`remaining`
+     *          directly from combinational `n` on `take`.
+     */
+    // =========================================================================
     logic [5:0] n_q;
     logic [7:0] len_q;
     wire [7:0] room = 8'd128-{1'b0,addr[11:5]};

@@ -69,7 +69,22 @@ module act_lut_64lane_8page #(
         endcase
     end
 
-    // 8-cluster replicated write & page pipeline (each cluster drives 4 RAMB18E2)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 8-Cluster BRAM Write & Bypass Mux Replication
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Fan out LUT write control/address/data/page and bypass select
+     *         across 8 `dont_touch` register clusters (each serving 4 of the
+     *         32 RAMB18E2 primitives or 64 of the 512 output bypass bits).
+     * @details Because write control is now pipelined by 1 cycle, the FSM
+     *          MUST pass through `WRITE_DRAIN` before `FINISH` so the final
+     *          word (`ptr == 7'd127`) commits to all 32 BRAMs before `done`.
+     * @warning Do NOT remove `dont_touch`, merge clusters, or delete
+     *          `WRITE_DRAIN`: removing clusters restores the 1->32 RAMB18E2
+     *          route bottleneck; removing `WRITE_DRAIN` drops the last 2 bytes
+     *          of every LUT page load!
+     */
+    // =========================================================================
     (* dont_touch = "yes" *) logic        wr_en_g   [0:7];
     (* dont_touch = "yes" *) logic [6:0]  wr_addr_g [0:7];
     (* dont_touch = "yes" *) logic [15:0] wr_data_g [0:7];

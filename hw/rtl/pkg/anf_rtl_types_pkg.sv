@@ -1,5 +1,15 @@
 // =============================================================================
 // anf_rtl_types_pkg.sv - Synthesizable Packed Command Types (Vivado 2023.2 Safe)
+// -----------------------------------------------------------------------------
+/**
+ * @file   anf_rtl_types_pkg.sv
+ * @brief  Packed command structs shared between `anf_npu_top` and the Conv,
+ *         Vec, Repack, and DMA engines.
+ * @warning [VIVADO-2023.2-SYNTH] Keep this package compiled BEFORE any module
+ *          that imports it in `hw/fpga/kv260/tcl/rtl.tcl` and `verif/scripts/`.
+ *          Do NOT expose `typedef struct packed` ports directly to Vivado Block
+ *          Design; keep them strictly internal below `anf_npu_wrapper.v`.
+ */
 // =============================================================================
 `default_nettype none
 

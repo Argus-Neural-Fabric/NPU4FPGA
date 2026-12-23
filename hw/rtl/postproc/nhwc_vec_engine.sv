@@ -92,7 +92,24 @@ module nhwc_vec_engine
     logic [7:0]       r_kh, r_kw, r_sh, r_sw, r_pad_top, r_pad_left;
     logic [15:0]      r_num_words;
     logic             r_relu_en, r_lut_en, r_bcast;
-    // Replicated high-fanout 64-lane control registers
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Replicated 64-Lane Controls & Pool Accumulators
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  1) Replicate high-fanout 64-lane controls with `dont_touch`:
+     *            `r_bcast_sb[0:3]` (16 B/copy), `r_mode_g[0:3]` (16 lanes/copy),
+     *            `r_kw_g[0:7]` & `mul_round_g[0:7]` (8 lanes/copy).
+     *         2) Track running `win_y_base`/`win_x_base` (`+= r_sh`/`r_sw`)
+     *            instead of `oh * r_sh` / `ow * r_sw` in `ST_POOL_INIT1`,
+     *            eliminating 2 DSP48E2 multiplies and their setup path.
+     *         3) Omit async reset on wide data arrays (`ew_vec_a/b`, `ew_wr_buf`,
+     *            `pool_wr_buf`, `tap_data_r`, `products`, `prod_rnd`) to free
+     *            >3,600 async CLR pins from `rst_vec_n`.
+     * @warning Do NOT strip `dont_touch` or merge replicated control arrays:
+     *          `r_bcast` and `mul_round` were the #1/#3 worst routed paths on
+     *          the 250 MHz baseline (`+0.033 ns` / `+0.054 ns`).
+     */
+    // =========================================================================
     (* dont_touch = "yes" *) logic               r_bcast_sb  [0:3];
     (* dont_touch = "yes" *) logic [3:0]         r_mode_g    [0:3];
     (* dont_touch = "yes" *) logic [3:0]         r_kw_g      [0:7];
@@ -102,7 +119,7 @@ module nhwc_vec_engine
 
     wire binary_ew = (r_mode == MODE_EW_ADD) || ((r_mode >= 4'd4) && (r_mode <= 4'd7));
 
-    // Pool iteration indices
+    // Pool iteration indices (win_y_base / win_x_base replace oh*r_sh / ow*r_sw DSPs)
     logic [15:0]      oh, ow;
     logic signed [16:0] win_y_base, win_x_base;
     logic [7:0]       c_blk, ky, kx;
@@ -117,7 +134,20 @@ module nhwc_vec_engine
     wire p_inb = !tap_y[16] && (tap_y[15:0] < r_in_h) &&
                  !tap_x[16] && (tap_x[15:0] < r_in_w);
 
-    // Pool 1-cyc req reg + 2-cycle URAM + 1-cycle bank demux reg + 1-cycle capture
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Registered ACT Read & 5-Stage Pool Latency Pipe
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  1) Register `act_rd_{bank,en,addr}_r` to break `state -> URAM
+     *            ADDR_B` (0 LUTs before top mux).
+     *         2) Match total 4-cycle read latency (`1 req reg + 2 URAM OREG +
+     *            1 top bank demux reg`) plus 1-cycle `tap_data_r` capture via
+     *            `pd0..pd4`, `ST_POOL_D0..D3 -> ST_EW_WAIT2` (Pool) and
+     *            `ST_EW_RD_A/B -> ST_EW_WAIT -> ST_EW_WAIT2 -> ST_EW_CAP_A` (EW).
+     * @warning LATENCY CONTRACT: Keep `pd0..pd4` and `ST_POOL_D0`/`ST_EW_WAIT`/
+     *          `ST_EW_WAIT2` locked to `anf_npu_top.comp_act_dout_r`.
+     */
+    // =========================================================================
     logic         pd0_v, pd1_v, pd2_v, pd3_v, pd4_v;
     logic         pd0_inb, pd1_inb, pd2_inb, pd3_inb, pd4_inb;
     logic [1:0]   pd0_sb, pd1_sb, pd2_sb, pd3_sb;
@@ -617,6 +647,19 @@ module nhwc_vec_engine
                     state <= ST_MUL_SHIFT;
                 end
 
+                // =============================================================
+                // [TIMING-CRITICAL @ 300 MHz] Split Shift & Saturate Pipeline
+                // -------------------------------------------------------------
+                /**
+                 * @brief  Separate 64-lane arithmetic right shift (`ST_MUL_SHIFT`)
+                 *         from INT8 saturation (`ST_MUL_SAT`) across a register
+                 *         boundary, using bit-slice overflow checks instead of
+                 *         17-bit signed comparators.
+                 * @warning Re-merging shift + saturate into one state produces
+                 *          an 8-level LUT chain across all 64 lanes (~3.6 ns)
+                 *          that fails 280-300 MHz.
+                 */
+                // =============================================================
                 ST_MUL_SHIFT: begin
                     for (int g = 0; g < 8; g++) begin
                         for (int l = 0; l < 8; l++) begin

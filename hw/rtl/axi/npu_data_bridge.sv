@@ -125,6 +125,19 @@ module npu_data_bridge
     assign act_wr.addr  = act_wr_addr_r;
     assign act_wr.data  = act_wr_data_r;
 
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Registered WGT_URAM & ACT_BANK Write Ports
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Register `wgt_wr_*_r` (and `act_wr_*_r`) for 1 cycle before
+     *         driving the on-chip URAM write muxes; omit async reset on wide
+     *         data payloads (`act_wr_data_r`, `wgt_wr_data_r`).
+     * @details Cuts the baseline `rd_sram_addr[4] -> WGT_URAM` combinational
+     *          write-enable/strobe path and reduces `rst_dma_n` fanout.
+     * @warning Keep `wgt_wr` registered; combinational drive from `rd_state`
+     *          fails >260 MHz.
+     */
+    // =========================================================================
     logic              wgt_wr_en_r;
     logic [WGT_AW-1:0] wgt_wr_waddr_r;
     logic [31:0]       wgt_wr_wstrb_r;
@@ -474,7 +487,19 @@ module npu_data_bridge
     logic [1:0]            ag_wr_bank;
     logic [SB_AW-1:0]      ag_wr_addr;
 
-    // 8-entry ring skid FIFO matching 1-cyc req reg + 2-cyc URAM + 1-cyc bank demux reg
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 4-Stage Store Read Pipe (`st_pipe0..3`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Track 4 in-flight cycles from `act_rd_en_r` issue to `st_fifo`
+     *         push (`1-cyc req reg + 2-cyc URAM OREG + 1-cyc top bank demux`).
+     * @details `st_fifo` intentionally omits async reset (always written before
+     *          popped via `st_cnt`) to remove 1,024 async CLR loads from
+     *          `rst_dma_n`.
+     * @warning LATENCY CONTRACT: `st_pipe0..3` depth and `st_occupancy` MUST
+     *          match `anf_npu_top.dma_act_dout_r` (3-cycle bank read latency).
+     */
+    // =========================================================================
     logic [127:0]          st_fifo [0:7];
     logic [2:0]            st_rd_ptr, st_wr_ptr;
     logic [3:0]            st_cnt;

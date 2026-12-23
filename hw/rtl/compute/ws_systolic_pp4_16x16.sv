@@ -46,7 +46,21 @@ module ws_systolic_pp4_16x16 #(
     output logic signed [31:0]         p2_out [0:COLS-1],
     output logic signed [31:0]         p3_out [0:COLS-1]
 );
-    // 2-stage pipelined illegal weight (-128 / 8'h80) check (cuts WGT_URAM -> 6-LUT tree to 2+2 LUTs!)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 2-Stage Pipelined `-128` (`8'h80`) Weight Guard
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Split the 32-byte WP486 illegal-weight (`-128 / 8'h80`) reduction
+     *         into two 2-LUT stages across the A/B fanout register boundary.
+     * @details Stage 1 (`neg128_grp[7:0]`) checks 4 bytes per group directly
+     *          after `WGT_URAM` and registers duplicated copies (`neg128_grp_a`,
+     *          `neg128_grp_b`, `neg128_grp_s`). Stage 2 gates `u_arr_a/b.w_we`
+     *          with `!(|neg128_grp_a/b)` at zero extra load-latency cycles.
+     * @warning Collapsing back into a single combinational 32-byte `any_neg128`
+     *          tree puts 6 LUT levels directly on `WGT_URAM -> w_we_a/b`,
+     *          breaking 280-300 MHz timing.
+     */
+    // =========================================================================
     logic [7:0] neg128_grp;
     always_comb begin
         for (int g = 0; g < 8; g++) begin

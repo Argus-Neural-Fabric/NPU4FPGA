@@ -1,9 +1,20 @@
 // =============================================================================
 // anf_mem_if.sv - Single-Instance Synthesizable Interfaces (Vivado 2023.2 Safe)
-//
-// Follows Vivado 2023.2 Synthesis rules:
-//   - No arrays of interface instances passed via modport (avoids Synth 8-6038).
-//   - Packed 2D subbank arrays inside each interface for clean mux/reset syntax.
+// -----------------------------------------------------------------------------
+/**
+ * @file   anf_mem_if.sv
+ * @brief  Internal SystemVerilog memory/DMA interfaces for `anf_npu_top` and
+ *         its submodules, strictly adhering to the Vivado 2023.2 safe subset.
+ * @warning [VIVADO-2023.2-SYNTH]
+ *          1. NEVER instantiate arrays of interfaces passed across module
+ *             boundaries via `modport` (triggers `[Synth 8-6038] cannot resolve
+ *             hierarchical name` in Vivado 2023.2). Always use single named
+ *             instances with packed 2D subbank arrays inside each interface.
+ *          2. NEVER expose these `interface` ports on `anf_npu_wrapper.v` or
+ *             directly to Vivado IP Integrator / Block Design (triggers
+ *             `[IP_Flow 19-4824]` / `[IP_Flow 19-4837]`). Keep external top
+ *             ports flat Verilog-2001 at `anf_npu_wrapper.v`.
+ */
 // =============================================================================
 `default_nettype none
 

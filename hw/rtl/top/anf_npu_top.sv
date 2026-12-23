@@ -173,8 +173,22 @@ module anf_npu_top
     wire host_start_pulse = start && config_ok;
     wire abort_i = draining || locked;
     wire clear_i = start;
-    // Per-engine local reset registers with max_fanout replication (allows Vivado
-    // to clone reset flops locally near each destination cluster for 300 MHz!)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Per-Engine Local Reset Tree & Fanout Cloning
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Replicate internal soft-reset across 5 independent engine domains
+     *         with `(* max_fanout = 64 *)` instead of a single global `rst_int_n`.
+     * @details In v1.0.0, a single `rst_int_n` register drove >20k async CLR
+     *          pins across the die (~3.7 ns route delay at 250 MHz). Splitting
+     *          into per-engine registers and annotating `max_fanout = 64` lets
+     *          Vivado opt/phys_opt clone flops locally near each load cluster.
+     * @warning Do NOT collapse back into a single `rst_int_n` net, and do NOT
+     *          replace `max_fanout = 64` with `(* dont_touch = "yes" *)`:
+     *          empirical Vivado 2023.2 builds showed `dont_touch` blocks auto-
+     *          replication and degrades WNS by >0.25 ns at 280-300 MHz.
+     */
+    // =========================================================================
     wire rst_int_next = rst_n && !abort_i && !start;
     (* max_fanout = 64 *) logic rst_conv_n;
     (* max_fanout = 64 *) logic rst_vec_n;
@@ -283,6 +297,17 @@ module anf_npu_top
         .data(m_axi_rdata), .last(m_axi_rlast), .valid(fetched_valid), .idle(fetch_idle),
         .error(fetch_error), .word_o(fetched), .consume(pop)
     );
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Pre-Registered Stream-End Flag (`at_last`)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Precompute `last_pos = count - 1` at start and register `at_last`
+     *         on each `transfer` instead of driving `decode.last_i` with a live
+     *         32-bit `position == count - 1` subtractor + comparator.
+     * @warning Restoring the combinational comparator reintroduces a 12-level
+     *          `csr/count -> decode/fault_q` critical path that fails >260 MHz.
+     */
+    // =========================================================================
     logic [31:0] last_pos;
     logic        at_last;
     npu_dae_decode decode (
@@ -566,8 +591,27 @@ module anf_npu_top
     logic cv_rd1_bank_d1,  cv_rd1_bank_d2;
     logic dma_rd_bank_d1,  dma_rd_bank_d2;
 
-    // 1-cycle registered Bank0/Bank1 read demuxes (breaks URAM288 -> cross-chip 4:1 rotator!)
-    // Total ACT URAM read latency seen by engines: 2-cyc URAM OREG + 1-cyc demux reg = 3 cycles.
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Registered ACT URAM Bank0/Bank1 Read Demux
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Pipeline the 512-bit Bank0/Bank1 ACT URAM read data mux by 1 cycle
+     *         before fanning out across the chip to Conv/Vec/Repack/DMA.
+     * @details Total ACT URAM read latency seen by all consumers is EXACTLY
+     *          3 cycles from `act_rd_en/addr` at the bank boundary:
+     *          2 cycles URAM288 OREG + 1 cycle `*_dout_r` demux register.
+     *          Without this stage, URAM288 -> cross-chip 4:1 rotator fails at
+     *          >250 MHz.
+     * @warning LATENCY CONTRACT: Modifying the latency of `comp_act_dout_r`,
+     *          `cv_rd1_dout_r`, or `dma_act_dout_r` MUST be synchronized across
+     *          ALL 5 consumers:
+     *          - `act_4pix_fetcher` (`d0..d3` 4-cycle metadata pipe),
+     *          - `ws_conv_engine` (`ad1..ad5` 5-cycle pipe & `ST_PRE_W0` 1-cyc pre-issue),
+     *          - `nhwc_repack` (`d0..d3` pipe & `drain_cnt = 5`),
+     *          - `nhwc_vec_engine` (`pd0..pd4` & `ST_POOL_D0`/`ST_EW_WAIT`/`ST_EW_WAIT2`),
+     *          - `npu_data_bridge` (`st_pipe0..st_pipe3` skid occupancy).
+     */
+    // =========================================================================
     logic [3:0][127:0] comp_act_dout_r;
     logic [3:0][127:0] cv_rd1_dout_r;
     logic [3:0][127:0] dma_act_dout_r;
