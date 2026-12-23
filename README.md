@@ -164,8 +164,9 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 
 | Path | Contents |
 | --- | --- |
-| [`hw/rtl/`](hw/rtl) | Synthesizable SystemVerilog, `anf_npu_top`, instruction frontend, DAE queues, compute engines and memory |
+| [`hw/rtl/`](hw/rtl/README.md) | Synthesizable SystemVerilog, `anf_npu_top`, instruction frontend, DAE queues, compute engines, memory, and 300 MHz timing architecture |
 | [`hw/fpga/kv260/`](hw/fpga/kv260) | Vivado 2023.2 build, wrapper, out-of-context synthesis and timing scripts |
+| [`verif/`](verif/README.md) | Standalone Vivado 2023.2 XSim UVM 1.2 cycle-decoupled verification suite and C++17 VM golden generator |
 | [`compiler/`](compiler) | [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md), C++17 core, Go frontend and language catalogs |
 | [`runtime/`](runtime) | ANF-Runner, optional AArch64 NEON helper, launcher and benchmark |
 | [`docs/overview/`](docs/overview) | Chinese repository README |
