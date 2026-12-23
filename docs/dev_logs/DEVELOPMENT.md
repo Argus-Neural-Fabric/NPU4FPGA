@@ -15,7 +15,7 @@ Development milestone on `next` establishing a reusable Vivado 2023.2 XSim UVM 1
 - **Verification (`verif/`)**:
   - Built a standalone Vivado 2023.2 XSim UVM 1.2 (`-L uvm -L xpm` + `glbl`) cycle-decoupled verification suite (`verif/tb/`, `verif/uvm/`, `verif/scripts/`) paired with an offline C++17 `AnfVm` micro-ISA golden generator (`verif/tools/anf_micro_gen.cpp`, directly reusing `compiler/core/src/vm_interpreter.cpp`) and `xcrg` functional coverage subscriber.
   - Verified **13 / 13** regression tests (`UVM_ERROR = 0, UVM_FATAL = 0`) on the final 300 MHz RTL: `anf_smoke_test`, `anf_fault_test` (9 protocol/exception/cancel/drain/recovery cases), 5 VM-golden micro-ISA bundles × `{OVERLAP+STRESS, SERIAL}`, and compiled LeNet ONNX (`anf-cc --verify`, bit-exact 16/16 output bytes).
-- **Documentation (`docs/`)**: Added English module guides [RTL Architecture Guide](../../hw/rtl/README.md) and [UVM 1.2 Verification Guide](../../verif/README.md) (Chinese twins pending, tracked separately); registered `verif/` and `hw/rtl/README.md` in root READMEs.
+- **Documentation (`docs/`)**: Added bilingual module guides [RTL Architecture Guide](../../hw/rtl/README.md) and [UVM 1.2 Verification Guide](../../verif/README.md) (Chinese twins in `docs/rtl/` and `docs/verif/`); registered `hw/rtl/`, `verif/`, `docs/rtl/`, and `docs/verif/` in root READMEs.
 
 ## v1.0.0 (2026-12-21) — Initial Open-Source Release (Apache-2.0)
 
