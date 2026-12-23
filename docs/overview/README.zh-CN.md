@@ -12,6 +12,9 @@
 
 **面向 AMD Kria KV260 的开源图模式 INT8 NPU 加速器。**
 
+来自 **广东工业大学（GDUT）**<br>
+开发者：[kqin-dev](https://github.com/kqin-dev)（[Kevin_Quinn_Cat@outlook.com](mailto:Kevin_Quinn_Cat@outlook.com)） · [HYDDK550](https://github.com/HYDDK550)（[hydk1124@126.com](mailto:hydk1124@126.com)）
+
 </div>
 
 **NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前版本为 v1.0.0（预发布）**。

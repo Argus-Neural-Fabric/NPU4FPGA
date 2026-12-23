@@ -12,6 +12,9 @@
 
 **An open-source INT8 graph accelerator for the AMD Kria KV260**
 
+Developed at **Guangdong University of Technology (GDUT)**<br>
+Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.com](mailto:Kevin_Quinn_Cat@outlook.com)) · [HYDDK550](https://github.com/HYDDK550) ([hydk1124@126.com](mailto:hydk1124@126.com))
+
 </div>
 
 **NPU4FPGA v1.0.0 (pre-release)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
