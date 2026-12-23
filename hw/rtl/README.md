@@ -1,6 +1,6 @@
 # NPU4FPGA Synthesizable RTL (`hw/rtl/`)
 
-[Back to Repository README](../../README.md) · [UVM 1.2 Verification Guide](../../verif/README.md)
+**English** · [简体中文](../../docs/rtl/README.zh-CN.md) · [Back to Repository README](../../README.md) · [UVM 1.2 Verification Guide](../../verif/README.md)
 
 This directory contains the board-agnostic, synthesizable **SystemVerilog RTL** for the **NPU4FPGA** (`ANF-ISA v1`) neural processing accelerator, centered on [`anf_npu_top`](top/anf_npu_top.sv).
 

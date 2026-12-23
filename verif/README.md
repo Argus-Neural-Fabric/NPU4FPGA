@@ -1,6 +1,6 @@
 # NPU4FPGA Verification Suite (`verif/`)
 
-[Back to Repository README](../README.md) · [RTL Architecture Guide](../hw/rtl/README.md)
+**English** · [简体中文](../docs/verif/README.zh-CN.md) · [Back to Repository README](../README.md) · [RTL Architecture Guide](../hw/rtl/README.md)
 
 This directory contains a standalone, **cycle-decoupled UVM 1.2 verification framework** for [`anf_npu_top`](../hw/rtl/top/anf_npu_top.sv), engineered specifically for **Vivado 2023.2 XSim** (`xvlog`/`xelab`/`xsim` with precompiled `-L uvm -L xpm` and `glbl`).
 
