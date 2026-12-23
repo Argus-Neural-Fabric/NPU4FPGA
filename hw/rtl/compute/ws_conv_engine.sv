@@ -11,7 +11,9 @@
 // =============================================================================
 `default_nettype none
 
-module ws_conv_engine #(
+module ws_conv_engine
+    import anf_rtl_types_pkg::*;
+#(
     parameter int SB_AW          = 13,   // 8192 x 128b per SubBank -> 512 KiB/ACT Bank
     parameter int WGT_AW         = 14,   // 16384 x 256b = 512 KiB WGT_URAM
     parameter int MAX_M_TILE_GRP = 512   // 512 groups x 4 pixels = 2,048 pixels/Tile
@@ -21,60 +23,26 @@ module ws_conv_engine #(
 
     // Command interface
     input  wire                  cmd_valid,
-    input  wire                  cmd_src0_bank,     // 0=ACT_BANK0, 1=ACT_BANK1
-    input  wire                  cmd_dst_bank,      // 0=ACT_BANK0, 1=ACT_BANK1
-    input  wire                  cmd_dp_rd_avail,   // 1 when src0_bank Port B is free for TDP stride=2
-    input  wire [SB_AW-1:0]      cmd_src0_sbase,    // ACT SubBank 128b word base (shared across 4 SBs)
-    input  wire [WGT_AW-1:0]     cmd_wgt_wbase,     // WGT_URAM 256b word base (weights)
-    input  wire [SB_AW-1:0]      cmd_dst_sbase,     // ACT SubBank 128b word base (output)
-    input  wire [WGT_AW-1:0]     cmd_bias_wbase,    // WGT_URAM 256b word base (bias/scale)
-    input  wire [7:0]            cmd_cin_blks,      // ceil(C_in / 16)
-    input  wire [7:0]            cmd_cout_blks,     // ceil(C_out_tile / 16)
-    input  wire [7:0]            cmd_dst_c_blks,    // output tensor C_total_blks stride (0 -> cout_blks)
-    input  wire [15:0]           cmd_in_h,
-    input  wire [15:0]           cmd_in_w,
-    input  wire [15:0]           cmd_out_h,
-    input  wire [15:0]           cmd_out_w,
-    input  wire [7:0]            cmd_kh,
-    input  wire [7:0]            cmd_kw,
-    input  wire [7:0]            cmd_sh,
-    input  wire [7:0]            cmd_sw,
-    input  wire [7:0]            cmd_pad_top,
-    input  wire [7:0]            cmd_pad_left,
-    input  wire [7:0]            cmd_flags,         // [1]=bias_en,[2]=requant,[3]=relu,[4]=act_lut,[5]=per_ch
-    input  wire [15:0]           cmd_imm,           // {shift[7:0], scale[7:0]}
+    input  anf_conv_cmd_t        cmd,
 
     // 4-SubBank ACT_URAM Port A Read (primary) + Port B Secondary Read (TDP stride=2)
-    output logic                 act_rd_bank,
-    output logic [3:0]           act_rd0_en,
-    output logic [SB_AW-1:0]     act_rd0_addr [0:3],
-    input  wire  [127:0]         act_rd0_data [0:3],
-    output logic [3:0]           act_rd1_en,
-    output logic [SB_AW-1:0]     act_rd1_addr [0:3],
-    input  wire  [127:0]         act_rd1_data [0:3],
+    anf_act_rd_if.master         act_rd0,
+    anf_act_rd_if.master         act_rd1,
 
     // WGT_URAM Port A Read (256-bit, 2-cycle latency)
-    output logic                 wgt_rd_en,
-    output logic [WGT_AW-1:0]    wgt_rd_waddr,
-    input  wire  [255:0]         wgt_rd_data,
+    anf_wgt_rd_if.master         wgt_rd,
 
     // 4-SubBank ACT_URAM Port B Write (4 x 128-bit with per-pixel mask)
-    output logic                 act_wr_bank,
-    output logic [3:0]           act_wr_en,
-    output logic [15:0]          act_wr_wstrb [0:3],
-    output logic [SB_AW-1:0]     act_wr_addr  [0:3],
-    output logic [127:0]         act_wr_data  [0:3],
+    anf_act_wr_if.master         act_wr,
 
     // Shared 64-lane ACT_LUT table load & Vec engine lookup share
-    input wire [2:0] lut_page,
+    input  wire [2:0]            lut_page,
     input  wire                  lut_load_start,
     input  wire [WGT_AW-1:0]     lut_load_base,
     output wire                  lut_wgt_rd_en,
     output wire [WGT_AW-1:0]     lut_wgt_rd_addr,
     output wire                  lut_load_done,
-    input  wire                  ext_lut_en,
-    input  wire [511:0]          ext_lut_indices,
-    output wire [511:0]          ext_lut_values,
+    anf_ext_lut_if.slave         ext_lut,
 
     // Status & illegal weight (-128) error
     output logic                 busy,
@@ -207,8 +175,24 @@ module ws_conv_engine #(
     // =========================================================================
     // 4-Pixel NHWC16 SubBank Fetcher (3-cycle total latency to out_pix)
     // =========================================================================
-    logic         fetch_out_valid;
-    logic [127:0] fetch_out_pix [0:3];
+    logic             fetch_out_valid;
+    logic [127:0]     fetch_out_pix [0:3];
+    logic [3:0]       fetch_rd0_en, fetch_rd1_en;
+    logic [SB_AW-1:0] fetch_rd0_addr [0:3], fetch_rd1_addr [0:3];
+    logic [127:0]     fetch_rd0_data [0:3], fetch_rd1_data [0:3];
+
+    always_comb begin
+        act_rd0.bank = r_src0_bank;
+        act_rd1.bank = r_src0_bank;
+        act_rd0.en   = fetch_rd0_en;
+        act_rd1.en   = fetch_rd1_en;
+        for (int sb = 0; sb < 4; sb++) begin
+            act_rd0.addr[sb]   = fetch_rd0_addr[sb];
+            act_rd1.addr[sb]   = fetch_rd1_addr[sb];
+            fetch_rd0_data[sb] = act_rd0.data[sb];
+            fetch_rd1_data[sb] = act_rd1.data[sb];
+        end
+    end
 
     act_4pix_fetcher #(.SB_AW(SB_AW)) u_fetcher (
         .clk         (clk),
@@ -222,16 +206,15 @@ module ws_conv_engine #(
         .in_w        (r_in_w),
         .addr_g0     (a_pix_g0),
         .cb          (r_cin_blks),
-        .rd0_en      (act_rd0_en),
-        .rd0_addr    (act_rd0_addr),
-        .rd0_data    (act_rd0_data),
-        .rd1_en      (act_rd1_en),
-        .rd1_addr    (act_rd1_addr),
-        .rd1_data    (act_rd1_data),
+        .rd0_en      (fetch_rd0_en),
+        .rd0_addr    (fetch_rd0_addr),
+        .rd0_data    (fetch_rd0_data),
+        .rd1_en      (fetch_rd1_en),
+        .rd1_addr    (fetch_rd1_addr),
+        .rd1_data    (fetch_rd1_data),
         .out_valid   (fetch_out_valid),
         .out_pix     (fetch_out_pix)
     );
-    assign act_rd_bank = r_src0_bank;
 
     // 4-cycle activation metadata pipe matching 4-cycle act_4pix_fetcher latency
     logic             ad1_emit,  ad2_emit,  ad3_emit,  ad4_emit;
@@ -263,7 +246,7 @@ module ws_conv_engine #(
         .w_we             (wd3_en),
         .w_pair           (wd3_pair),
         .w_wr_bank        (wd3_bank),
-        .w_wr_data        (wgt_rd_data),
+        .w_wr_data        (wgt_rd.data),
         .act0_vec_in      (sa_act0),
         .act1_vec_in      (sa_act1),
         .act2_vec_in      (sa_act2),
@@ -339,11 +322,11 @@ module ws_conv_engine #(
         .lut_load_base      (lut_load_base),
         .lut_wgt_rd_en      (lut_wgt_rd_en),
         .lut_wgt_rd_addr    (lut_wgt_rd_addr),
-        .lut_wgt_rd_data    (wgt_rd_data),
+        .lut_wgt_rd_data    (wgt_rd.data),
         .lut_load_done      (lut_load_done),
-        .ext_lut_en         (ext_lut_en),
-        .ext_lut_indices    (ext_lut_indices),
-        .ext_lut_values     (ext_lut_values),
+        .ext_lut_en         (ext_lut.en),
+        .ext_lut_indices    (ext_lut.indices),
+        .ext_lut_values     (ext_lut.values),
         .wb_valid           (wb_valid),
         .wb_ready           (1'b1),
         .wb_pix_valid       (wb_pix_valid),
@@ -355,17 +338,22 @@ module ws_conv_engine #(
 
     // Direct 4-SubBank ACT_URAM Port B Writeback (masked by wb_pix_valid[sb])
     wire wb_fire = ((state == ST_RUN) || (state == ST_DRAIN)) && wb_valid;
-    assign act_wr_bank = r_dst_bank;
     always_comb begin
+        act_wr.bank = r_dst_bank;
         for (int sb = 0; sb < 4; sb++) begin
-            act_wr_en[sb]    = wb_fire && wb_pix_valid[sb];
-            act_wr_wstrb[sb] = 16'hFFFF;
-            act_wr_addr[sb]  = wb_addr;
-            act_wr_data[sb]  = wb_data[sb];
+            act_wr.en[sb]    = wb_fire && wb_pix_valid[sb];
+            act_wr.wstrb[sb] = 16'hFFFF;
+            act_wr.addr[sb]  = wb_addr;
+            act_wr.data[sb]  = wb_data[sb];
         end
     end
 
     // Combinational next-cycle WGT_URAM Port A drive (registered below -> 0 LUTs to URAM EN_A/ADDR_A!)
+    logic              wgt_rd_en_r;
+    logic [WGT_AW-1:0] wgt_rd_waddr_r;
+    assign wgt_rd.en    = wgt_rd_en_r;
+    assign wgt_rd.waddr = wgt_rd_waddr_r;
+
     logic              n_wgt_rd_en;
     logic [WGT_AW-1:0] n_wgt_rd_waddr;
     always_comb begin
@@ -445,8 +433,8 @@ module ws_conv_engine #(
             w_k_idx         <= '0;
             w_cyc           <= '0;
             wgt_ptr         <= '0;
-            wgt_rd_en       <= 1'b0;
-            wgt_rd_waddr    <= '0;
+            wgt_rd_en_r     <= 1'b0;
+            wgt_rd_waddr_r  <= '0;
             wd1_en          <= 1'b0; wd2_en   <= 1'b0; wd3_en   <= 1'b0;
             wd1_pair        <= '0;   wd2_pair <= '0;   wd3_pair <= '0;
             wd1_bank        <= 1'b0; wd2_bank <= 1'b0; wd3_bank <= 1'b0;
@@ -479,8 +467,8 @@ module ws_conv_engine #(
             end
         end else begin
             // Registered WGT_URAM Port A request + 3-cycle WGT & 4-cycle ACT latency pipes
-            wgt_rd_en    <= n_wgt_rd_en;
-            wgt_rd_waddr <= n_wgt_rd_waddr;
+            wgt_rd_en_r    <= n_wgt_rd_en;
+            wgt_rd_waddr_r <= n_wgt_rd_waddr;
             wd1_en   <= wgt_issue_now;
             wd1_pair <= w_cyc[2:0];
             wd1_bank <= w_k_idx[0];
@@ -510,41 +498,41 @@ module ws_conv_engine #(
             case (state)
                 ST_IDLE: begin
                     if (cmd_valid) begin
-                        automatic logic [15:0] in_wq_t  = (cmd_in_w  + 16'd3) >> 2;
-                        automatic logic [15:0] out_wq_t = (cmd_out_w + 16'd3) >> 2;
-                        r_src0_bank   <= cmd_src0_bank;
-                        r_dst_bank    <= cmd_dst_bank;
-                        r_dp_rd_avail <= cmd_dp_rd_avail;
-                        r_src0_sbase  <= cmd_src0_sbase;
-                        r_wgt_wbase   <= cmd_wgt_wbase;
-                        r_dst_sbase   <= cmd_dst_sbase;
-                        r_bias_wbase  <= cmd_bias_wbase;
-                        r_cin_blks    <= (cmd_cin_blks == 8'd0) ? 8'd1 : cmd_cin_blks;
-                        r_cout_blks   <= (cmd_cout_blks == 8'd0) ? 8'd1 : cmd_cout_blks;
-                        r_dst_c_blks  <= (cmd_dst_c_blks == 8'd0)
-                                         ? ((cmd_cout_blks == 8'd0) ? 8'd1 : cmd_cout_blks)
-                                         : cmd_dst_c_blks;
-                        r_in_h        <= cmd_in_h;
-                        r_in_w        <= cmd_in_w;
-                        r_out_h       <= cmd_out_h;
-                        r_out_w       <= cmd_out_w;
+                        automatic logic [15:0] in_wq_t  = (cmd.in_w  + 16'd3) >> 2;
+                        automatic logic [15:0] out_wq_t = (cmd.out_w + 16'd3) >> 2;
+                        r_src0_bank   <= cmd.src0_bank;
+                        r_dst_bank    <= cmd.dst_bank;
+                        r_dp_rd_avail <= cmd.dp_rd_avail;
+                        r_src0_sbase  <= cmd.src0_sbase;
+                        r_wgt_wbase   <= cmd.wgt_wbase;
+                        r_dst_sbase   <= cmd.dst_sbase;
+                        r_bias_wbase  <= cmd.bias_wbase;
+                        r_cin_blks    <= (cmd.cin_blks == 8'd0) ? 8'd1 : cmd.cin_blks;
+                        r_cout_blks   <= (cmd.cout_blks == 8'd0) ? 8'd1 : cmd.cout_blks;
+                        r_dst_c_blks  <= (cmd.dst_c_blks == 8'd0)
+                                         ? ((cmd.cout_blks == 8'd0) ? 8'd1 : cmd.cout_blks)
+                                         : cmd.dst_c_blks;
+                        r_in_h        <= cmd.in_h;
+                        r_in_w        <= cmd.in_w;
+                        r_out_h       <= cmd.out_h;
+                        r_out_w       <= cmd.out_w;
                         r_in_wq       <= in_wq_t[13:0];
                         r_out_wq      <= out_wq_t[13:0];
-                        r_kh          <= cmd_kh;
-                        r_kw          <= cmd_kw;
-                        r_sh          <= cmd_sh;
-                        r_sw          <= cmd_sw;
-                        r_sw_is2      <= (cmd_sw == 8'd2);
-                        r_s2_fallback <= (cmd_sw == 8'd2) && !cmd_dp_rd_avail;
-                        r_pad_top     <= cmd_pad_top;
-                        r_pad_left    <= cmd_pad_left;
-                        r_bias_en     <= cmd_flags[1];
-                        r_relu_en     <= cmd_flags[3];
-                        r_lut_en      <= cmd_flags[4];
-                        r_per_ch      <= cmd_flags[5] && cmd_flags[1] && cmd_flags[2];
+                        r_kh          <= cmd.kh;
+                        r_kw          <= cmd.kw;
+                        r_sh          <= cmd.sh;
+                        r_sw          <= cmd.sw;
+                        r_sw_is2      <= (cmd.sw == 8'd2);
+                        r_s2_fallback <= (cmd.sw == 8'd2) && !cmd.dp_rd_avail;
+                        r_pad_top     <= cmd.pad_top;
+                        r_pad_left    <= cmd.pad_left;
+                        r_bias_en     <= cmd.flags[1];
+                        r_relu_en     <= cmd.flags[3];
+                        r_lut_en      <= cmd.flags[4];
+                        r_per_ch      <= cmd.flags[5] && cmd.flags[1] && cmd.flags[2];
                         param_word    <= 2'd0;
-                        r_scale       <= cmd_flags[2] ? cmd_imm[7:0] : 8'd1;
-                        r_shift       <= cmd_flags[2] ? cmd_imm[15:8] : 8'd0;
+                        r_scale       <= cmd.flags[2] ? cmd.imm[7:0] : 8'd1;
+                        r_shift       <= cmd.flags[2] ? cmd.imm[15:8] : 8'd0;
                         state         <= ST_SETUP;
                     end
                 end
@@ -615,13 +603,13 @@ module ws_conv_engine #(
                 ST_OC_BIAS_CAP: begin
                     if (r_per_ch && param_word < 2'd2) begin
                         for (int i = 0; i < 8; i++)
-                            ch_bias[{param_word[0], i[2:0]}] <= wgt_rd_data[i*32 +: 32];
+                            ch_bias[{param_word[0], i[2:0]}] <= wgt_rd.data[i*32 +: 32];
                         param_word <= param_word + 2'd1;
                         state      <= ST_OC_BIAS_RD;
                     end else begin
                         for (int i = 0; i < COLS; i++) begin
-                            r_bias[i]   <= signed'(wgt_rd_data[i*8 +: 8]);
-                            ch_scale[i] <= wgt_rd_data[i*8 +: 8];
+                            r_bias[i]   <= signed'(wgt_rd.data[i*8 +: 8]);
+                            ch_scale[i] <= wgt_rd.data[i*8 +: 8];
                         end
                         param_word <= 2'd0;
                         state      <= ST_TILE_INIT;

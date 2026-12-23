@@ -13,39 +13,21 @@
 // =============================================================================
 `default_nettype none
 
-module nhwc_repack #(
+module nhwc_repack
+    import anf_rtl_types_pkg::*;
+#(
     parameter int SB_AW = 13
 )(
     input  wire               clk,
     input  wire               rst_n,
     input  wire               start,
-    input  wire [3:0]         mode,
-    input  wire               src_bank,
-    input  wire               dst_bank,
-    input  wire [SB_AW-1:0]   src_sbase,
-    input  wire [SB_AW-1:0]   dst_sbase,
-    input  wire [7:0]         src_cb_off,   // Starting channel block in src
-    input  wire [7:0]         dst_cb_off,   // Starting channel block in dst
-    input  wire [15:0]        height,       // Input height H_in
-    input  wire [15:0]        width,        // Input width  W_in
-    input  wire [7:0]         scale_y,
-    input  wire [7:0]         scale_x,
-    input  wire [7:0]         src_step,     // src Cb = ceil(C_src / 16)
-    input  wire [7:0]         dst_step,     // dst Cb = ceil(C_dst / 16)
-    input  wire [7:0]         groups,       // Channel blocks copied per output pixel
+    input  anf_repack_cmd_t   cmd,
 
     // 4-SubBank ACT_URAM Port A Read (2-cycle latency)
-    output logic              rd_bank,
-    output logic [3:0]        rd_en,
-    output logic [SB_AW-1:0]  rd_addr [0:3],
-    input  wire  [127:0]      rd_data [0:3],
+    anf_act_rd_if.master      act_rd,
 
     // 4-SubBank ACT_URAM Port B Write
-    output logic              wr_bank,
-    output logic [3:0]        wr_en,
-    output logic [15:0]       wr_wstrb [0:3],
-    output logic [SB_AW-1:0]  wr_addr  [0:3],
-    output logic [127:0]      wr_data  [0:3],
+    anf_act_wr_if.master      act_wr,
 
     output logic              busy,
     output logic              done
@@ -95,10 +77,10 @@ module nhwc_repack #(
     logic [SB_AW-1:0] d0_dst_addr, d1_dst_addr, d2_dst_addr;
     logic [2:0]       drain_cnt;
 
-    assign busy    = (st != RP_IDLE);
-    assign done    = (st == RP_DONE);
-    assign rd_bank = r_src_bank;
-    assign wr_bank = r_dst_bank;
+    assign busy        = (st != RP_IDLE);
+    assign done        = (st == RP_DONE);
+    assign act_rd.bank = r_src_bank;
+    assign act_wr.bank = r_dst_bank;
 
     // Combinational URAM Read next-cycle values (registered onto rd_en/rd_addr!)
     wire [SB_AW-1:0] cur_src_addr_4p = fp_src_base + SB_AW'(r_src_cb_off) + SB_AW'(fp_g);
@@ -125,22 +107,32 @@ module nhwc_repack #(
         end
     end
 
+    logic [3:0]            wr_en_r;
+    logic [3:0][SB_AW-1:0] wr_addr_r;
+    logic [3:0][127:0]     wr_data_r;
+    logic [3:0]            rd_en_r;
+    logic [3:0][SB_AW-1:0] rd_addr_r;
+
+    assign act_rd.en    = rd_en_r;
+    assign act_rd.addr  = rd_addr_r;
+    assign act_wr.en    = wr_en_r;
+    assign act_wr.addr  = wr_addr_r;
+    assign act_wr.data  = wr_data_r;
+    assign act_wr.wstrb = {4{16'hFFFF}};
+
     // Register read data and aligned destination before the shared ACT
     // write mux. Drain includes this additional cycle, keeping Port B
     // ownership through the last write.
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            wr_en <= 0;
+            wr_en_r <= 0;
         end else begin
-            wr_en <= d2_v ? (d2_4p ? 4'b1111 : (4'b0001 << d2_dst_sb)) : 0;
+            wr_en_r <= d2_v ? (d2_4p ? 4'b1111 : (4'b0001 << d2_dst_sb)) : 0;
         end
         for (int sb = 0; sb < 4; sb++) begin
-            wr_addr[sb] <= d2_dst_addr;
-            wr_data[sb] <= d2_4p ? rd_data[sb] : rd_data[d2_src_sb];
+            wr_addr_r[sb] <= d2_dst_addr;
+            wr_data_r[sb] <= d2_4p ? act_rd.data[sb] : act_rd.data[d2_src_sb];
         end
-    end
-    for (genvar sb = 0; sb < 4; sb++) begin : all_bytes
-        assign wr_wstrb[sb] = 16'hFFFF;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -165,8 +157,8 @@ module nhwc_repack #(
             p_dst_sb         <= '0;
             p_src_row_base   <= '0;   p_src_grp_base <= '0;
             p_dst_row_base   <= '0;   p_dst_grp_base <= '0;
-            rd_en            <= 4'b0000;
-            for (int sb = 0; sb < 4; sb++) rd_addr[sb] <= '0;
+            rd_en_r          <= 4'b0000;
+            rd_addr_r        <= '0;
             d0_v             <= 1'b0; d1_v <= 1'b0; d2_v <= 1'b0;
             d0_4p            <= 1'b0; d1_4p <= 1'b0; d2_4p <= 1'b0;
             d0_src_sb        <= '0;   d1_src_sb <= '0; d2_src_sb <= '0;
@@ -175,8 +167,8 @@ module nhwc_repack #(
             drain_cnt        <= '0;
         end else begin
             // Stage 0: registered URAM read request (0 LUTs before top mux!)
-            rd_en <= n_rd_en;
-            for (int sb = 0; sb < 4; sb++) rd_addr[sb] <= n_rd_addr[sb];
+            rd_en_r <= n_rd_en;
+            for (int sb = 0; sb < 4; sb++) rd_addr_r[sb] <= n_rd_addr[sb];
 
             // Advance 3-cycle pipe (1 req reg + 2 URAM latency)
             d0_v        <= (st == RP_RUN_4P) || (st == RP_RUN_1P);
@@ -200,22 +192,22 @@ module nhwc_repack #(
             case (st)
                 RP_IDLE: begin
                     if (start) begin
-                        automatic logic [15:0] in_wq_t = (width + 16'd3) >> 2;
-                        r_mode       <= mode;
-                        r_src_bank   <= src_bank;
-                        r_dst_bank   <= dst_bank;
-                        r_src_sbase  <= src_sbase;
-                        r_dst_sbase  <= dst_sbase;
-                        r_src_cb_off <= src_cb_off;
-                        r_dst_cb_off <= dst_cb_off;
-                        r_h          <= height;
-                        r_w          <= width;
+                        automatic logic [15:0] in_wq_t = (cmd.width + 16'd3) >> 2;
+                        r_mode       <= cmd.mode;
+                        r_src_bank   <= cmd.src_bank;
+                        r_dst_bank   <= cmd.dst_bank;
+                        r_src_sbase  <= cmd.src_sbase;
+                        r_dst_sbase  <= cmd.dst_sbase;
+                        r_src_cb_off <= cmd.src_cb_off;
+                        r_dst_cb_off <= cmd.dst_cb_off;
+                        r_h          <= cmd.height;
+                        r_w          <= cmd.width;
                         r_in_wq      <= in_wq_t[13:0];
-                        r_sy         <= (scale_y == 8'd0) ? 8'd1 : scale_y;
-                        r_sx         <= (scale_x == 8'd0) ? 8'd1 : scale_x;
-                        r_src_step   <= (src_step == 8'd0) ? 8'd1 : src_step;
-                        r_dst_step   <= (dst_step == 8'd0) ? 8'd1 : dst_step;
-                        r_groups     <= (groups == 8'd0) ? 8'd1 : groups;
+                        r_sy         <= (cmd.scale_y == 8'd0) ? 8'd1 : cmd.scale_y;
+                        r_sx         <= (cmd.scale_x == 8'd0) ? 8'd1 : cmd.scale_x;
+                        r_src_step   <= (cmd.src_step == 8'd0) ? 8'd1 : cmd.src_step;
+                        r_dst_step   <= (cmd.dst_step == 8'd0) ? 8'd1 : cmd.dst_step;
+                        r_groups     <= (cmd.groups == 8'd0) ? 8'd1 : cmd.groups;
                         st           <= RP_SETUP1;
                     end
                 end

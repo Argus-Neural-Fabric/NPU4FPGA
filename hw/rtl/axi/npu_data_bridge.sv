@@ -5,7 +5,9 @@
 // =============================================================================
 `default_nettype none
 
-module npu_data_bridge #(
+module npu_data_bridge
+    import anf_rtl_types_pkg::*;
+#(
     parameter int AXI_ADDR_W = 40,
     parameter int AXI_DATA_W = 128,
     parameter int SB_AW      = 13,
@@ -17,90 +19,33 @@ module npu_data_bridge #(
     input  wire                   host_start_pulse,
     input  wire [AXI_ADDR_W-1:0]  ddr_base,
     output logic                  dma_error,
+
     // Independent RD DMA command interface (DDR -> URAM)
     input  wire                   gp_rd_cmd_valid,
-    input  wire [31:0]            gp_rd_ddr_addr,
-    input  wire [23:0]            gp_rd_sram_addr,
-    input  wire [23:0]            gp_rd_length,
-    input  wire                   gp_rd_strided,
-    input  wire [31:0]            gp_rd_stride,
-    input  wire [15:0]            gp_rd_count,
-    input  wire [23:0]            gp_rd_block_len,
-    // 2D NHWC16 SubBank metadata (used when targeting ACT_BANK0/1)
-    input  wire [15:0]            gp_rd_w,
-    input  wire [7:0]             gp_rd_cb,
-    input  wire [15:0]            gp_rd_x0,
-    input  wire [15:0]            gp_rd_y0,
-    input  wire [7:0]             gp_rd_cb0,
-    input  wire [7:0]             gp_rd_cb_start,
-    input  wire [7:0]             gp_rd_cb_end,
+    input  anf_dma_cmd_t          gp_rd_cmd,
     output logic                  gp_rd_done,
 
     // Independent WR DMA command interface (ACT_BANK -> DDR)
     input  wire                   gp_wr_cmd_valid,
-    input  wire [31:0]            gp_wr_ddr_addr,
-    input  wire [23:0]            gp_wr_sram_addr,
-    input  wire [23:0]            gp_wr_length,
-    input  wire                   gp_wr_strided,
-    input  wire [31:0]            gp_wr_stride,
-    input  wire [15:0]            gp_wr_count,
-    input  wire [23:0]            gp_wr_block_len,
-    // 2D NHWC16 SubBank metadata
-    input  wire [15:0]            gp_wr_w,
-    input  wire [7:0]             gp_wr_cb,
-    input  wire [15:0]            gp_wr_x0,
-    input  wire [15:0]            gp_wr_y0,
-    input  wire [7:0]             gp_wr_cb0,
-    input  wire [7:0]             gp_wr_cb_start,
-    input  wire [7:0]             gp_wr_cb_end,
+    input  anf_dma_cmd_t          gp_wr_cmd,
     output logic                  gp_wr_done,
 
     // ACT_BANK0/1 4-SubBank Port A Read (WR Bridge -> DDR)
-    output logic                  act_rd_bank,
-    output logic [3:0]            act_rd_en,
-    output logic [SB_AW-1:0]      act_rd_addr [0:3],
-    input  wire  [127:0]          act_rd_data [0:3],
+    anf_act_rd_if.master          act_rd,
     input  wire                   act_rd_grant,
 
     // ACT_BANK0/1 4-SubBank Port B Write (RD Bridge <- DDR)
-    output logic                  act_wr_bank,
-    output logic [3:0]            act_wr_en,
-    output logic [15:0]           act_wr_wstrb [0:3],
-    output logic [SB_AW-1:0]      act_wr_addr  [0:3],
-    output logic [127:0]          act_wr_data  [0:3],
+    anf_act_wr_if.master          act_wr,
     input  wire                   act_wr_grant,
 
     // WGT_URAM Port B Write (RD Bridge <- DDR, always granted)
-    output logic                  wgt_wr_en,
-    output logic [WGT_AW-1:0]     wgt_wr_waddr,
-    output logic [31:0]           wgt_wr_wstrb,
-    output logic [255:0]          wgt_wr_data,
+    anf_wgt_wr_if.master          wgt_wr,
 
     // axi_dma_rd interface (HP0)
-    output logic                  rd_cmd_valid,
-    input  wire                   rd_cmd_ready,
-    output logic [AXI_ADDR_W-1:0] rd_cmd_addr,
-    output logic [23:0]           rd_cmd_len,
-    output logic [3:0]            rd_cmd_tag,
-    input  wire                   rd_data_valid,
-    output logic                  rd_data_ready,
-    input  wire [AXI_DATA_W-1:0]  rd_data_out,
-    input  wire                   rd_data_last,
-    input  wire                   rd_done,
-    input  wire                   rd_error,
+    anf_dma_rd_if.bridge          dma_rd,
 
     // axi_dma_wr interface (HP1)
-    output logic                  wr_cmd_valid,
-    input  wire                   wr_cmd_ready,
-    output logic [AXI_ADDR_W-1:0] wr_cmd_addr,
-    output logic [23:0]           wr_cmd_len,
-    output logic [3:0]            wr_cmd_tag,
-    output logic                  wr_data_valid,
-    input  wire                   wr_data_ready,
-    output logic [AXI_DATA_W-1:0] wr_data_in,
-    output logic                  wr_data_last,
-    input  wire                   wr_done,
-    input  wire                   wr_error
+    anf_dma_wr_if.bridge          dma_wr
 );
     // =========================================================================
     typedef enum logic [3:0] {
@@ -143,7 +88,7 @@ module npu_data_bridge #(
 
     wire rd_is_wgt   = rd_sram_addr[19];
     wire fast_wgt_ok = (rd_phys_addr[3:0] == 4'd0) && (rd_sram_addr[3:0] == 4'd0);
-    wire ag_rd_step  = (rd_state == RD_LD_ACT) && rd_data_valid && ag_rd_active && act_wr_grant;
+    wire ag_rd_step  = (rd_state == RD_LD_ACT) && dma_rd.data_valid && ag_rd_active && act_wr_grant;
 
     nhwc16_subbank_addrgen #(.SB_AW(SB_AW)) u_ag_rd (
         .clk           (clk),
@@ -167,7 +112,19 @@ module npu_data_bridge #(
     );
 
 
-    // Combinational next-cycle ACT_BANK write signals (registered onto act_wr_*!)
+    // Combinational next-cycle ACT_BANK write signals (registered onto act_wr_r!)
+    logic                  act_wr_bank_r;
+    logic [3:0]            act_wr_en_r;
+    logic [3:0][15:0]      act_wr_wstrb_r;
+    logic [3:0][SB_AW-1:0] act_wr_addr_r;
+    logic [3:0][127:0]     act_wr_data_r;
+
+    assign act_wr.bank  = act_wr_bank_r;
+    assign act_wr.en    = act_wr_en_r;
+    assign act_wr.wstrb = act_wr_wstrb_r;
+    assign act_wr.addr  = act_wr_addr_r;
+    assign act_wr.data  = act_wr_data_r;
+
     logic             n_act_wr_bank;
     logic [3:0]       n_act_wr_en;
     logic [15:0]      n_act_wr_wstrb [0:3];
@@ -175,32 +132,32 @@ module npu_data_bridge #(
     logic [127:0]     n_act_wr_data  [0:3];
 
     always_comb begin
-        rd_cmd_valid  = 1'b0;
-        rd_cmd_addr   = '0;
-        rd_cmd_len    = 24'd0;
-        rd_cmd_tag    = 4'd0;
-        rd_data_ready = 1'b0;
+        dma_rd.cmd_valid  = 1'b0;
+        dma_rd.cmd_addr   = '0;
+        dma_rd.cmd_len    = 24'd0;
+        dma_rd.cmd_tag    = 4'd0;
+        dma_rd.data_ready = 1'b0;
 
         n_act_wr_bank = rd_sram_addr[20];
         n_act_wr_en   = 4'b0000;
         for (int sb = 0; sb < 4; sb++) begin
             n_act_wr_wstrb[sb] = 16'h0000;
             n_act_wr_addr[sb]  = ag_rd_addr;
-            n_act_wr_data[sb]  = rd_data_out;
+            n_act_wr_data[sb]  = dma_rd.data_out;
         end
 
-        wgt_wr_en     = 1'b0;
-        wgt_wr_waddr  = rd_sram_addr[18:5];
-        wgt_wr_wstrb  = 32'h0000_0000;
-        wgt_wr_data   = 256'd0;
+        wgt_wr.en    = 1'b0;
+        wgt_wr.waddr = rd_sram_addr[18:5];
+        wgt_wr.wstrb = 32'h0000_0000;
+        wgt_wr.data  = 256'd0;
 
         case (rd_state)
             RD_LD_CMD: begin
                 if (rd_block_len != 24'd0) begin
-                    rd_cmd_valid = 1'b1;
-                    rd_cmd_addr  = {rd_phys_addr[AXI_ADDR_W-1:4], 4'b0000};
-                    rd_cmd_len   = rd_block_len + {20'd0, rd_phys_addr[3:0]};
-                    rd_cmd_tag   = 4'd3;
+                    dma_rd.cmd_valid = 1'b1;
+                    dma_rd.cmd_addr  = {rd_phys_addr[AXI_ADDR_W-1:4], 4'b0000};
+                    dma_rd.cmd_len   = rd_block_len + {20'd0, rd_phys_addr[3:0]};
+                    dma_rd.cmd_tag   = 4'd3;
                 end
             end
 
@@ -208,12 +165,12 @@ module npu_data_bridge #(
                 automatic logic [15:0] bmask = (rd_bytes_left >= 24'd16)
                     ? 16'hFFFF
                     : ((16'h0001 << rd_bytes_left[3:0]) - 16'd1);
-                rd_data_ready = ag_rd_active && act_wr_grant;
-                if (rd_data_valid && ag_rd_active && act_wr_grant) begin
+                dma_rd.data_ready = ag_rd_active && act_wr_grant;
+                if (dma_rd.data_valid && ag_rd_active && act_wr_grant) begin
                     n_act_wr_en[ag_rd_bank]    = 1'b1;
                     n_act_wr_wstrb[ag_rd_bank] = bmask;
                     n_act_wr_addr[ag_rd_bank]  = ag_rd_addr;
-                    n_act_wr_data[ag_rd_bank]  = rd_data_out;
+                    n_act_wr_data[ag_rd_bank]  = dma_rd.data_out;
                 end
             end
 
@@ -221,25 +178,25 @@ module npu_data_bridge #(
                 automatic logic [15:0] bmask = (rd_bytes_left >= 24'd16)
                     ? 16'hFFFF
                     : ((16'h0001 << rd_bytes_left[3:0]) - 16'd1);
-                rd_data_ready = 1'b1;
-                wgt_wr_en     = rd_data_valid;
-                wgt_wr_waddr  = rd_sram_addr[18:5];
+                dma_rd.data_ready = 1'b1;
+                wgt_wr.en         = dma_rd.data_valid;
+                wgt_wr.waddr      = rd_sram_addr[18:5];
                 if (rd_sram_addr[4]) begin
-                    wgt_wr_wstrb = {bmask, 16'h0000};
-                    wgt_wr_data  = {rd_data_out, 128'd0};
+                    wgt_wr.wstrb = {bmask, 16'h0000};
+                    wgt_wr.data  = {dma_rd.data_out, 128'd0};
                 end else begin
-                    wgt_wr_wstrb = {16'h0000, bmask};
-                    wgt_wr_data  = {128'd0, rd_data_out};
+                    wgt_wr.wstrb = {16'h0000, bmask};
+                    wgt_wr.data  = {128'd0, dma_rd.data_out};
                 end
             end
 
-            RD_LD_WGT_WAIT: rd_data_ready = 1'b1;
+            RD_LD_WGT_WAIT: dma_rd.data_ready = 1'b1;
 
             RD_LD_WGT_UNPACK: begin
-                wgt_wr_en    = 1'b1;
-                wgt_wr_waddr = rd_sram_addr[18:5];
-                wgt_wr_wstrb = 32'h0000_0001 << rd_sram_addr[4:0];
-                wgt_wr_data  = {32{rd_beat_buf[rd_lane_idx*8 +: 8]}};
+                wgt_wr.en    = 1'b1;
+                wgt_wr.waddr = rd_sram_addr[18:5];
+                wgt_wr.wstrb = 32'h0000_0001 << rd_sram_addr[4:0];
+                wgt_wr.data  = {32{rd_beat_buf[rd_lane_idx*8 +: 8]}};
             end
 
             default: ;
@@ -271,27 +228,25 @@ module npu_data_bridge #(
             rd_bwords         <= 20'd0;
             rd_total_words    <= 32'd0;
             ag_rd_start       <= 1'b0;
-            act_wr_bank       <= 1'b0;
-            act_wr_en         <= 4'b0000;
-            for (int sb = 0; sb < 4; sb++) begin
-                act_wr_wstrb[sb] <= 16'h0000;
-                act_wr_addr[sb]  <= '0;
-                act_wr_data[sb]  <= 128'd0;
-            end
+            act_wr_bank_r     <= 1'b0;
+            act_wr_en_r       <= 4'b0000;
+            act_wr_wstrb_r    <= '0;
+            act_wr_addr_r     <= '0;
+            act_wr_data_r     <= '0;
         end else begin
             // 1-cycle registered ACT_BANK write port (breaks AXI/AG -> URAM RDB_WR_B!)
-            act_wr_bank <= n_act_wr_bank;
-            act_wr_en   <= n_act_wr_en;
+            act_wr_bank_r <= n_act_wr_bank;
+            act_wr_en_r   <= n_act_wr_en;
             for (int sb = 0; sb < 4; sb++) begin
-                act_wr_wstrb[sb] <= n_act_wr_wstrb[sb];
-                act_wr_addr[sb]  <= n_act_wr_addr[sb];
-                act_wr_data[sb]  <= n_act_wr_data[sb];
+                act_wr_wstrb_r[sb] <= n_act_wr_wstrb[sb];
+                act_wr_addr_r[sb]  <= n_act_wr_addr[sb];
+                act_wr_data_r[sb]  <= n_act_wr_data[sb];
             end
 
             gp_rd_done        <= 1'b0;
             ag_rd_start       <= 1'b0;
 
-            if (rd_error)
+            if (dma_rd.error)
                 rd_err_r <= 1'b1;
 
             if (host_start_pulse) begin
@@ -301,29 +256,29 @@ module npu_data_bridge #(
                 case (rd_state)
                     RD_RUN_IDLE: begin
                         if (gp_rd_cmd_valid) begin
-                            automatic logic [15:0] w_eff  = (gp_rd_w == 16'd0) ? 16'd1 : gp_rd_w;
+                            automatic logic [15:0] w_eff  = (gp_rd_cmd.w == 16'd0) ? 16'd1 : gp_rd_cmd.w;
                             automatic logic [15:0] wq_eff = (w_eff + 16'd3) >> 2;
-                            automatic logic [23:0] blen   = gp_rd_strided ? gp_rd_block_len : gp_rd_length;
-                            automatic logic [15:0] cnt    = gp_rd_strided ? ((gp_rd_count == 16'd0) ? 16'd1 : gp_rd_count) : 16'd1;
+                            automatic logic [23:0] blen   = gp_rd_cmd.strided ? gp_rd_cmd.block_len : gp_rd_cmd.length;
+                            automatic logic [15:0] cnt    = gp_rd_cmd.strided ? ((gp_rd_cmd.count == 16'd0) ? 16'd1 : gp_rd_cmd.count) : 16'd1;
 
-                            rd_phys_addr   <= ddr_base + {{(AXI_ADDR_W-32){1'b0}}, gp_rd_ddr_addr};
-                            rd_sram_addr   <= gp_rd_sram_addr;
+                            rd_phys_addr   <= ddr_base + {{(AXI_ADDR_W-32){1'b0}}, gp_rd_cmd.ddr_addr};
+                            rd_sram_addr   <= gp_rd_cmd.sram_addr;
                             rd_block_len   <= blen;
-                            rd_stride      <= gp_rd_strided ? gp_rd_stride : {8'd0, gp_rd_length};
+                            rd_stride      <= gp_rd_cmd.strided ? gp_rd_cmd.stride : {8'd0, gp_rd_cmd.length};
                             rd_blocks_left <= cnt;
                             rd_w           <= w_eff;
                             rd_wq          <= wq_eff[13:0];
-                            rd_cb          <= (gp_rd_cb == 8'd0) ? 8'd1 : gp_rd_cb;
-                            rd_x0          <= gp_rd_x0;
-                            rd_y0          <= gp_rd_y0;
-                            rd_cb0         <= gp_rd_cb0;
-                            rd_cb_start    <= gp_rd_cb_start;
-                            rd_cb_end      <= gp_rd_cb_end;
+                            rd_cb          <= (gp_rd_cmd.cb == 8'd0) ? 8'd1 : gp_rd_cmd.cb;
+                            rd_x0          <= gp_rd_cmd.x0;
+                            rd_y0          <= gp_rd_cmd.y0;
+                            rd_cb0         <= gp_rd_cmd.cb0;
+                            rd_cb_start    <= gp_rd_cmd.cb_start;
+                            rd_cb_end      <= gp_rd_cmd.cb_end;
 
                             if (blen == 24'd0) begin
                                 gp_rd_done <= 1'b1;
                                 rd_state   <= RD_RUN_IDLE;
-                            end else if (gp_rd_sram_addr[19]) begin
+                            end else if (gp_rd_cmd.sram_addr[19]) begin
                                 rd_state <= RD_LD_CMD;
                             end else begin
                                 automatic logic [23:0] bwords = (blen + 24'd15) >> 4;
@@ -344,7 +299,7 @@ module npu_data_bridge #(
                     end
 
                     RD_LD_CMD: begin
-                        if (rd_cmd_ready) begin
+                        if (dma_rd.cmd_ready) begin
                             rd_bytes_left <= rd_block_len;
                             rd_lane_idx   <= rd_phys_addr[3:0];
                             rd_done_seen  <= 1'b0;
@@ -358,12 +313,12 @@ module npu_data_bridge #(
                     end
 
                     RD_LD_ACT: begin
-                        if (rd_done)
+                        if (dma_rd.done)
                             rd_done_seen <= 1'b1;
-                        if (rd_data_valid && ag_rd_active && act_wr_grant) begin
+                        if (dma_rd.data_valid && ag_rd_active && act_wr_grant) begin
                             if (rd_bytes_left <= 24'd16) begin
                                 rd_bytes_left <= 24'd0;
-                                if (rd_done || rd_done_seen) begin
+                                if (dma_rd.done || rd_done_seen) begin
                                     if (rd_blocks_left <= 16'd1) begin
                                         gp_rd_done <= 1'b1;
                                         rd_state   <= RD_RUN_IDLE;
@@ -382,13 +337,13 @@ module npu_data_bridge #(
                     end
 
                     RD_LD_WGT_FAST: begin
-                        if (rd_done)
+                        if (dma_rd.done)
                             rd_done_seen <= 1'b1;
-                        if (rd_data_valid) begin
+                        if (dma_rd.data_valid) begin
                             if (rd_bytes_left <= 24'd16) begin
                                 rd_sram_addr  <= rd_sram_addr + rd_bytes_left;
                                 rd_bytes_left <= 24'd0;
-                                if (rd_done || rd_done_seen) begin
+                                if (dma_rd.done || rd_done_seen) begin
                                     if (rd_blocks_left <= 16'd1) begin
                                         gp_rd_done <= 1'b1;
                                         rd_state   <= RD_RUN_IDLE;
@@ -408,21 +363,21 @@ module npu_data_bridge #(
                     end
 
                     RD_LD_WGT_WAIT: begin
-                        if (rd_done)
+                        if (dma_rd.done)
                             rd_done_seen <= 1'b1;
-                        if (rd_data_valid) begin
-                            rd_beat_buf <= rd_data_out;
+                        if (dma_rd.data_valid) begin
+                            rd_beat_buf <= dma_rd.data_out;
                             rd_state    <= RD_LD_WGT_UNPACK;
                         end
                     end
 
                     RD_LD_WGT_UNPACK: begin
-                        if (rd_done)
+                        if (dma_rd.done)
                             rd_done_seen <= 1'b1;
                         rd_sram_addr <= rd_sram_addr + 24'd1;
                         if (rd_bytes_left <= 24'd1) begin
                             rd_bytes_left <= 24'd0;
-                            if (rd_done || rd_done_seen) begin
+                            if (dma_rd.done || rd_done_seen) begin
                                 if (rd_blocks_left <= 16'd1) begin
                                     gp_rd_done <= 1'b1;
                                     rd_state   <= RD_RUN_IDLE;
@@ -446,7 +401,7 @@ module npu_data_bridge #(
                     end
 
                     RD_LD_WAIT_DONE: begin
-                        if (rd_done || rd_done_seen) begin
+                        if (dma_rd.done || rd_done_seen) begin
                             if (rd_blocks_left <= 16'd1) begin
                                 gp_rd_done <= 1'b1;
                                 rd_state   <= RD_RUN_IDLE;
@@ -534,19 +489,27 @@ module npu_data_bridge #(
         .out_addr      (ag_wr_addr)
     );
 
-    // Combinational next-cycle ACT_BANK read request (registered onto act_rd_* below!)
+    // Combinational next-cycle ACT_BANK read request (registered onto act_rd_r below!)
+    logic                  act_rd_bank_r;
+    logic [3:0]            act_rd_en_r;
+    logic [3:0][SB_AW-1:0] act_rd_addr_r;
+
+    assign act_rd.bank = act_rd_bank_r;
+    assign act_rd.en   = act_rd_en_r;
+    assign act_rd.addr = act_rd_addr_r;
+
     logic             n_act_rd_bank;
     logic [3:0]       n_act_rd_en;
     logic [SB_AW-1:0] n_act_rd_addr [0:3];
 
     always_comb begin
-        wr_cmd_valid  = 1'b0;
-        wr_cmd_addr   = '0;
-        wr_cmd_len    = 24'd0;
-        wr_cmd_tag    = 4'd0;
-        wr_data_valid = 1'b0;
-        wr_data_in    = st_fifo[st_rd_ptr];
-        wr_data_last  = (st_tx_words_left == 20'd1);
+        dma_wr.cmd_valid  = 1'b0;
+        dma_wr.cmd_addr   = '0;
+        dma_wr.cmd_len    = 24'd0;
+        dma_wr.cmd_tag    = 4'd0;
+        dma_wr.data_valid = 1'b0;
+        dma_wr.data_in    = st_fifo[st_rd_ptr];
+        dma_wr.data_last  = (st_tx_words_left == 20'd1);
 
         n_act_rd_bank = wr_sram_addr[20];
         n_act_rd_en   = 4'b0000;
@@ -556,10 +519,10 @@ module npu_data_bridge #(
         case (wr_state)
             WR_ST_CMD: begin
                 if (wr_block_len != 24'd0) begin
-                    wr_cmd_valid = 1'b1;
-                    wr_cmd_addr  = wr_phys_addr;
-                    wr_cmd_len   = wr_block_len;
-                    wr_cmd_tag   = 4'd4;
+                    dma_wr.cmd_valid = 1'b1;
+                    dma_wr.cmd_addr  = wr_phys_addr;
+                    dma_wr.cmd_len   = wr_block_len;
+                    dma_wr.cmd_tag   = 4'd4;
                 end
             end
 
@@ -568,9 +531,9 @@ module npu_data_bridge #(
                     n_act_rd_en[ag_wr_bank]   = 1'b1;
                     n_act_rd_addr[ag_wr_bank] = ag_wr_addr;
                 end
-                wr_data_valid = (st_cnt != 4'd0);
-                wr_data_in    = st_fifo[st_rd_ptr];
-                wr_data_last  = (st_tx_words_left == 20'd1);
+                dma_wr.data_valid = (st_cnt != 4'd0);
+                dma_wr.data_in    = st_fifo[st_rd_ptr];
+                dma_wr.data_last  = (st_tx_words_left == 20'd1);
             end
 
             default: ;
@@ -610,21 +573,21 @@ module npu_data_bridge #(
             st_pipe2_sb      <= 2'd0;
             st_rd_words_left <= 20'd0;
             st_tx_words_left <= 20'd0;
-            act_rd_bank      <= 1'b0;
-            act_rd_en        <= 4'b0000;
-            for (int sb = 0; sb < 4; sb++) act_rd_addr[sb] <= '0;
+            act_rd_bank_r    <= 1'b0;
+            act_rd_en_r      <= 4'b0000;
+            act_rd_addr_r    <= '0;
             for (int i = 0; i < 8; i++) st_fifo[i] <= 128'd0;
         end else begin
             // 1-cycle registered ACT_BANK read port (breaks AG -> URAM ADDR_A!)
-            act_rd_bank <= n_act_rd_bank;
-            act_rd_en   <= n_act_rd_en;
+            act_rd_bank_r <= n_act_rd_bank;
+            act_rd_en_r   <= n_act_rd_en;
             for (int sb = 0; sb < 4; sb++)
-                act_rd_addr[sb] <= n_act_rd_addr[sb];
+                act_rd_addr_r[sb] <= n_act_rd_addr[sb];
 
             gp_wr_done  <= 1'b0;
             ag_wr_start <= 1'b0;
 
-            if (wr_error)
+            if (dma_wr.error)
                 wr_err_r <= 1'b1;
 
             if (host_start_pulse) begin
@@ -640,26 +603,26 @@ module npu_data_bridge #(
                 case (wr_state)
                     WR_IDLE: begin
                         if (gp_wr_cmd_valid) begin
-                            automatic logic [15:0] w_eff  = (gp_wr_w == 16'd0) ? 16'd1 : gp_wr_w;
+                            automatic logic [15:0] w_eff  = (gp_wr_cmd.w == 16'd0) ? 16'd1 : gp_wr_cmd.w;
                             automatic logic [15:0] wq_eff = (w_eff + 16'd3) >> 2;
-                            automatic logic [23:0] blen   = gp_wr_strided ? gp_wr_block_len : gp_wr_length;
-                            automatic logic [15:0] cnt    = gp_wr_strided ? ((gp_wr_count == 16'd0) ? 16'd1 : gp_wr_count) : 16'd1;
+                            automatic logic [23:0] blen   = gp_wr_cmd.strided ? gp_wr_cmd.block_len : gp_wr_cmd.length;
+                            automatic logic [15:0] cnt    = gp_wr_cmd.strided ? ((gp_wr_cmd.count == 16'd0) ? 16'd1 : gp_wr_cmd.count) : 16'd1;
                             automatic logic [23:0] bwords = (blen + 24'd15) >> 4;
 
-                            wr_phys_addr   <= ddr_base + {{(AXI_ADDR_W-32){1'b0}}, gp_wr_ddr_addr};
-                            wr_sram_addr   <= gp_wr_sram_addr;
+                            wr_phys_addr   <= ddr_base + {{(AXI_ADDR_W-32){1'b0}}, gp_wr_cmd.ddr_addr};
+                            wr_sram_addr   <= gp_wr_cmd.sram_addr;
                             wr_block_len   <= blen;
                             wr_block_words <= bwords[19:0];
-                            wr_stride      <= gp_wr_strided ? gp_wr_stride : {8'd0, gp_wr_length};
+                            wr_stride      <= gp_wr_cmd.strided ? gp_wr_cmd.stride : {8'd0, gp_wr_cmd.length};
                             wr_blocks_left <= cnt;
                             wr_w           <= w_eff;
                             wr_wq          <= wq_eff[13:0];
-                            wr_cb          <= (gp_wr_cb == 8'd0) ? 8'd1 : gp_wr_cb;
-                            wr_x0          <= gp_wr_x0;
-                            wr_y0          <= gp_wr_y0;
-                            wr_cb0         <= gp_wr_cb0;
-                            wr_cb_start    <= gp_wr_cb_start;
-                            wr_cb_end      <= gp_wr_cb_end;
+                            wr_cb          <= (gp_wr_cmd.cb == 8'd0) ? 8'd1 : gp_wr_cmd.cb;
+                            wr_x0          <= gp_wr_cmd.x0;
+                            wr_y0          <= gp_wr_cmd.y0;
+                            wr_cb0         <= gp_wr_cmd.cb0;
+                            wr_cb_start    <= gp_wr_cmd.cb_start;
+                            wr_cb_end      <= gp_wr_cmd.cb_end;
 
                             if (blen == 24'd0) begin
                                 gp_wr_done <= 1'b1;
@@ -681,7 +644,7 @@ module npu_data_bridge #(
                     end
 
                     WR_ST_CMD: begin
-                        if (wr_cmd_ready) begin
+                        if (dma_wr.cmd_ready) begin
                             wr_done_seen     <= 1'b0;
                             st_rd_words_left <= wr_block_words;
                             st_tx_words_left <= wr_block_words;
@@ -698,9 +661,9 @@ module npu_data_bridge #(
                     WR_ST_FAST: begin
                         automatic logic do_issue = ag_wr_step;
                         automatic logic do_push  = st_pipe2_v;
-                        automatic logic do_pop   = (st_cnt != 4'd0) && wr_data_ready;
+                        automatic logic do_pop   = (st_cnt != 4'd0) && dma_wr.data_ready;
 
-                        if (wr_done)
+                        if (dma_wr.done)
                             wr_done_seen <= 1'b1;
 
                         st_pipe0_v  <= do_issue;
@@ -714,7 +677,7 @@ module npu_data_bridge #(
                             st_rd_words_left <= st_rd_words_left - 20'd1;
 
                         if (do_push) begin
-                            st_fifo[st_wr_ptr] <= act_rd_data[st_pipe2_sb];
+                            st_fifo[st_wr_ptr] <= act_rd.data[st_pipe2_sb];
                             st_wr_ptr          <= st_wr_ptr + 3'd1;
                         end
 
@@ -730,7 +693,7 @@ module npu_data_bridge #(
                         endcase
 
                         if (do_pop && (st_tx_words_left == 20'd1)) begin
-                            if (wr_done || wr_done_seen) begin
+                            if (dma_wr.done || wr_done_seen) begin
                                 if (wr_blocks_left <= 16'd1) begin
                                     gp_wr_done <= 1'b1;
                                     wr_state   <= WR_IDLE;
@@ -746,7 +709,7 @@ module npu_data_bridge #(
                     end
 
                     WR_ST_DONE: begin
-                        if (wr_done || wr_done_seen) begin
+                        if (dma_wr.done || wr_done_seen) begin
                             if (wr_blocks_left <= 16'd1) begin
                                 gp_wr_done <= 1'b1;
                                 wr_state   <= WR_IDLE;

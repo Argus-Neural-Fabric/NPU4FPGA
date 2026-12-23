@@ -12,51 +12,25 @@
 // =============================================================================
 `default_nettype none
 
-module nhwc_vec_engine #(
+module nhwc_vec_engine
+    import anf_rtl_types_pkg::*;
+#(
     parameter int SB_AW = 13
 )(
     input  wire               clk,
     input  wire               rst_n,
 
     input  wire               cmd_valid,
-    input  wire [3:0]         cmd_mode,
-    input  wire               cmd_src0_bank,
-    input  wire               cmd_src1_bank,
-    input  wire               cmd_dst_bank,
-    input  wire [SB_AW-1:0]   cmd_src0_sbase,
-    input  wire [SB_AW-1:0]   cmd_src1_sbase,
-    input  wire [SB_AW-1:0]   cmd_dst_sbase,
-    input  wire [7:0]         cmd_c_blks,      // ceil(C / 16)
-    input  wire [15:0]        cmd_in_h,
-    input  wire [15:0]        cmd_in_w,
-    input  wire [15:0]        cmd_out_h,
-    input  wire [15:0]        cmd_out_w,
-    input  wire [7:0]         cmd_kh,
-    input  wire [7:0]         cmd_kw,          // Also shift amount for EW_MUL
-    input  wire [7:0]         cmd_sh,
-    input  wire [7:0]         cmd_sw,
-    input  wire [7:0]         cmd_pad_top,
-    input  wire [7:0]         cmd_pad_left,
-    input  wire [15:0]        cmd_num_sb_words,// For EW: H * Wq * Cb (shared SubBank word count)
-    input  wire [7:0]         cmd_flags,       // [0]=bcast(MUL), [3]=relu, [4]=act_lut
+    input  anf_vec_cmd_t      cmd,
 
     // 4-SubBank ACT_URAM Port A Read (2-cycle latency)
-    output logic              act_rd_bank,
-    output logic [3:0]        act_rd_en,
-    output logic [SB_AW-1:0]  act_rd_addr [0:3],
-    input  wire  [127:0]      act_rd_data [0:3],
+    anf_act_rd_if.master      act_rd,
 
     // 4-SubBank ACT_URAM Port B Write
-    output logic              act_wr_bank,
-    output logic [3:0]        act_wr_en,
-    output logic [15:0]       act_wr_wstrb [0:3],
-    output logic [SB_AW-1:0]  act_wr_addr  [0:3],
-    output logic [127:0]      act_wr_data  [0:3],
+    anf_act_wr_if.master      act_wr,
 
     // Shared 64-lane ACT_LUT lookup port (1-cycle latency)
-    output logic              ext_lut_en,
-    output logic [511:0]      ext_lut_indices,
-    input  wire  [511:0]      ext_lut_values,
+    anf_ext_lut_if.master     ext_lut,
 
     output logic              busy,
     output logic              done
@@ -177,63 +151,63 @@ module nhwc_vec_engine #(
 
     // Combinational URAM & shared ACT_LUT port drives
     always_comb begin
-        act_rd_bank = r_src0_bank;
-        act_rd_en   = 4'b0000;
-        for (int sb = 0; sb < 4; sb++) act_rd_addr[sb] = '0;
+        act_rd.bank = r_src0_bank;
+        act_rd.en   = 4'b0000;
+        act_rd.addr = '0;
 
-        act_wr_bank = r_dst_bank;
-        act_wr_en   = 4'b0000;
+        act_wr.bank  = r_dst_bank;
+        act_wr.en    = 4'b0000;
+        act_wr.wstrb = {4{16'hFFFF}};
+        act_wr.addr  = '0;
         for (int sb = 0; sb < 4; sb++) begin
-            act_wr_wstrb[sb] = 16'hFFFF;
-            act_wr_addr[sb]  = '0;
-            act_wr_data[sb]  = ew_wr_buf[sb*128 +: 128];
+            act_wr.data[sb] = ew_wr_buf[sb*128 +: 128];
         end
 
-        ext_lut_en      = (state == ST_EW_LUT_REQ);
-        ext_lut_indices = ew_wr_buf;
+        ext_lut.en      = (state == ST_EW_LUT_REQ);
+        ext_lut.indices = ew_wr_buf;
 
         case (state)
             ST_POOL_TAP: begin
-                act_rd_bank             = r_src0_bank;
-                act_rd_en[tap_x[1:0]]   = tap_inb_r;
-                act_rd_addr[tap_x[1:0]] = tap_addr;
+                act_rd.bank             = r_src0_bank;
+                act_rd.en[tap_x[1:0]]   = tap_inb_r;
+                act_rd.addr[tap_x[1:0]] = tap_addr;
             end
             ST_POOL_WR: begin
-                act_wr_bank         = r_dst_bank;
-                act_wr_en[dst_sb]   = 1'b1;
-                act_wr_addr[dst_sb] = dst_grp_base + SB_AW'(c_blk);
+                act_wr.bank         = r_dst_bank;
+                act_wr.en[dst_sb]   = 1'b1;
+                act_wr.addr[dst_sb] = dst_grp_base + SB_AW'(c_blk);
                 if (r_mode == MODE_MAXPOOL) begin
                     for (int i = 0; i < 16; i++)
-                        act_wr_data[dst_sb][i*8 +: 8] = max_vec[i];
+                        act_wr.data[dst_sb][i*8 +: 8] = max_vec[i];
                 end else begin
-                    act_wr_data[dst_sb] = pool_wr_buf;
+                    act_wr.data[dst_sb] = pool_wr_buf;
                 end
             end
             ST_EW_RD_A: begin
-                act_rd_bank = r_src0_bank;
-                act_rd_en   = 4'b1111;
+                act_rd.bank = r_src0_bank;
+                act_rd.en   = 4'b1111;
                 for (int sb = 0; sb < 4; sb++)
-                    act_rd_addr[sb] = ew_src0_addr;
+                    act_rd.addr[sb] = ew_src0_addr;
             end
             ST_EW_RD_B: begin
                 if (binary_ew) begin
-                    act_rd_bank = r_src1_bank;
+                    act_rd.bank = r_src1_bank;
                     if (r_bcast) begin
-                        act_rd_en      = 4'b0001;
-                        act_rd_addr[0] = ew_src1_addr;
+                        act_rd.en      = 4'b0001;
+                        act_rd.addr[0] = ew_src1_addr;
                     end else begin
-                        act_rd_en = 4'b1111;
+                        act_rd.en = 4'b1111;
                         for (int sb = 0; sb < 4; sb++)
-                            act_rd_addr[sb] = ew_src1_addr;
+                            act_rd.addr[sb] = ew_src1_addr;
                     end
                 end
             end
             ST_EW_WR: begin
-                act_wr_bank = r_dst_bank;
-                act_wr_en   = 4'b1111;
+                act_wr.bank = r_dst_bank;
+                act_wr.en   = 4'b1111;
                 for (int sb = 0; sb < 4; sb++) begin
-                    act_wr_addr[sb] = ew_dst_addr;
-                    act_wr_data[sb] = ew_wr_buf[sb*128 +: 128];
+                    act_wr.addr[sb] = ew_dst_addr;
+                    act_wr.data[sb] = ew_wr_buf[sb*128 +: 128];
                 end
             end
             default: ;
@@ -289,7 +263,7 @@ module nhwc_vec_engine #(
             pd3_v   <= pd2_v;
             pd3_inb <= pd2_inb;
             if (pd2_v && pd2_inb)
-                tap_data_r <= act_rd_data[pd2_sb];
+                tap_data_r <= act_rd.data[pd2_sb];
 
             if (pd3_v && pd3_inb) begin
                 for (int i = 0; i < 16; i++) begin
@@ -305,42 +279,42 @@ module nhwc_vec_engine #(
             case (state)
                 ST_IDLE: begin
                     if (cmd_valid) begin
-                        automatic logic [15:0] in_wq_t  = (cmd_in_w  + 16'd3) >> 2;
-                        automatic logic [15:0] out_wq_t = (cmd_out_w + 16'd3) >> 2;
-                        r_mode       <= cmd_mode;
-                        r_src0_bank  <= cmd_src0_bank;
-                        r_src1_bank  <= cmd_src1_bank;
-                        r_dst_bank   <= cmd_dst_bank;
-                        r_src0_sbase <= cmd_src0_sbase;
-                        r_src1_sbase <= cmd_src1_sbase;
-                        r_dst_sbase  <= cmd_dst_sbase;
-                        r_c_blks     <= (cmd_c_blks == 8'd0) ? 8'd1 : cmd_c_blks;
-                        r_in_h       <= cmd_in_h;
-                        r_in_w       <= cmd_in_w;
-                        r_out_h      <= cmd_out_h;
-                        r_out_w      <= cmd_out_w;
+                        automatic logic [15:0] in_wq_t  = (cmd.in_w  + 16'd3) >> 2;
+                        automatic logic [15:0] out_wq_t = (cmd.out_w + 16'd3) >> 2;
+                        r_mode       <= cmd.mode;
+                        r_src0_bank  <= cmd.src0_bank;
+                        r_src1_bank  <= cmd.src1_bank;
+                        r_dst_bank   <= cmd.dst_bank;
+                        r_src0_sbase <= cmd.src0_sbase;
+                        r_src1_sbase <= cmd.src1_sbase;
+                        r_dst_sbase  <= cmd.dst_sbase;
+                        r_c_blks     <= (cmd.c_blks == 8'd0) ? 8'd1 : cmd.c_blks;
+                        r_in_h       <= cmd.in_h;
+                        r_in_w       <= cmd.in_w;
+                        r_out_h      <= cmd.out_h;
+                        r_out_w      <= cmd.out_w;
                         r_in_wq      <= in_wq_t[13:0];
                         r_out_wq     <= out_wq_t[13:0];
-                        r_kh         <= cmd_kh;
-                        r_kw         <= cmd_kw;
-                        r_sh         <= cmd_sh;
-                        r_sw         <= cmd_sw;
-                        r_pad_top    <= cmd_pad_top;
-                        r_pad_left   <= cmd_pad_left;
-                        r_num_words  <= cmd_num_sb_words;
-                        r_bcast      <= cmd_flags[0] && (cmd_mode == MODE_EW_MUL);
-                        r_relu_en    <= cmd_flags[3];
-                        r_lut_en     <= cmd_flags[4] || (cmd_mode == MODE_ACT_LUT);
-                        mul_round    <= (cmd_kw == 8'd0) ? 17'sd0 : (17'sd1 <<< (cmd_kw[3:0] - 4'd1));
-                        ew_src0_addr <= cmd_src0_sbase;
-                        ew_src1_addr <= cmd_src1_sbase;
-                        ew_dst_addr  <= cmd_dst_sbase;
+                        r_kh         <= cmd.kh;
+                        r_kw         <= cmd.kw;
+                        r_sh         <= cmd.sh;
+                        r_sw         <= cmd.sw;
+                        r_pad_top    <= cmd.pad_top;
+                        r_pad_left   <= cmd.pad_left;
+                        r_num_words  <= cmd.num_sb_words;
+                        r_bcast      <= cmd.flags[0] && (cmd.mode == MODE_EW_MUL);
+                        r_relu_en    <= cmd.flags[3];
+                        r_lut_en     <= cmd.flags[4] || (cmd.mode == MODE_ACT_LUT);
+                        mul_round    <= (cmd.kw == 8'd0) ? 17'sd0 : (17'sd1 <<< (cmd.kw[3:0] - 4'd1));
+                        ew_src0_addr <= cmd.src0_sbase;
+                        ew_src1_addr <= cmd.src1_sbase;
+                        ew_dst_addr  <= cmd.dst_sbase;
                         ew_idx       <= 16'd0;
                         c_blk        <= 8'd0;
 
-                        if ((cmd_mode == MODE_MAXPOOL) || (cmd_mode == MODE_AVGPOOL))
+                        if ((cmd.mode == MODE_MAXPOOL) || (cmd.mode == MODE_AVGPOOL))
                             state <= ST_POOL_SETUP1;
-                        else if (cmd_num_sb_words == 16'd0)
+                        else if (cmd.num_sb_words == 16'd0)
                             state <= ST_DONE;
                         else
                             state <= ST_EW_RD_A;
@@ -524,7 +498,7 @@ module nhwc_vec_engine #(
                 ST_EW_RD_B: state <= ST_EW_CAP_A;
 
                 ST_EW_CAP_A: begin
-                    automatic logic [511:0] va = {act_rd_data[3], act_rd_data[2], act_rd_data[1], act_rd_data[0]};
+                    automatic logic [511:0] va = {act_rd.data[3], act_rd.data[2], act_rd.data[1], act_rd.data[0]};
                     ew_vec_a <= va;
                     if (!binary_ew) begin
                         // Capture URAM data without an arithmetic mux;
@@ -539,8 +513,8 @@ module nhwc_vec_engine #(
 
                 ST_EW_CAP_B: begin
                     ew_vec_b <= r_bcast
-                        ? {4{act_rd_data[0]}}
-                        : {act_rd_data[3], act_rd_data[2], act_rd_data[1], act_rd_data[0]};
+                        ? {4{act_rd.data[0]}}
+                        : {act_rd.data[3], act_rd.data[2], act_rd.data[1], act_rd.data[0]};
                     state <= ST_EW_EXEC;
                 end
 
@@ -597,7 +571,7 @@ module nhwc_vec_engine #(
                 ST_EW_LUT_WAIT: state <= ST_EW_LUT_CAP;
 
                 ST_EW_LUT_CAP: begin
-                    ew_wr_buf <= ext_lut_values;
+                    ew_wr_buf <= ext_lut.values;
                     state     <= ST_EW_WR;
                 end
 
