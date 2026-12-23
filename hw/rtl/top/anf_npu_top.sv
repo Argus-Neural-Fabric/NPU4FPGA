@@ -173,13 +173,14 @@ module anf_npu_top
     wire host_start_pulse = start && config_ok;
     wire abort_i = draining || locked;
     wire clear_i = start;
-    // Per-engine dedicated local reset registers (cuts 3.7 ns cross-chip reset tree!)
+    // Per-engine local reset registers with max_fanout replication (allows Vivado
+    // to clone reset flops locally near each destination cluster for 300 MHz!)
     wire rst_int_next = rst_n && !abort_i && !start;
-    (* dont_touch = "yes" *) logic rst_conv_n;
-    (* dont_touch = "yes" *) logic rst_vec_n;
-    (* dont_touch = "yes" *) logic rst_repack_n;
-    (* dont_touch = "yes" *) logic rst_dma_n;
-    (* dont_touch = "yes" *) logic rst_bank_n;
+    (* max_fanout = 64 *) logic rst_conv_n;
+    (* max_fanout = 64 *) logic rst_vec_n;
+    (* max_fanout = 64 *) logic rst_repack_n;
+    (* max_fanout = 64 *) logic rst_dma_n;
+    (* max_fanout = 64 *) logic rst_bank_n;
     always_ff @(posedge clk) begin
         rst_conv_n   <= rst_int_next;
         rst_vec_n    <= rst_int_next;

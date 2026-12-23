@@ -86,11 +86,12 @@ module act_lut_64lane_8page #(
 
     logic [511:0] lut_out;
     logic [511:0] bypass_r;
-    logic         bypass_en_r;
+    (* dont_touch = "yes" *) logic bypass_en_g [0:7];
 
     always_ff @(posedge clk) begin
-        bypass_r    <= indices;
-        bypass_en_r <= bypass_en;
+        bypass_r <= indices;
+        for (int g = 0; g < 8; g++)
+            bypass_en_g[g] <= bypass_en;
     end
 
     genvar k;
@@ -122,7 +123,12 @@ module act_lut_64lane_8page #(
         end
     endgenerate
 
-    assign values = bypass_en_r ? bypass_r : lut_out;
+    genvar bg;
+    generate
+        for (bg = 0; bg < 8; bg++) begin : g_byp_mux
+            assign values[bg*64 +: 64] = bypass_en_g[bg] ? bypass_r[bg*64 +: 64] : lut_out[bg*64 +: 64];
+        end
+    endgenerate
 endmodule
 
 `default_nettype wire

@@ -92,11 +92,11 @@ module nhwc_vec_engine
     logic [7:0]       r_kh, r_kw, r_sh, r_sw, r_pad_top, r_pad_left;
     logic [15:0]      r_num_words;
     logic             r_relu_en, r_lut_en, r_bcast;
-    // Replicated high-fanout 64-lane control registers (4 groups x 16 lanes)
+    // Replicated high-fanout 64-lane control registers
     (* dont_touch = "yes" *) logic               r_bcast_sb  [0:3];
     (* dont_touch = "yes" *) logic [3:0]         r_mode_g    [0:3];
-    (* dont_touch = "yes" *) logic [3:0]         r_kw_g      [0:3];
-    (* dont_touch = "yes" *) logic signed [16:0] mul_round_g [0:3];
+    (* dont_touch = "yes" *) logic [3:0]         r_kw_g      [0:7];
+    (* dont_touch = "yes" *) logic signed [16:0] mul_round_g [0:7];
     logic [SB_AW-1:0] r_in_row_sb, r_out_row_sb;
     logic [15:0]      r_pool_div;
 
@@ -104,6 +104,7 @@ module nhwc_vec_engine
 
     // Pool iteration indices
     logic [15:0]      oh, ow;
+    logic signed [16:0] win_y_base, win_x_base;
     logic [7:0]       c_blk, ky, kx;
     logic [SB_AW-1:0] dst_row_base, dst_grp_base;
     logic [1:0]       dst_sb;
@@ -253,11 +254,13 @@ module nhwc_vec_engine
             for (int g = 0; g < 4; g++) begin
                 r_bcast_sb[g]  <= 1'b0;
                 r_mode_g[g]    <= '0;
+            end
+            for (int g = 0; g < 8; g++) begin
                 r_kw_g[g]      <= '0;
                 mul_round_g[g] <= '0;
             end
             r_in_row_sb  <= '0;   r_out_row_sb <= '0; r_pool_div <= 16'd1;
-            oh <= '0; ow <= '0; c_blk <= '0; ky <= '0; kx <= '0;
+            oh <= '0; ow <= '0; win_y_base <= '0; win_x_base <= '0; c_blk <= '0; ky <= '0; kx <= '0;
             dst_row_base <= '0; dst_grp_base <= '0; dst_sb <= '0;
             tap_y <= '0; tap_x <= '0; win_x0 <= '0;
             tap_row_base <= '0; tap_grp_off <= '0; win_grp_off0 <= '0;
@@ -344,6 +347,8 @@ module nhwc_vec_engine
                         for (int g = 0; g < 4; g++) begin
                             r_bcast_sb[g]  <= cmd.flags[0] && (cmd.mode == MODE_EW_MUL);
                             r_mode_g[g]    <= cmd.mode;
+                        end
+                        for (int g = 0; g < 8; g++) begin
                             r_kw_g[g]      <= cmd.kw[3:0];
                             mul_round_g[g] <= (cmd.kw == 8'd0) ? 17'sd0 : (17'sd1 <<< (cmd.kw[3:0] - 4'd1));
                         end
@@ -375,6 +380,8 @@ module nhwc_vec_engine
 
                 ST_POOL_SETUP2: begin
                     oh <= 16'd0; ow <= 16'd0; c_blk <= 8'd0;
+                    win_y_base   <= 17'sd0;
+                    win_x_base   <= 17'sd0;
                     dst_row_base <= r_dst_sbase;
                     dst_grp_base <= r_dst_sbase;
                     dst_sb       <= 2'd0;
@@ -385,8 +392,8 @@ module nhwc_vec_engine
                 end
 
                 ST_POOL_INIT1: begin
-                    automatic logic signed [16:0] ty0 = $signed({1'b0, oh}) * $signed({9'd0, r_sh}) - $signed({9'd0, r_pad_top});
-                    automatic logic signed [16:0] tx0 = $signed({1'b0, ow}) * $signed({9'd0, r_sw}) - $signed({9'd0, r_pad_left});
+                    automatic logic signed [16:0] ty0 = win_y_base - $signed({9'd0, r_pad_top});
+                    automatic logic signed [16:0] tx0 = win_x_base - $signed({9'd0, r_pad_left});
                     for (int i = 0; i < 16; i++) begin
                         max_vec[i] <= -8'sd128;
                         sum_vec[i] <= 24'sd0;
@@ -523,19 +530,22 @@ module nhwc_vec_engine
                     end else begin
                         c_blk <= 8'd0;
                         if (p_more_w) begin
-                            ow     <= ow + 16'd1;
-                            dst_sb <= dst_sb + 2'd1;
+                            ow         <= ow + 16'd1;
+                            win_x_base <= win_x_base + $signed({9'd0, r_sw});
+                            dst_sb     <= dst_sb + 2'd1;
                             if (dst_sb == 2'd3)
                                 dst_grp_base <= dst_grp_base + SB_AW'(r_c_blks);
                             state <= ST_POOL_INIT1;
                         end else begin
-                            ow <= 16'd0;
-                            dst_sb <= 2'd0;
+                            ow         <= 16'd0;
+                            win_x_base <= 17'sd0;
+                            dst_sb     <= 2'd0;
                             dst_row_base <= dst_row_base + r_out_row_sb;
                             dst_grp_base <= dst_row_base + r_out_row_sb;
                             if (p_more_h) begin
-                                oh    <= oh + 16'd1;
-                                state <= ST_POOL_INIT1;
+                                oh         <= oh + 16'd1;
+                                win_y_base <= win_y_base + $signed({9'd0, r_sh});
+                                state      <= ST_POOL_INIT1;
                             end else begin
                                 state <= ST_DONE;
                             end
@@ -598,9 +608,9 @@ module nhwc_vec_engine
                 end
 
                 ST_MUL_ADD: begin
-                    for (int g = 0; g < 4; g++) begin
-                        for (int l = 0; l < 16; l++) begin
-                            automatic int i = g * 16 + l;
+                    for (int g = 0; g < 8; g++) begin
+                        for (int l = 0; l < 8; l++) begin
+                            automatic int i = g * 8 + l;
                             prod_rnd[i] <= 17'(products[i]) + mul_round_g[g];
                         end
                     end
@@ -608,9 +618,9 @@ module nhwc_vec_engine
                 end
 
                 ST_MUL_SHIFT: begin
-                    for (int g = 0; g < 4; g++) begin
-                        for (int l = 0; l < 16; l++) begin
-                            automatic int i = g * 16 + l;
+                    for (int g = 0; g < 8; g++) begin
+                        for (int l = 0; l < 8; l++) begin
+                            automatic int i = g * 8 + l;
                             prod_rnd[i] <= prod_rnd[i] >>> r_kw_g[g];
                         end
                     end
