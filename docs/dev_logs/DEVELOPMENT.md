@@ -2,6 +2,21 @@
 
 [Back to README](../../README.md) · [中文](DEVELOPMENT.zh-CN.md)
 
+## NEXT (2026-12-23) — Vivado 2023.2 UVM 1.2 Verification, SV RTL Refactor & 300 MHz Timing Closure
+
+Development milestone on `next` establishing a reusable Vivado 2023.2 XSim UVM 1.2 verification framework, simplifying internal RTL buses with Vivado 2023.2-safe SystemVerilog interfaces/structs, and closing both OOC and full KV260 Block Design timing at **300 MHz** (tracked in Issue #2).
+
+- **Hardware / Architecture (`hw/`)**:
+  - **SV Interface & Packed Struct Refactor**: Added `hw/rtl/pkg/anf_rtl_types_pkg.sv` (packed engine command structs) and `hw/rtl/if/anf_mem_if.sv` (7 single-instance parameterized `interface`s with explicit `modport`s and packed 2D subbank arrays, avoiding `[Synth 8-6038]` interface arrays), simplifying `anf_npu_top.sv` (896 → ~522 lines before comments) while keeping external ports flat behind `hw/fpga/kv260/wrapper/anf_npu_wrapper.v` for Vivado Block Design compatibility.
+  - **300 MHz Timing Optimization**: Added 1-cycle registered ACT URAM Bank0/Bank1 read demuxes (3-cycle total ACT read latency synchronized across `act_4pix_fetcher`, `ws_conv_engine`, `nhwc_repack`, `nhwc_vec_engine`, and `npu_data_bridge`), split soft-reset into 5 per-engine local domains with `(* max_fanout = 64 *)`, removed async resets from wide datapath arrays (`>4,600` FFs), pipelined the 32-byte `-128` weight guard into 2 stages, replicated systolic shadow weights (4-way/col), ACT LUT write/bypass pipelines (8-cluster + `WRITE_DRAIN`), and 64-lane vector controls (4/8-way), split `ST_MUL_SHIFT`/`ST_MUL_SAT`, and replaced 2 pool DSP multiplies with running window accumulators. Annotated all timing-critical sites with `[TIMING-CRITICAL @ 300 MHz]` Doxygen banners.
+  - **Vivado 2023.2 Signoff (`xck26-sfvc784-2LV-c`)**:
+    - OOC (`anf_npu_top`): progressed from `250 MHz` baseline (`WNS +0.033 ns`) → `280 MHz` (`WNS +0.026 ns`) → **`300 MHz`** (`WNS +0.006 ns`, `TNS 0.000 ns`, `WHS +0.037 ns`, `58,033 LUTs`, `65,756 FFs`, `48 URAM288`, `52 BRAM tiles`, `668 DSP48E2`, equivalent 250 MHz WNS `+0.673 ns`).
+    - Full KV260 Block Design (`anf_kv260_bd`, dual-HP + `clk_wiz_0` MMCM @ **300.000 MHz**): **`WNS +0.006 ns`**, `TNS 0.000 ns`, `WHS +0.009 ns`, `THS 0.000 ns`, `WPWS +0.167 ns` (262,938 endpoints, 140,498 routed nets, `60,930 LUTs`, `69,602 FFs`, `52 BRAM tiles`, `48 URAM288`, `668 DSP48E2`, `0` DRC errors / critical warnings, `write_bitstream` completed). *Note: 300 MHz KV260 on-board hardware validation is pending.*
+- **Verification (`verif/`)**:
+  - Built a standalone Vivado 2023.2 XSim UVM 1.2 (`-L uvm -L xpm` + `glbl`) cycle-decoupled verification suite (`verif/tb/`, `verif/uvm/`, `verif/scripts/`) paired with an offline C++17 `AnfVm` micro-ISA golden generator (`verif/tools/anf_micro_gen.cpp`, directly reusing `compiler/core/src/vm_interpreter.cpp`) and `xcrg` functional coverage subscriber.
+  - Verified **13 / 13** regression tests (`UVM_ERROR = 0, UVM_FATAL = 0`) on the final 300 MHz RTL: `anf_smoke_test`, `anf_fault_test` (9 protocol/exception/cancel/drain/recovery cases), 5 VM-golden micro-ISA bundles × `{OVERLAP+STRESS, SERIAL}`, and compiled LeNet ONNX (`anf-cc --verify`, bit-exact 16/16 output bytes).
+- **Documentation (`docs/`)**: Added English module guides [RTL Architecture Guide](../../hw/rtl/README.md) and [UVM 1.2 Verification Guide](../../verif/README.md) (Chinese twins pending, tracked separately); registered `verif/` and `hw/rtl/README.md` in root READMEs.
+
 ## v1.0.0 (2026-12-21) — Initial Open-Source Release (Apache-2.0)
 
 Initial Apache-2.0 release of **NPU4FPGA**, featuring the **ANF-ISA v1** neural processing architecture for AMD Kria KV260 and the native **ANF-Compiler** host toolchain.

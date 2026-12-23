@@ -34,12 +34,25 @@ module ws_dsp_dual_mac_col #(
 )(
     input  wire                        clk,
 
-    // Dual-row shadow weight write port: writes (row = w_pair) and (row = w_pair + SEG_ROWS)
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] Split Quarter-Column Weight Write Ports
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Accept pre-replicated quarter-column weight copies (`lo_0/lo_1`,
+     *         `hi_0/hi_1`) from `ws_systolic_pp2_16x16` to halve vertical wire
+     *         span along the 16-DSP48E2 column.
+     * @warning Keep the `0..3` / `4..7` split loops intact; collapsing back to
+     *          a single `w_wr_data_lo/hi` port re-exposes the vertical DSP route
+     *          bottleneck at >260 MHz.
+     */
+    // =========================================================================
     input  wire                        w_we,
     input  wire [$clog2(SEG_ROWS)-1:0] w_pair,
     input  wire                        w_wr_bank,
-    input  wire signed [7:0]           w_wr_data_lo, // row = w_pair       (upper seg)
-    input  wire signed [7:0]           w_wr_data_hi, // row = w_pair + 8   (lower seg)
+    input  wire signed [7:0]           w_wr_data_lo_0, // rows 0..3
+    input  wire signed [7:0]           w_wr_data_lo_1, // rows 4..7
+    input  wire signed [7:0]           w_wr_data_hi_0, // rows 8..11
+    input  wire signed [7:0]           w_wr_data_hi_1, // rows 12..15
 
     // Systolic activation & bank-select inputs from west
     input  wire signed [7:0]           a0_in    [0:ROWS-1],
@@ -90,12 +103,27 @@ module ws_dsp_dual_mac_col #(
     always_ff @(posedge clk) begin
         // Dual-row background shadow weight load (2 rows/cycle -> 8 cycles/block)
         if (w_we) begin
-            if (w_wr_bank) begin
-                w_bank1[row_lo_idx] <= w_wr_data_lo;
-                w_bank1[row_hi_idx] <= w_wr_data_hi;
-            end else begin
-                w_bank0[row_lo_idx] <= w_wr_data_lo;
-                w_bank0[row_hi_idx] <= w_wr_data_hi;
+            for (int r = 0; r < 4; r++) begin
+                if (w_pair == r[2:0]) begin
+                    if (w_wr_bank) begin
+                        w_bank1[r]     <= w_wr_data_lo_0;
+                        w_bank1[r + 8] <= w_wr_data_hi_0;
+                    end else begin
+                        w_bank0[r]     <= w_wr_data_lo_0;
+                        w_bank0[r + 8] <= w_wr_data_hi_0;
+                    end
+                end
+            end
+            for (int r = 4; r < 8; r++) begin
+                if (w_pair == r[2:0]) begin
+                    if (w_wr_bank) begin
+                        w_bank1[r]     <= w_wr_data_lo_1;
+                        w_bank1[r + 8] <= w_wr_data_hi_1;
+                    end else begin
+                        w_bank0[r]     <= w_wr_data_lo_1;
+                        w_bank0[r + 8] <= w_wr_data_hi_1;
+                    end
+                end
             end
         end
 

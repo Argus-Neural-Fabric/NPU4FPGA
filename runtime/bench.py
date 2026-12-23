@@ -18,11 +18,13 @@ def resolve_bundle(base: Path, spec: str) -> Path:
 def resolve_bitstream(base: Path, explicit_bit: str | None) -> Path:
     if explicit_bit:
         return Path(explicit_bit).resolve()
-    hw_dir = base.parent / "build" / "kv260" / "export"
-    bit = hw_dir / "anf_npu_dualhp_250mhz.bit"
-    if bit.is_file():
-        return bit
-    raise FileNotFoundError(f"No v1.0 bitstream found under {hw_dir}")
+    search_dirs = [base.parent / "hw", base.parent / "build" / "kv260" / "export"]
+    for hw_dir in search_dirs:
+        for name in ("anf_npu_dualhp_300mhz.bit", "anf_npu_dualhp_250mhz.bit"):
+            bit = hw_dir / name
+            if bit.is_file():
+                return bit.resolve()
+    raise FileNotFoundError(f"No bitstream found under {search_dirs}")
 
 
 def test_model(
@@ -186,12 +188,19 @@ def main():
     freq_arg = _DEFAULT_CLOCK if args.freq is None else args.freq
     results = {"bitstream": bit.name, "models": {}}
     with ANFGraphRunner(str(bit), freq_mhz=freq_arg) as runner:
+        clk_desc = (
+            f"NPU_CLK={runner.freq_mhz:.3f} MHz (MMCM from PL_CLK0={runner.fclk0_mhz:.3f} MHz)"
+            if runner.uses_mmcm
+            else f"NPU_CLK={runner.freq_mhz:.3f} MHz (direct PL_CLK0)"
+        )
         print(
-            f"HW=V{runner.hw_version[0]}.{runner.hw_version[1]} PL_CLK0={runner.freq_mhz:.3f} MHz, "
+            f"HW=V{runner.hw_version[0]}.{runner.hw_version[1]} {clk_desc}, "
             f"iters={args.iters}, input_mode={args.input_mode}, "
             f"raw_nhwc16={args.raw_nhwc16}, cacheable={args.cacheable}"
         )
         results["freq_mhz"] = runner.freq_mhz
+        results["fclk0_mhz"] = runner.fclk0_mhz
+        results["uses_mmcm"] = runner.uses_mmcm
         results["input_mode"] = args.input_mode
         results["raw_nhwc16"] = args.raw_nhwc16
         results["cacheable"] = args.cacheable

@@ -118,18 +118,31 @@ module act_4pix_fetcher #(
         end
     end
 
-    // 3-cycle metadata delay pipe (1-cyc req reg + 2-cyc URAM read latency)
-    logic       d0_v,     d1_v,     d2_v;
-    logic       d0_sw2,   d1_sw2;
-    logic       d0_dp,    d1_dp;
-    logic       d0_ph,    d1_ph;
-    logic [1:0] d0_rot,   d1_rot;
-    logic [3:0] d0_inb,   d1_inb;
-    (* max_fanout = 32 *) logic       d2_sw2;
-    (* max_fanout = 32 *) logic       d2_dp;
-    (* max_fanout = 32 *) logic       d2_ph;
-    (* max_fanout = 32 *) logic [1:0] d2_rot;
-    (* max_fanout = 32 *) logic [3:0] d2_inb;
+    // =========================================================================
+    // [TIMING-CRITICAL @ 300 MHz] 4-Cycle URAM Read Metadata Pipe & Fanout Cap
+    // -------------------------------------------------------------------------
+    /**
+     * @brief  Align subbank rotation/inbound metadata with the 4-cycle read path
+     *         (`1-cyc req reg + 2-cyc URAM OREG + 1-cyc top bank demux reg`),
+     *         producing valid `out_pix` on cycle 5.
+     * @details `(* max_fanout = 32 *)` on `d3_*` limits fanout into the 512-bit
+     *          4x4 barrel rotator; datapath registers `hold_p0/p1` and `out_pix`
+     *          intentionally omit async reset to avoid bloating `rst_conv_n`.
+     * @warning Keep stage count locked to `anf_npu_top.comp_act_dout_r` and
+     *          `ws_conv_engine.ad1..ad5` / `ST_PRE_W0`.
+     */
+    // =========================================================================
+    logic       d0_v,     d1_v,     d2_v,     d3_v;
+    logic       d0_sw2,   d1_sw2,   d2_sw2;
+    logic       d0_dp,    d1_dp,    d2_dp;
+    logic       d0_ph,    d1_ph,    d2_ph;
+    logic [1:0] d0_rot,   d1_rot,   d2_rot;
+    logic [3:0] d0_inb,   d1_inb,   d2_inb;
+    (* max_fanout = 32 *) logic       d3_sw2;
+    (* max_fanout = 32 *) logic       d3_dp;
+    (* max_fanout = 32 *) logic       d3_ph;
+    (* max_fanout = 32 *) logic [1:0] d3_rot;
+    (* max_fanout = 32 *) logic [3:0] d3_inb;
 
     // 2-pixel holding register for 2-cycle stride=2 fallback
     logic [127:0] hold_p0, hold_p1;
@@ -142,17 +155,13 @@ module act_4pix_fetcher #(
                 rd0_addr[sb] <= '0;
                 rd1_addr[sb] <= '0;
             end
-            d0_v   <= 1'b0; d1_v   <= 1'b0; d2_v   <= 1'b0;
-            d0_sw2 <= 1'b0; d1_sw2 <= 1'b0; d2_sw2 <= 1'b0;
-            d0_dp  <= 1'b0; d1_dp  <= 1'b0; d2_dp  <= 1'b0;
-            d0_ph  <= 1'b0; d1_ph  <= 1'b0; d2_ph  <= 1'b0;
-            d0_rot <= 2'd0; d1_rot <= 2'd0; d2_rot <= 2'd0;
-            d0_inb <= 4'd0; d1_inb <= 4'd0; d2_inb <= 4'd0;
+            d0_v   <= 1'b0; d1_v   <= 1'b0; d2_v   <= 1'b0; d3_v   <= 1'b0;
+            d0_sw2 <= 1'b0; d1_sw2 <= 1'b0; d2_sw2 <= 1'b0; d3_sw2 <= 1'b0;
+            d0_dp  <= 1'b0; d1_dp  <= 1'b0; d2_dp  <= 1'b0; d3_dp  <= 1'b0;
+            d0_ph  <= 1'b0; d1_ph  <= 1'b0; d2_ph  <= 1'b0; d3_ph  <= 1'b0;
+            d0_rot <= 2'd0; d1_rot <= 2'd0; d2_rot <= 2'd0; d3_rot <= 2'd0;
+            d0_inb <= 4'd0; d1_inb <= 4'd0; d2_inb <= 4'd0; d3_inb <= 4'd0;
             out_valid <= 1'b0;
-            hold_p0   <= '0;
-            hold_p1   <= '0;
-            for (int p = 0; p < 4; p++)
-                out_pix[p] <= '0;
         end else begin
             // Stage 0: registered SubBank read request directly to URAM mux
             rd0_en   <= n_rd0_en;
@@ -183,38 +192,45 @@ module act_4pix_fetcher #(
             d2_rot <= d1_rot;
             d2_inb <= d1_inb;
 
+            d3_v   <= d2_v;
+            d3_sw2 <= d2_sw2;
+            d3_dp  <= d2_dp;
+            d3_ph  <= d2_ph;
+            d3_rot <= d2_rot;
+            d3_inb <= d2_inb;
+
             out_valid <= 1'b0;
 
-            if (d2_v) begin
-                if (!d2_sw2) begin
-                    // 4x4 128-bit barrel rotator (rotate left by d2_rot)
+            if (d3_v) begin
+                if (!d3_sw2) begin
+                    // 4x4 128-bit barrel rotator (rotate left by d3_rot)
                     out_valid <= 1'b1;
                     for (int p = 0; p < 4; p++) begin
-                        automatic logic [1:0] sb = d2_rot + 2'(p);
-                        out_pix[p] <= d2_inb[p] ? rd0_data[sb] : 128'd0;
+                        automatic logic [1:0] sb = d3_rot + 2'(p);
+                        out_pix[p] <= d3_inb[p] ? rd0_data[sb] : 128'd0;
                     end
-                end else if (d2_dp) begin
+                end else if (d3_dp) begin
                     // 1-cycle TDP stride=2: P0,P1 from Port A; P2,P3 from Port B
-                    automatic logic [1:0] sb0 = d2_rot;
-                    automatic logic [1:0] sb1 = d2_rot ^ 2'd2;
+                    automatic logic [1:0] sb0 = d3_rot;
+                    automatic logic [1:0] sb1 = d3_rot ^ 2'd2;
                     out_valid  <= 1'b1;
-                    out_pix[0] <= d2_inb[0] ? rd0_data[sb0] : 128'd0;
-                    out_pix[1] <= d2_inb[1] ? rd0_data[sb1] : 128'd0;
-                    out_pix[2] <= d2_inb[2] ? rd1_data[sb0] : 128'd0;
-                    out_pix[3] <= d2_inb[3] ? rd1_data[sb1] : 128'd0;
+                    out_pix[0] <= d3_inb[0] ? rd0_data[sb0] : 128'd0;
+                    out_pix[1] <= d3_inb[1] ? rd0_data[sb1] : 128'd0;
+                    out_pix[2] <= d3_inb[2] ? rd1_data[sb0] : 128'd0;
+                    out_pix[3] <= d3_inb[3] ? rd1_data[sb1] : 128'd0;
                 end else begin
                     // 2-cycle fallback stride=2
-                    automatic logic [1:0] sb0 = d2_rot;
-                    automatic logic [1:0] sb1 = d2_rot ^ 2'd2;
-                    if (!d2_ph) begin
-                        hold_p0 <= d2_inb[0] ? rd0_data[sb0] : 128'd0;
-                        hold_p1 <= d2_inb[1] ? rd0_data[sb1] : 128'd0;
+                    automatic logic [1:0] sb0 = d3_rot;
+                    automatic logic [1:0] sb1 = d3_rot ^ 2'd2;
+                    if (!d3_ph) begin
+                        hold_p0 <= d3_inb[0] ? rd0_data[sb0] : 128'd0;
+                        hold_p1 <= d3_inb[1] ? rd0_data[sb1] : 128'd0;
                     end else begin
                         out_valid  <= 1'b1;
                         out_pix[0] <= hold_p0;
                         out_pix[1] <= hold_p1;
-                        out_pix[2] <= d2_inb[2] ? rd0_data[sb0] : 128'd0;
-                        out_pix[3] <= d2_inb[3] ? rd0_data[sb1] : 128'd0;
+                        out_pix[2] <= d3_inb[2] ? rd0_data[sb0] : 128'd0;
+                        out_pix[3] <= d3_inb[3] ? rd0_data[sb1] : 128'd0;
                     end
                 end
             end

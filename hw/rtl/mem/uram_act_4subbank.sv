@@ -171,20 +171,13 @@ module uram_act_4subbank #(
     input  wire                clk,
 
     // Port A: 4 independent 128-bit primary reads (2-cycle latency)
-    input  wire  [3:0]         rd0_en,
-    input  wire  [SB_AW-1:0]   rd0_addr [0:3],
-    output logic [127:0]       rd0_data [0:3],
+    anf_act_rd_if.bank_slave   rd0,
 
     // Port B (Write): 4 independent 128-bit byte-masked writes (1-cycle registered)
-    input  wire  [3:0]         wr_en,
-    input  wire  [15:0]        wr_wstrb [0:3],
-    input  wire  [SB_AW-1:0]   wr_addr  [0:3],
-    input  wire  [127:0]       wr_data  [0:3],
+    anf_act_wr_if.bank_slave   wr,
 
-    // Port B (Secondary Read for stride=2 TDP): valid only when wr_en[sb]==0
-    input  wire  [3:0]         rd1_en,
-    input  wire  [SB_AW-1:0]   rd1_addr [0:3],
-    output logic [127:0]       rd1_data [0:3]
+    // Port B (Secondary Read for stride=2 TDP): valid only when wr.en[sb]==0
+    anf_act_rd_if.bank_slave   rd1
 );
     // 1-cycle registered Port B Write stage (breaks cross-chip 5-way write mux -> URAM BWE/RDB_WR/DIN_B!)
     logic [3:0]        wr_en_q    = 4'b0000;
@@ -193,12 +186,12 @@ module uram_act_4subbank #(
     logic [127:0]      wr_data_q  [0:3];
 
     always_ff @(posedge clk) begin
-        wr_en_q <= wr_en;
+        wr_en_q <= wr.en;
         for (int s = 0; s < 4; s++) begin
-            wr_wstrb_q[s]   <= wr_wstrb[s];
-            wr_addr_q[s][0] <= wr_addr[s];
-            wr_addr_q[s][1] <= wr_addr[s];
-            wr_data_q[s]    <= wr_data[s];
+            wr_wstrb_q[s]   <= wr.wstrb[s];
+            wr_addr_q[s][0] <= wr.addr[s];
+            wr_addr_q[s][1] <= wr.addr[s];
+            wr_data_q[s]    <= wr.data[s];
         end
     end
 
@@ -206,26 +199,30 @@ module uram_act_4subbank #(
     generate
         for (sb = 0; sb < 4; sb++) begin : g_sb
             for (lane = 0; lane < 2; lane++) begin : g_lane
-                wire              pb_en   = wr_en_q[sb] | rd1_en[sb];
+                wire              pb_en   = wr_en_q[sb] | rd1.en[sb];
                 wire              pb_wr   = wr_en_q[sb];
                 wire [7:0]        pb_we   = wr_wstrb_q[sb][lane*8 +: 8];
-                wire [SB_AW-1:0]  pb_addr = wr_en_q[sb] ? wr_addr_q[sb][lane] : rd1_addr[sb];
+                wire [SB_AW-1:0]  pb_addr = wr_en_q[sb] ? wr_addr_q[sb][lane] : rd1.addr[sb];
+                logic [63:0]      lane_dout_a, lane_dout_b;
 
                 uram_lane_64b_tdp #(
                     .DEPTH  (SB_DEPTH),
                     .ADDR_W (SB_AW)
                 ) u_lane (
                     .clk    (clk),
-                    .en_a   (rd0_en[sb]),
-                    .addr_a (rd0_addr[sb]),
-                    .dout_a (rd0_data[sb][lane*64 +: 64]),
+                    .en_a   (rd0.en[sb]),
+                    .addr_a (rd0.addr[sb]),
+                    .dout_a (lane_dout_a),
                     .en_b   (pb_en),
                     .wr_b   (pb_wr),
                     .we_b   (pb_we),
                     .addr_b (pb_addr),
                     .din_b  (wr_data_q[sb][lane*64 +: 64]),
-                    .dout_b (rd1_data[sb][lane*64 +: 64])
+                    .dout_b (lane_dout_b)
                 );
+
+                assign rd0.data[sb][lane*64 +: 64] = lane_dout_a;
+                assign rd1.data[sb][lane*64 +: 64] = lane_dout_b;
             end
         end
     endgenerate

@@ -1,9 +1,10 @@
-"""ANF-ISA v1 single-stream runtime for the 250 MHz KV260 design."""
+"""ANF-ISA v1 single-stream runtime for KV260 (direct PL_CLK0 & MMCM bitstreams)."""
 import ctypes
 import json
 import pathlib
 import re
 import time
+import xml.etree.ElementTree as ET
 import numpy as np
 from pynq import Clocks, MMIO, Overlay, allocate
 
@@ -69,6 +70,56 @@ def _sync_cma_range(buf, off: int, size: int, is_flush: bool):
 
 
 _DEFAULT_CLOCK = object()
+MAX_SUPPORTED_FREQ_MHZ = 300.0
+
+
+def _inspect_hwh_clocks(bit_path: str) -> dict:
+    """Parse companion .hwh XML to detect PS pl_clk0, MMCM (clk_wiz), and NPU core clock."""
+    hwh_path = pathlib.Path(bit_path).with_suffix(".hwh")
+    if not hwh_path.is_file():
+        raise FileNotFoundError(f"Companion HWH file not found: {hwh_path}")
+    root = ET.parse(hwh_path).getroot()
+    modules = {m.attrib.get("INSTANCE", ""): m for m in root.findall("./MODULES/MODULE")}
+
+    ps_mhz = None
+    npu_mhz = None
+    uses_mmcm = False
+
+    for mod in modules.values():
+        if mod.attrib.get("MODTYPE") == "zynq_ultra_ps_e":
+            for port in mod.findall("./PORTS/PORT"):
+                if port.attrib.get("NAME") == "pl_clk0" and "CLKFREQUENCY" in port.attrib:
+                    ps_mhz = float(port.attrib["CLKFREQUENCY"]) / 1e6
+                    break
+
+    for inst, mod in modules.items():
+        if "npu" in inst.lower() or "npu" in mod.attrib.get("MODTYPE", "").lower():
+            for port in mod.findall("./PORTS/PORT"):
+                if port.attrib.get("NAME") == "clk" and "CLKFREQUENCY" in port.attrib:
+                    npu_mhz = float(port.attrib["CLKFREQUENCY"]) / 1e6
+                    for conn in port.findall("./CONNECTIONS/CONNECTION"):
+                        src_mod = modules.get(conn.attrib.get("INSTANCE", ""))
+                        if src_mod is not None and src_mod.attrib.get("MODTYPE") == "clk_wiz":
+                            uses_mmcm = True
+                    break
+            if npu_mhz is not None:
+                break
+
+    if not uses_mmcm and any(m.attrib.get("MODTYPE") == "clk_wiz" for m in modules.values()):
+        if ps_mhz and npu_mhz and abs(npu_mhz - ps_mhz) > 1.0:
+            uses_mmcm = True
+
+    if ps_mhz is None:
+        ps_mhz = 100.0 if uses_mmcm else (npu_mhz or 250.0)
+    if npu_mhz is None:
+        npu_mhz = ps_mhz
+    mmcm_ratio = (npu_mhz / ps_mhz) if (uses_mmcm and ps_mhz > 0) else 1.0
+    return {
+        "ps_mhz": ps_mhz,
+        "npu_mhz": npu_mhz,
+        "uses_mmcm": uses_mmcm,
+        "mmcm_ratio": mmcm_ratio,
+    }
 
 
 def _load_layout():
@@ -121,14 +172,45 @@ class ANFGraphRunner:
         if _PINNED:
             raise RuntimeError("DMA still owns CMA. System reset required.")
         self.bit_path = str(bit_path)
-        requested = 250.0 if freq_mhz is _DEFAULT_CLOCK else float(freq_mhz)
-        if not 0 < requested <= 250:
-            raise ValueError("v1.0 supports up to 250 MHz")
+        clk_info = _inspect_hwh_clocks(self.bit_path)
+        self.uses_mmcm = bool(clk_info["uses_mmcm"])
+
+        if self.uses_mmcm:
+            ps_mhz = clk_info["ps_mhz"]
+            npu_mhz = clk_info["npu_mhz"]
+            if npu_mhz > MAX_SUPPORTED_FREQ_MHZ + 1.0:
+                raise ValueError(
+                    f"HWH NPU clock {npu_mhz:.3f} MHz exceeds max supported {MAX_SUPPORTED_FREQ_MHZ:.0f} MHz"
+                )
+            if freq_mhz is not _DEFAULT_CLOCK:
+                requested = float(freq_mhz)
+                if abs(requested - npu_mhz) > 1.5 and abs(requested - ps_mhz) > 1.5:
+                    raise ValueError(
+                        f"MMCM bitstream fixes NPU clock at {npu_mhz:.3f} MHz "
+                        f"(PS pl_clk0={ps_mhz:.3f} MHz); cannot override to {requested:.3f} MHz"
+                    )
+            fclk0_target = ps_mhz
+        else:
+            default_npu = clk_info["npu_mhz"]
+            requested = default_npu if freq_mhz is _DEFAULT_CLOCK else float(freq_mhz)
+            if not 0 < requested <= MAX_SUPPORTED_FREQ_MHZ + 1.0:
+                raise ValueError(f"Supported PL clock range is (0, {MAX_SUPPORTED_FREQ_MHZ:.0f}] MHz")
+            fclk0_target = requested
+
         self.overlay = Overlay(self.bit_path)
-        Clocks.fclk0_mhz = requested
-        self.freq_mhz = float(Clocks.fclk0_mhz)
-        if abs(self.freq_mhz - requested) > 0.5:
-            raise RuntimeError(f"Unexpected PL clock {self.freq_mhz}")
+        actual_fclk0 = float(Clocks.fclk0_mhz)
+        if abs(actual_fclk0 - fclk0_target) > 0.5:
+            Clocks.fclk0_mhz = fclk0_target
+            if self.uses_mmcm:
+                # Allow MMCM re-lock and proc_sys_reset release before first AXI-Lite access
+                time.sleep(0.005)
+            actual_fclk0 = float(Clocks.fclk0_mhz)
+        if abs(actual_fclk0 - fclk0_target) > 1.0:
+            raise RuntimeError(
+                f"Unexpected PS pl_clk0 {actual_fclk0:.3f} MHz (expected {fclk0_target:.3f} MHz)"
+            )
+        self.fclk0_mhz = actual_fclk0
+        self.freq_mhz = actual_fclk0 * clk_info["mmcm_ratio"] if self.uses_mmcm else actual_fclk0
 
         ip_key = None
         for k in self.overlay.ip_dict:
@@ -450,5 +532,7 @@ class ANFGraphRunner:
         perf["wall_us"] = wall_us
         perf["status"] = status
         perf["freq_mhz"] = self.freq_mhz
+        perf["fclk0_mhz"] = self.fclk0_mhz
+        perf["uses_mmcm"] = self.uses_mmcm
         perf["num_segments"] = 1
         return out_raw, perf
