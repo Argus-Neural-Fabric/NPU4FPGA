@@ -15,7 +15,7 @@
 - **验证平台（`verif/`）**：
   - 搭建独立运行的 Vivado 2023.2 XSim UVM 1.2（`-L uvm -L xpm` + `glbl`）周期解耦验证平台（`verif/tb/`、`verif/uvm/`、`verif/scripts/`），配套离线 C++17 `AnfVm` 微指令黄金包生成器（`verif/tools/anf_micro_gen.cpp`，直接复用 `compiler/core/src/vm_interpreter.cpp`）与 `xcrg` 功能覆盖率订阅器。
   - 在最终 300 MHz RTL 上通过全部 **13 / 13** 项回归（`UVM_ERROR = 0, UVM_FATAL = 0`）：`anf_smoke_test`、`anf_fault_test`（9 类协议/异常/取消/排空/恢复场景）、5 套 VM 黄金微指令包 × `{OVERLAP+STRESS, SERIAL}` 以及 `anf-cc --verify` 编译的 LeNet ONNX 实模（16/16 输出字节逐位一致）。
-- **文档（`docs/`）**：新增英文模块文档 [RTL 架构指南（英文）](../../hw/rtl/README.md) 与 [UVM 1.2 验证平台使用指南（英文）](../../verif/README.md)（中文孪生版本待补充，已另建 Issue 追踪）；在双语首页仓库结构表中同步登记。
+- **文档（`docs/`）**：新增中英文模块文档 [RTL 架构指南](../rtl/README.zh-CN.md) 与 [UVM 1.2 验证指南](../verif/README.zh-CN.md)（英文版位于 `hw/rtl/README.md` 与 `verif/README.md`）；在双语首页仓库结构表中同步登记 `hw/rtl/`、`verif/`、`docs/rtl/` 与 `docs/verif/`。
 
 ## v1.0.0 (2026-12-21) — 首个开源版本（Apache-2.0）
 

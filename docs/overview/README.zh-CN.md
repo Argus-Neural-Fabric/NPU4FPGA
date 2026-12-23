@@ -168,13 +168,15 @@ sudo ./runtime/run.sh --bit hw/
 
 | 路径 | 内容 |
 | --- | --- |
-| [`hw/rtl/`](../../hw/rtl/README.md) | 板卡无关的可综合 SystemVerilog RTL（`anf_npu_top`：ANF-ISA v1、环形取指、四队列 DAE、PP4×16×16 WP486 阵列、64 路尾处理、48-URAM 4-SubBank TDP；附英文架构说明） |
+| [`hw/rtl/`](../rtl/README.zh-CN.md) | 板卡无关的可综合 SystemVerilog RTL（`anf_npu_top`：ANF-ISA v1、环形取指、四队列 DAE、PP4×16×16 WP486 阵列、64 路尾处理、48-URAM 4-SubBank TDP） |
 | [`hw/fpga/kv260/`](../../hw/fpga/kv260) | KV260 Vivado 2023.2 工程与位流 Tcl、Verilog 封装、OOC/时序检查 Tcl |
-| [`verif/`](../../verif/README.md) | 独立运行的 Vivado 2023.2 XSim UVM 1.2 周期解耦验证平台与 C++17 VM 黄金包生成器（英文文档，中文孪生待补） |
+| [`verif/`](../verif/README.zh-CN.md) | 独立运行的 Vivado 2023.2 XSim UVM 1.2 周期解耦验证平台与 C++17 VM 黄金包生成器 |
 | [`compiler/`](../../compiler) | **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 与双语词典） |
 | [`runtime/`](../../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
 | [`docs/overview/`](.) | 中文仓库首页 README |
 | [`docs/arch/`](../arch) | 硬件与系统架构图及 SVG 源文件 |
+| [`docs/rtl/`](../rtl) | 中文版 RTL 架构指南 |
+| [`docs/verif/`](../verif) | 中文版 UVM 1.2 验证套件指南 |
 | [`docs/compiler/`](../compiler) | 中文版编译器 README 与中英文 `ANF_COMPILER_MANUAL` 用户使用手册 |
 | [`docs/dev_logs/`](../dev_logs) | 中英文孪生开发日志（从 `v1.0.0` 起） |
 | [`docs/assets/`](../assets) | 横幅、图例与徽章 |
