@@ -442,10 +442,13 @@ jobs:
             & $anf compat
             if ($LASTEXITCODE -ne 0) { throw "anf.exe compat failed with exit code $LASTEXITCODE" }
 
+            $PSNativeCommandUseErrorActionPreference = $false
             & $anf web
             $webRc = $LASTEXITCODE
             Write-Host "anf.exe web exit code: $webRc"
             if ($webRc -ne 2) { throw "Expected 'anf.exe web' exit code 2, got $webRc" }
+            $global:LASTEXITCODE = 0
           } finally {
             $env:PATH = $savedPath
           }
+          exit 0
