@@ -1,0 +1,331 @@
+name: CI
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+    branches: [main, next]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat-and-hygiene:
+    name: Compatibility & Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run compatibility anti-drift check
+        run: python3 scripts/check_compat.py
+
+      - name: Run runtime compatibility unit tests
+        run: python3 -m unittest -v runtime/test_compat.py
+
+      - name: Verify shell scripts use LF line endings and executable bits
+        run: |
+          set -euo pipefail
+          crlf_hits=0
+          while IFS= read -r -d '' sh_file; do
+            if grep -q $'\r' "$sh_file"; then
+              echo "::error file=${sh_file}::CRLF line ending detected in shell script"
+              crlf_hits=$((crlf_hits + 1))
+            fi
+          done < <(git ls-files -z '*.sh')
+          if [ "$crlf_hits" -ne 0 ]; then
+            exit 1
+          fi
+
+          exec_errors=0
+          for path in scripts/check_compat.py verif/scripts/run_regression.sh verif/scripts/run_xsim.sh; do
+            mode="$(git ls-files --stage -- "$path" | awk '{print $1}')"
+            if [ "$mode" != "100755" ]; then
+              echo "::error file=${path}::Expected git mode 100755, got '${mode:-missing}'"
+              exec_errors=$((exec_errors + 1))
+            fi
+          done
+          if [ "$exec_errors" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Verify relative Markdown links
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          root = Path(".").resolve()
+          files = subprocess.check_output(
+              ["git", "ls-files", "-z", "*.md"], text=True
+          ).split("\0")
+          files = [f for f in files if f]
+
+          fence_re = re.compile(r"^(`{3,}|~{3,})")
+          inline_code_re = re.compile(r"`[^`]*`")
+          md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          html_href_re = re.compile(r'(?:href|src)=["\']([^"\']+)["\']', re.IGNORECASE)
+          skip_prefixes = ("http://", "https://", "mailto:", "tel:", "data:", "#")
+
+          errors = []
+          for rel in files:
+              md_path = (root / rel).resolve()
+              text = md_path.read_text(encoding="utf-8", errors="replace")
+              in_fence = False
+              fence_marker = ""
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  stripped = line.lstrip()
+                  fm = fence_re.match(stripped)
+                  if fm:
+                      token = fm.group(1)
+                      if not in_fence:
+                          in_fence = True
+                          fence_marker = token[0]
+                      elif stripped.startswith(fence_marker * 3):
+                          in_fence = False
+                          fence_marker = ""
+                      continue
+                  if in_fence:
+                      continue
+                  cleaned = inline_code_re.sub("", line)
+                  targets = [m.group(1) for m in md_link_re.finditer(cleaned)]
+                  targets += [m.group(1) for m in html_href_re.finditer(cleaned)]
+                  for raw in targets:
+                      target = raw.strip()
+                      if target.startswith("<") and ">" in target:
+                          target = target[1:target.index(">")].strip()
+                      else:
+                          target = target.split()[0]
+                      if not target or target.startswith(skip_prefixes):
+                          continue
+                      if target.startswith("{") or "<" in target:
+                          continue
+                      path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+                      if not path_part:
+                          continue
+                      resolved = (md_path.parent / path_part).resolve()
+                      if not resolved.exists():
+                          errors.append(f"{rel}:{lineno}: broken link -> {raw}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              print(f"Found {len(errors)} broken relative Markdown link(s).", file=sys.stderr)
+              sys.exit(1)
+          print(f"Checked {len(files)} Markdown files: 0 broken relative links.")
+          PY
+
+  core-linux-x64:
+    name: Core C++17 (linux-amd64, glibc 2.17)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and verify anf-cc in manylinux2014_x86_64
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux2014_x86_64 bash -lc '
+            set -euo pipefail
+            bash compiler/core/scripts/build.sh
+            bin="compiler/core/build/anf-cc"
+            chmod 0755 "$bin"
+
+            echo "=== Dynamic libraries ==="
+            readelf -d "$bin" | grep NEEDED || true
+            if readelf -d "$bin" | grep -q "libstdc++\.so"; then
+              echo "ERROR: anf-cc dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+
+            echo "=== Max GLIBC version check ==="
+            max_glibc="$(objdump -T "$bin" | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 1 || true)"
+            echo "Max required GLIBC symbol: ${max_glibc:-none}"
+            if [ -n "$max_glibc" ]; then
+              highest="$(printf "%s\nGLIBC_2.17\n" "$max_glibc" | sort -V | tail -n 1)"
+              if [ "$highest" != "GLIBC_2.17" ]; then
+                echo "ERROR: $bin requires $max_glibc (> GLIBC_2.17)" >&2
+                exit 1
+              fi
+            fi
+          '
+
+      - name: Upload anf-cc-linux-amd64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-linux-amd64
+          path: compiler/core/build/anf-cc
+          retention-days: 7
+          if-no-files-found: error
+
+  core-linux-arm64:
+    name: Core C++17 (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test anf-cc on arm64
+        run: |
+          set -euo pipefail
+          bash compiler/core/scripts/build.sh
+          chmod 0755 compiler/core/build/anf-cc
+          readelf -d compiler/core/build/anf-cc | grep NEEDED || true
+          if readelf -d compiler/core/build/anf-cc | grep -q "libstdc++\.so"; then
+            echo "::error::anf-cc dynamically links libstdc++.so"
+            exit 1
+          fi
+
+      - name: Upload anf-cc-linux-arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-linux-arm64
+          path: compiler/core/build/anf-cc
+          retention-days: 7
+          if-no-files-found: error
+
+  core-windows-x64:
+    name: Core C++17 (windows-amd64, static)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build, inspect DLLs, and run tests under minimal PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ucrtBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          $env:PATH = "$ucrtBin;$env:PATH"
+
+          pwsh -NoProfile -File compiler/core/scripts/build.ps1
+
+          $exe = "compiler/core/build/anf-cc.exe"
+          $testExe = (Resolve-Path "compiler/core/build/test_native_core.exe").Path
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+
+          Write-Host "=== DLL imports for anf-cc.exe ==="
+          $dllLines = & objdump -p $exe | Select-String "DLL Name:"
+          $dllLines | ForEach-Object { Write-Host $_.Line.Trim() }
+          $bad = @()
+          foreach ($m in $dllLines) {
+            if ($m.Line -match "DLL Name:\s+(\S+)") {
+              $dll = $Matches[1]
+              $allowed = $dll -match "^(KERNEL32|msvcrt|ADVAPI32|USER32|WS2_32|SHELL32|ole32|RPCRT4|ntdll|CRYPT32|bcrypt|SECHOST)\.dll$" -or
+                         $dll -match "^api-ms-win-.*\.dll$"
+              if (-not $allowed) {
+                $bad += $dll
+              }
+            }
+          }
+          if ($bad.Count -gt 0) {
+            throw "Unexpected non-system DLL dependencies: $($bad -join ', ')"
+          }
+
+          Write-Host "=== Running test_native_core.exe under minimal PATH ==="
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            & $testExe
+            if ($LASTEXITCODE -ne 0) { throw "test_native_core.exe failed with exit code $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+      - name: Upload anf-cc-windows-amd64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-windows-amd64
+          path: compiler/core/build/anf-cc.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  cli-go:
+    name: Go CLI/TUI Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: compiler/cli/go.sum
+
+      - name: Run Go tests (race) and vet
+        working-directory: compiler/cli
+        run: |
+          set -euo pipefail
+          go test -race -v ./...
+          CGO_ENABLED=0 go vet ./...
+
+      - name: Cross-build Go CLI for three platforms
+        run: bash compiler/cli/scripts/build.sh
+
+      - name: Upload anf-cli-linux-amd64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cli-linux-amd64
+          path: compiler/cli/dist/linux-amd64/anf
+          retention-days: 7
+          if-no-files-found: error
+
+  e2e-smoke:
+    name: E2E Smoke (linux-amd64)
+    runs-on: ubuntu-latest
+    needs: [core-linux-x64, cli-go]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download linux-amd64 anf-cc
+        uses: actions/download-artifact@v4
+        with:
+          name: anf-cc-linux-amd64
+          path: smoke
+
+      - name: Download linux-amd64 anf
+        uses: actions/download-artifact@v4
+        with:
+          name: anf-cli-linux-amd64
+          path: smoke
+
+      - name: Run CLI/Core handshake smoke checks
+        run: |
+          set -euo pipefail
+          chmod 0755 smoke/anf smoke/anf-cc
+
+          targets_out="$(./smoke/anf targets --core-bin ./smoke/anf-cc)"
+          echo "$targets_out"
+          echo "$targets_out" | grep -q '"kv260"'
+
+          if ./smoke/anf --help 2>&1 | grep -qw "version"; then
+            ./smoke/anf version --core-bin ./smoke/anf-cc
+          else
+            echo "anf version subcommand not yet present on this branch; skipped."
+          fi
