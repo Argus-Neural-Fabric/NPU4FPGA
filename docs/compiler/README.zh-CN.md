@@ -6,10 +6,10 @@
 
 - **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 的静态形状推导、全图算子兼容性体检与修改建议、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
 - **`cli/`（`anf`）**：纯 Go（`CGO_ENABLED=0`）统一前端，单二进制同时提供：
-  - 脚本化 CLI（`anf compile`、`inspect`、`analyze`、`verify`、`targets`）
-  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss）
-  - 离线零 CDN 的内嵌轻量 Web UI（`anf web`，REST + SSE 实时进度流 + 浏览器上传 `.onnx`/`.npy` + `.zip` 部署包下载）
+  - 脚本化 CLI（`anf compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`）
+  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss），含 5 个页签（新增**软件与兼容**详情及手动兼容性分析卡片）
   - 解耦的多语言 JSON 词典（内置 `locales/zh-CN.json`、`locales/en-US.json`，支持运行时 `--locales-dir` 外部覆盖与扩展）
+  - *（v1.1.0 破坏性变更：已移除内嵌 Web UI；执行 `anf web` 将提示迁移至 `anf tui` 并以退出码 2 退出。）*
 
 ## 1. 语言与架构技术可行性评估（C++ vs Go vs Python vs CGO）
 
@@ -58,15 +58,18 @@ bash compiler/cli/scripts/build.sh
 - `anf` / `anf.exe`
 - `anf-cc` / `anf-cc.exe`（自动按 `--core-bin` → `ANF_CORE_BIN` → 同目录 → `../core/build/` → `PATH` 顺序查找）
 - `locales/`（可选外部覆盖目录；`zh-CN.json` 与 `en-US.json` 已通过 `go:embed` 内嵌于二进制中）
+- `LICENSE`、`NOTICE`、[`THIRD_PARTY_NOTICES`](../../THIRD_PARTY_NOTICES)（由 `build.ps1` / `build.sh` 自动打入发布包）
 
 ## 3. 使用指南
 
 ### 统一 CLI
 ```bash
+anf version                                              # 查看前端、核心与握手协议版本
+anf compat --bundle bundle_dir --hw-manifest hw.json     # 分析部署包与硬件指纹清单的兼容性
 anf targets                                              # 查看硬件后端与自描述参数 Schema
 anf inspect --onnx model.onnx                            # 解析 ONNX 模型摘要、形状、Opset 与算子兼容性体检报告
 anf compile --onnx model.onnx --out bundle_dir --verify  # 编译前全图体检、生成部署包并执行内置虚拟机校验
-anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --verify
+anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # 计算量、DDR 流量、URAM/LUT 峰值与 4 队列延时分析
 anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟机校验
 ```
@@ -78,19 +81,12 @@ anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab`：在「模型编译 / 参数配置 / 进度与日志 / 性能分析」页签间切换
-- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：选择并修改由 Schema 动态渲染的编译参数
-- `i`：解析模型 · `c`：编译并实时展示进度 · `L`：运行中热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
+- `Tab` / `Shift+Tab`（`1`–`5`）：在「模型编译 / 参数配置 / 进度与日志 / 性能分析 / 软件与兼容」页签间切换
+- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：选择并修改由 Schema 动态渲染的编译参数或兼容性分析路径
+- `i`：解析模型 · `c`：编译并实时展示进度 · `a`：执行手动兼容性分析 · `L`：运行中热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
 
-### 内嵌离线 Web UI（`anf web`）
-```bash
-anf web --addr 127.0.0.1:8080
-```
-远程 SSH 使用时，在本地做端口转发后打开 `http://127.0.0.1:8080`：
-```bash
-ssh -L 8080:127.0.0.1:8080 user@host
-```
-Web UI 所有静态资源均已内嵌且无任何外部 CDN 依赖；支持服务器路径与浏览器上传（`.onnx` / `.npy`）、SSE 实时进度与日志、URAM/DDR/4-Queue DAE 延时/算子分布可视化、VM 校验以及 `.zip` 部署包下载（下载接口强制校验 `manifest.json` 存在，防止任意目录打包）。
+> [!NOTE]
+> 内嵌 Web UI（`anf web`）已在 **v1.1.0** 移除（`BREAKING CHANGE`）。运行 `anf web` 会打印迁移至 `anf tui` 的提示并以退出码 `2` 退出。
 
 ## 4. 多语言（i18n）与后端可扩展性
 

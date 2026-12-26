@@ -41,12 +41,10 @@
       "version": "1.1.0"
     },
     "compiler_core": {
-      "version": "1.1.0",
-      "enforced_in_phase3": true
+      "version": "1.1.0"
     },
     "compiler_cli": {
-      "version": "1.1.0",
-      "enforced_in_phase3": true
+      "version": "1.1.0"
     }
   }
 }

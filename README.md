@@ -54,7 +54,7 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 Both DDR4 bars represent the same memory. The four squares in each activation bank represent dual-port subbanks. Instruction prefetch and data loads share HP0 bandwidth. HP1 writes results back to the same DDR4 buffer. The four-pixel fetcher feeds two physical 16 × 16 arrays. Each array processes two pixels in parallel using dual INT8 MACs. The convolution and vector engines share an eight-page activation LUT.
 
-- **Host compiler** — [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md) combines a standalone C++17 core (`anf-cc`) with a Go CLI, TUI and web frontend (`anf`). It checks the entire graph before emitting a 256-bit instruction stream. Optimizations include NHWC16 layout, WP486 dual-row weight packing in `[-127, 127]`, first-layer Space-to-Depth folding, backward `clear_tail` pruning, Conv/ConvTranspose strip chaining with ping-pong or cross-bank scheduling, Concat and 1×1 detection-head fusion, and weight prefetch.
+- **Host compiler** — [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md) combines a standalone C++17 core (`anf-cc`) with a Go CLI and interactive SSH TUI (`anf`). *(The embedded Web UI was removed in v1.1.0.)* It checks the entire graph before emitting a 256-bit instruction stream. Optimizations include NHWC16 layout, WP486 dual-row weight packing in `[-127, 127]`, first-layer Space-to-Depth folding, backward `clear_tail` pruning, dynamic 8-page Belady LUT paging with prefetch, equivalent rescale fusion, Conv/ConvTranspose/Add/Resize/Concat on-chip chaining, and weight prefetch.
 - **Board runtime** — ANF-Runner checks the ISA, hardware ABI and layout, loads the DDR image into contiguous CMA memory, and programs the stream offset and length over AXI4-Lite. The optional AArch64 NEON/OpenMP helper supports FP64 quantization and layout conversion. The runner also accepts prepacked INT8 NHWC16 and zero-copy CMA input.
 - **PL accelerator** — A 512-entry ring feeds four 16-entry queues for LD, ST, CONV and VEC. The systolic array and 64-lane epilogue handle convolution and GEMM. Eight resident 256-entry LUT pages, a 64-byte vector engine and the NHWC16 repack engine handle activation, pooling, elementwise operations, resizing, slicing, concatenation and DepthToSpace.
 - **Scheduling** — SERIAL issues instructions in order. OVERLAP checks dependencies, memory ranges and resource conflicts before issuing work concurrently. AXI faults trigger draining or a lock if a bus timeout prevents recovery.
@@ -89,7 +89,7 @@ Review the timing, utilization, DRC and routing reports. Keep the matching `.bit
 
 ### 2. Compile an ONNX model
 
-Build [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md) and put `anf` and `anf-cc` on your PATH. The native compiler runs independently of Python, NumPy and ONNX. Use `anf tui` for an interactive terminal session or `anf web` for the offline web interface.
+Build [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md) and put `anf` and `anf-cc` on your PATH. The native compiler runs independently of Python, NumPy and ONNX. Use `anf tui` for an interactive terminal session, `anf version` to inspect toolchain versions, or `anf compat` to check software/bundle/hardware compatibility.
 
 ```bash
 anf inspect --onnx path/to/resnet18.onnx
@@ -193,7 +193,7 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 
 ## License
 
-NPU4FPGA is released under the [Apache License 2.0](LICENSE).
+NPU4FPGA is released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for attribution and third-party dependency license texts.
 
 <div align="center">
 <sub>English · <a href="docs/overview/README.zh-CN.md">简体中文</a></sub>

@@ -4,6 +4,7 @@
 #include "anf/json.hpp"
 #include "anf/target_registry.hpp"
 #include "anf/compiler.hpp"
+#include "anf/version.hpp"
 #include "anf/vm_interpreter.hpp"
 
 #include <algorithm>
@@ -57,6 +58,7 @@ void print_usage() {
     std::cout <<
         "anf-cc - ANF Native C++17 Compiler Core (Zero External Dependencies)\n"
         "Usage:\n"
+        "  anf-cc version [--json]\n"
         "  anf-cc targets [--json]\n"
         "  anf-cc inspect --onnx <model.onnx> [--json]\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
@@ -70,6 +72,7 @@ void print_usage() {
         "      --max-halo-overhead <float> Default: 0.18\n"
         "      --freq <mhz>                Default: 250.0\n"
         "      --param <key>=<value>       Generic schema-driven parameter (repeatable)\n"
+        "      --ignore-compat             Allow unknown --param keys with warning\n"
         "      --verify                    Run built-in ANF-ISA VM verification\n"
         "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc analyze --bundle <dir> [--freq <mhz>] [--axi-latency <cyc>] [--json]\n"
@@ -121,6 +124,32 @@ int main(int argc, char** argv) {
             print_usage();
             return 0;
         }
+        if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+            bool as_json = false;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--json") as_json = true;
+            }
+            if (as_json) {
+                JsonValue v = JsonValue::object();
+                v.set("core_version", version::kCoreVersion);
+                v.set("schema_version", version::kCoreSchemaVersion);
+                v.set("bundle_schema_version", version::kBundleSchemaVersion);
+                v.set("isa", version::kIsaName);
+                v.set("isa_major", version::kIsaMajor);
+                v.set("isa_minor", version::kIsaMinor);
+                v.set("min_hw_abi", version::kHwAbiMin);
+                v.set("max_hw_abi", version::kHwAbiMax);
+                std::cout << v.dump(2) << '\n';
+            } else {
+                std::cout << "anf-cc v" << version::kCoreVersion
+                          << " (schema=v" << version::kCoreSchemaVersion
+                          << ", bundle=v" << version::kBundleSchemaVersion
+                          << ", isa=" << version::kIsaName
+                          << ", hw_abi=" << version::kHwAbiMin << ".." << version::kHwAbiMax << ")\n";
+            }
+            return 0;
+        }
         if (cmd == "targets") {
             std::cout << TargetRegistry::instance().schema_document().dump(2) << '\n';
             return 0;
@@ -158,10 +187,22 @@ int main(int argc, char** argv) {
                 else if (a == "--max-halo-overhead") opts.max_halo_overhead = std::stod(require_val(argc, argv, i));
                 else if (a == "--freq") opts.freq_mhz = std::stod(require_val(argc, argv, i));
                 else if (a == "--param") apply_generic_param(opts, require_val(argc, argv, i));
+                else if (a == "--ignore-compat") opts.ignore_compat = true;
                 else if (a == "--verify") opts.verify_after_compile = true;
                 else if (a == "--json-events") { opts.json_events = true; json_events = true; }
                 else if (a == "--json") {}
                 else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);
+            }
+            if (!opts.extra_params.empty()) {
+                for (const auto& kv : opts.extra_params) {
+                    if (!opts.ignore_compat) {
+                        throw CompilerError("ANF_E_CLI_ARG",
+                                            "Unknown --param key '" + kv.first +
+                                                "' (pass --ignore-compat to ignore unknown parameters)");
+                    }
+                    std::cerr << "[COMPAT WARNING --ignore-compat] Ignoring unknown --param '"
+                              << kv.first << "=" << kv.second << "'\n";
+                }
             }
             if (opts.onnx_path.empty() || opts.out_dir.empty()) {
                 throw CompilerError("ANF_E_CLI_ARG", "--onnx and --out are required");

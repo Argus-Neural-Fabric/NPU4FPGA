@@ -162,9 +162,14 @@ static void test_json_and_targets() {
     auto text = doc.dump(2);
     auto reparsed = JsonValue::parse(text);
     ANF_CHECK_EQ(reparsed.at("schema_version").as_int(), 1);
+    ANF_CHECK_EQ(reparsed.at("bundle_schema_version").as_int(), 1);
+    ANF_CHECK(reparsed.at("core_version").as_string() == "1.1.0");
+    ANF_CHECK(reparsed.at("min_hw_abi").as_string() == "1.0.0");
+    ANF_CHECK(reparsed.at("max_hw_abi").as_string() == "1.1.999");
+    ANF_CHECK_EQ(reparsed.at("isa_major").as_int(), 1);
     const auto& targets = reparsed.at("targets").as_array();
     ANF_CHECK(!targets.empty());
-    ANF_CHECK(TargetRegistry::instance().find("kv260")->min_hw_version() == "1.0");
+    ANF_CHECK(TargetRegistry::instance().find("kv260")->min_hw_version() == "1.0.0");
     std::cout << "[PASS] test_json_and_targets\n";
 }
 

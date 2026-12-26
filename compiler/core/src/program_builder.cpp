@@ -1,4 +1,5 @@
 #include "anf/program_builder.hpp"
+#include "anf/version.hpp"
 #include "anf/cost_model.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/lut_planner.hpp"
@@ -739,10 +740,18 @@ JsonValue ProgramBuilder::save_bundle(const std::string& out_dir,
     // 5. Manifest (lut_pages strictly physical 0..8 matching analyzer/UI; lut_unique & lut_loads added)
     JsonValue manifest = JsonValue::object();
     manifest.set("target", "kv260-pp4x16x16-wp486-nhwc16");
+    manifest.set("bundle_schema", version::kBundleSchemaVersion);
+    manifest.set("compiler_version", version::kCoreVersion);
     manifest.set("min_hw_version", "1.0");
+    manifest.set("max_hw_version", version::kHwAbiMax);
     manifest.set("layout", "nhwc16");
     manifest.set("uses_act_bank1", uses_act_bank1);
-    manifest.set("isa", "ANF-ISA-v1");
+    manifest.set("isa", version::kIsaName);
+    manifest.set("isa_major", version::kIsaMajor);
+    manifest.set("isa_minor", version::kIsaMinor);
+    JsonValue req_caps = JsonValue::array();
+    if (uses_act_bank1) req_caps.push_back("DUAL_ACT_BANK");
+    manifest.set("required_capabilities", std::move(req_caps));
     manifest.set("cmd_stream_off", DDR_PROG_BASE);
     manifest.set("num_instructions", fin.num_instructions);
     manifest.set("lut_pages", fin.distinct_lut_pages);

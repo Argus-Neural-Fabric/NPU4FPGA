@@ -171,7 +171,7 @@ sudo ./runtime/run.sh --bit hw/
 | [`hw/rtl/`](../rtl/README.zh-CN.md) | 板卡无关的可综合 SystemVerilog RTL（`anf_npu_top`：ANF-ISA v1、环形取指、四队列 DAE、PP4×16×16 WP486 阵列、64 路尾处理、48-URAM 4-SubBank TDP） |
 | [`hw/fpga/kv260/`](../../hw/fpga/kv260) | KV260 Vivado 2023.2 工程与位流 Tcl、Verilog 封装、OOC/时序检查 Tcl |
 | [`verif/`](../verif/README.zh-CN.md) | 独立运行的 Vivado 2023.2 XSim UVM 1.2 周期解耦验证平台与 C++17 VM 黄金包生成器 |
-| [`compiler/`](../../compiler) | **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 与双语词典） |
+| [`compiler/`](../../compiler) | **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI 与双语词典；Web UI 已在 v1.1.0 移除） |
 | [`runtime/`](../../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
 | [`compat.json`](../../compat.json) | 发布版本、ABI/ISA 兼容范围与硬件能力位的单一真源 |
 | [`scripts/check_compat.py`](../../scripts/check_compat.py) | 防漂移校验脚本，核对 `compat.json`、RTL、Tcl 与运行时的一致性 |
@@ -194,7 +194,7 @@ sudo ./runtime/run.sh --bit hw/
 
 ## 许可证
 
-本项目采用 [Apache License 2.0](../../LICENSE) 开源许可。
+本项目采用 [Apache License 2.0](../../LICENSE) 开源许可。署名与第三方依赖许可证全文详见 [NOTICE](../../NOTICE) 与 [THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES)。
 
 <div align="center">
 <sub><a href="../../README.md">English</a> · 简体中文</sub>

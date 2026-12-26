@@ -131,7 +131,8 @@ powershell -File compiler/cli/scripts/build.ps1
 | 子命令 | 用法与说明 |
 | --- | --- |
 | `tui` *（默认）* | 启动交互式 SSH 终端工作台（`anf` 或 `anf tui --onnx m.onnx --out ./out`） |
-| `web` | 启动内嵌离线轻量 Web UI（`anf web --addr 127.0.0.1:8080`） |
+| `version` | 打印前端（`anf`）、核心（`anf-cc`）、协议与硬件 ABI 兼容版本（支持 `--version` / `-v`） |
+| `compat` | 分析前端、核心、可选 `--bundle` 与 `--hw-manifest` 的兼容性及建议（支持 `--ignore-compat`、`--json`） |
 | `targets` | 输出硬件后端、存储 Bank、支持算子与参数 Schema JSON |
 | `inspect` | 解析 ONNX 图结构，输出形状、Opset、参数量、推荐流水线与全图 `compatibility` 体检报告 |
 | `compile` | 执行编译前全图体检、编译生成 ANF 部署包、输出分析报告并可选执行 VM 校验 |
@@ -153,6 +154,11 @@ powershell -File compiler/cli/scripts/build.ps1
 | `--no-concat-fuse` | `false` | 关闭检测头 Concat + 1×1 融合 |
 | `--no-wgt-cache` | `false` | 关闭权重 Ping/Pong 驻留与跨层预取 |
 | `--no-clear-tail` | `false` | 关闭反向 `clear_tail` 尾部清零裁剪 |
+| `--no-quant-fusion` | `false` | 关闭等价重缩放 LUT 融合（M2） |
+| `--no-onchip-chain` | `false` | 关闭 `Add`/`Resize`/`Concat` 片上衔接（M4） |
+| `--lut-prefetch <mode>` | `off` | 动态 LUT 预取模式：`off` \| `k1` \| `k2` \| `auto`（6 候选联合搜索） |
+| `--param <k>=<v>` | *（无）* | 可重复通用 Schema 参数，按后端 Schema 校验 |
+| `--ignore-compat` | `false` | 强制忽略兼容性门禁（跨 Major/Minor/未知 `--param`）并打印醒目告警 |
 | `--max-halo-overhead <f>` | `0.18` | 条带融合允许的最大 Halo MAC 重算比例（`0.0–1.0`） |
 | `--verify` | `false` | 编译完成后立即运行内置 ANF-ISA 虚拟机校验 |
 
@@ -206,25 +212,10 @@ anf tui --onnx model.onnx --out ./bundle_out
 
 ---
 
-## 6. 内嵌离线 Web UI 指南（`anf web`）
+## 6. Web UI 移除说明（`v1.1.0`）
 
-在本机或无桌面 Linux 服务器启动零 CDN 内嵌 Web UI：
-
-```bash
-anf web --addr 127.0.0.1:8080
-```
-
-远程 SSH 使用时，在本地做端口转发后浏览器打开 `http://127.0.0.1:8080`：
-
-```bash
-ssh -L 8080:127.0.0.1:8080 user@host
-```
-
-主要功能：
-- **双输入模式**：支持直接填写服务器本地 `.onnx` / `.npy` 路径，或通过浏览器拖拽上传文件。
-- **实时兼容性体检卡片**：点击「解析模型」后显示绿色「全部兼容」徽章或红色逐节点问题卡片（包含原因与改图建议，切换语言时实时重新渲染）。
-- **SSE 实时编译日志**：流式更新进度条、日志与错误信息，无需刷新页面。
-- **可视化分析与打包导出**：提供 KPI 卡片、URAM/WGT/LUT 水位图、DDR 分布、4-Queue DAE 队列完成周期、融合调度表、一键 VM 校验以及 `.zip` 部署包下载（下载接口强制校验 `manifest.json` 存在）。
+> [!IMPORTANT]
+> 内嵌 Web UI（`anf web`）已在 **NPU4FPGA v1.1.0 移除**（`BREAKING CHANGE`）。交互界面现统一聚焦于面向 SSH 的终端工作台（`anf tui`），并在第 5 页签新增**软件与兼容**卡片，用于查看前端/核心/协议/硬件 ABI 版本以及针对部署包与 `.hw_manifest.json` 执行手动兼容性诊断。运行 `anf web` 会打印迁移提示并以退出码 `2` 退出。
 
 ---
 
@@ -313,7 +304,7 @@ KV260 上 `runtime/run.sh` 支持 `--input-mode int8_nhwc16`、`fp32_nchw`、`ze
 | `anf-cc not found` | 将 `anf-cc` 放在 `anf` 同目录、设置 `ANF_CORE_BIN` 或传入 `--core-bin <path>` |
 | `ANF_E_WP486_TRAP` | 生成了 `-128` 非法权重；WP486 双 MAC 严格约束权重在 `[-127, +127]` |
 | `ANF_E_ACT_OVERFLOW` / `WGT_OVERFLOW` | 条带或权重超出 URAM 容量；确认未误开 `--single-bank` |
-| `ANF_E_LUT_OVERFLOW` | 单个模型需要的激活 LUT 页数超过硬件 8 页上限 |
+| `ANF_E_LUT_OVERFLOW` | 旧版静态 8 页上限错误（v1.1.0 已升级为 Belady MIN 8 页动态 LUT 换页与预取） |
 | TUI 边框错位或未显示大艺术字 | 将终端窗口放大至 ≥ 92×28（小屏会自动折叠为紧凑单行顶栏） |
 | CentOS 7 报缺少 C++17 编译器 | 安装 `devtoolset-11-gcc-c++`（或 `devtoolset-8/9/10`）后重跑 `core/scripts/build.sh` |
 
