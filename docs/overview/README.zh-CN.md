@@ -17,7 +17,7 @@
 
 </div>
 
-**NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前版本为 v1.0.0（预发布）**。
+**NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前开发版本为 v1.1.0（next）**。
 
 > [!IMPORTANT]
 > 本仓库仅提供源码，不包含位流、ONNX 模型或预构建部署包。实板运行需要自行使用 Vivado 2023.2 构建位流，并提供兼容的 ONNX 模型。
@@ -26,22 +26,29 @@
 
 ## 设计速览
 
-| 设计项 | **v1.0.0** |
+| 设计项 | **v1.1.0（next）** |
 | --- | --- |
 | 计算阵列 | PP=4 × ICP=16 × OCP=16 WP486 双 INT8 MAC（1,024 MACs/cyc，512 阵列 DSP48E2）+ 64 路尾处理与 8 页 LUT |
 | 片上存储 | 1 MiB 双 Bank 4-SubBank TDP ACT URAM + 512 KiB WGT URAM（48 URAM288），512 条环形取指缓存 |
 | 数据布局 | NHWC16，4 × 128-bit SubBank TDP；双口 128-bit AXI4（HP0 读 + HP1 写），双 ID 指令与数据读仲裁 |
-| 参考时钟 | 250 MHz 原生 PS `pl_clk0`（零 MMCM），理论峰值 512.0 GOPS |
-| 参考实现 | Vivado 2023.2；WNS +0.002 ns；WHS +0.010 ns；670 DSP；48 URAM；52 BRAM；61,455 LUT；DRC Error/Critical Warning 均为 0 |
-| 控制与数据 | AXI4-Lite 控制，256-bit ANF-ISA v1，四队列 DAE，AXI 异常排空及超时保护 |
+| 参考时钟 | 300 MHz（`clk_wiz_0` MMCM 倍频，实板 99.999 MHz → 299.997 MHz），理论峰值 614.4 GOPS（仍兼容 250 MHz 零 MMCM 模式） |
+| 参考实现 | Vivado 2023.2（300 MHz）；WNS +0.007 ns；WHS +0.010 ns；WPWS +0.167 ns；668 DSP；48 URAM；52 BRAM；60,774 LUT；69,950 FF；140,813 条网络布通；DRC Error/Critical Warning 均为 0 |
+| 控制与数据 | AXI4-Lite 控制（含 `0x24–0x34` 四槽硬件指纹 CSR），256-bit ANF-ISA v1，四队列 DAE，AXI 异常排空及超时保护 |
 
-### 不同输入模式的端到端延时（OVERLAP）
+### 不同输入模式的端到端延时（OVERLAP，300 MHz KV260）
 
-| 模型 | 输入模式 | 端到端延时（ms） |
-| --- | --- | ---: |
-| ResNet-18 | FP32 NCHW | 18.998 |
-| ResNet-18 | INT8 NHWC | 10.113 |
-| LeNet | UINT8 NHWC  | **0.579** |
+实测环境：KV260 **299.997 MHz**（`raw_nhwc16=True`、NEON 布局后端、`iters=10`、含完整 NHWC16 padding 校验、`mismatches=0`；使用编译器内置确定性校准输入 `synthetic_seed42` / `synthetic_seed31`）：
+
+| 模型 | 输入模式 | 硬件耗时（ms） | 端到端延时（ms） | FPS |
+| --- | --- | ---: | ---: | ---: |
+| ResNet-18 | FP32 NCHW | 8.166 | 17.478 | 57.21 |
+| ResNet-18 | INT8 NHWC16 | 8.165 | 8.762 | 114.12 |
+| ResNet-18 | Zero-copy CMA | 8.165 | **8.479** | **117.94** |
+| VFE-S | FP32 NCHW | 24.033 | 51.116 | 19.56 |
+| VFE-S | INT8 NHWC16 | 24.032 | 27.339 | 36.58 |
+| VFE-S | Zero-copy CMA | 24.032 | **25.003** | **39.99** |
+| LeNet | INT8 NHWC16 | 0.096 | 0.570 | 1,752.97 |
+| LeNet | Zero-copy CMA | 0.096 | **0.404** | **2,477.79** |
 
 ## 架构
 
@@ -53,7 +60,7 @@
 
 上下两条 DDR4 表示同一片内存。每个 ACT Bank 中的四个小方框代表四个双口子存储体。指令预取和数据加载共享 HP0 读带宽，HP1 将结果写回同一块 DDR4 缓冲区。四像素取数器向两个 16 × 16 物理阵列供数，每个阵列通过双 INT8 MAC 并行处理两个像素。卷积和向量引擎共享 8 页激活 LUT。
 
-- **主机编译器（ANF-Compiler）** — [ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)（`compiler/core/` 零依赖 C++17 `anf-cc` 核心 + `compiler/cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 前端）为静态 ONNX 图生成单段 256-bit ANF-ISA v1 指令流并内置全图算子兼容性预检，支持 NHWC16、WP486 双行权重打包（`[-127, +127]`）、首层 Space-to-Depth 折叠、反向 `clear_tail` 裁剪、多阶段 Conv/ConvTranspose 条带链（Mode A 乒乓 / Mode B 跨 Bank）、Concat + 1×1 检测头融合及权重预取。
+- **主机编译器（ANF-Compiler）** — [ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)（`compiler/core/` 零依赖 C++17 `anf-cc` 核心 + `compiler/cli/` 纯 Go `anf` 统一 CLI/TUI 前端，*内嵌 Web UI 已在 v1.1.0 移除*）为静态 ONNX 图生成单段 256-bit ANF-ISA v1 指令流并内置全图算子兼容性预检，支持 NHWC16、WP486 双行权重打包（`[-127, +127]`）、首层 Space-to-Depth 折叠、反向 `clear_tail` 裁剪、8 页动态 Belady LUT 换页与预取、等效重缩放融合、Conv/ConvTranspose/Add/Resize/Concat 片上衔接及权重预取。
 - **板端运行时（ANF-Runner）** — 将 DDR 镜像装入连续 CMA 内存，核验 `isa`、`min_hw_version` 与布局兼容性，通过 AXI4-Lite 写入指令流偏移和长度并读取结果。`runtime/layout_neon.c` 提供可选 AArch64 NEON/OpenMP FP64 量化与布局转换，同时支持 INT8 NHWC16 和零拷贝 CMA 输入。
 - **PL 加速器** — 512 条 256-bit 环形取指缓存向 LD、ST、CONV、VEC 四个深度 16 的队列供指令。**PP=4 × 16 × 16 WP486 双 MAC 脉动阵列**（512 颗 DSP48E2，1,024 INT8 MACs/cyc）搭配 64 路尾处理负责卷积和 GEMM；8 页常驻 256 项激活 LUT、64 字节并行向量引擎及 NHWC16 重排引擎负责激活、池化、逐元素运算、缩放、切分/拼接和 DepthToSpace。
 - **调度模式** — `SERIAL` 逐条顺序执行；`OVERLAP` 根据依赖、存储区域和资源冲突检查，允许 DMA、卷积、向量与重排命令并发。AXI 异常触发安全排空或不可恢复超时锁定。
@@ -81,33 +88,34 @@ Linux 端需要 Vivado 2023.2 和 `xilinx.com:kv260_som:part0:1.4`。
 
 ```bash
 source /tools/Xilinx/Vivado/2023.2/settings64.sh
-vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs 250 1
+vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs 300 1
 ```
 
-检查同次构建的时序、资源、DRC 和路由报告，并将导出的 `.bit` 与 `.hwh` 一同复制到板端部署目录。
+检查同次构建的时序、资源、DRC 和路由报告，并将导出的 `.bit`、`.hwh` 与 `.hw_manifest.json` 一同复制到板端部署目录。
 
 ### 2. 编译 ONNX 模型（ANF-Compiler）
 
-使用原生 **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`anf` + `anf-cc`，运行期无需 Python/NumPy/ONNX）进行预检与编译，亦可运行 `anf tui` 启动 SSH 交互界面或 `anf web` 启动离线内嵌 Web UI：
+使用原生 **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`anf` + `anf-cc`，运行期无需 Python/NumPy/ONNX）进行预检与编译，亦可运行 `anf tui` 启动 SSH 交互界面、`anf version` 查看工具链版本或 `anf compat` 分析软件/部署包/硬件兼容性：
 
 ```bash
 anf inspect --onnx path/to/resnet18.onnx
 anf compile --onnx path/to/resnet18.onnx  --out models/resnet18 --verify
 ```
 
-完整构建、独立发布包、TUI/Web UI 使用、全图算子兼容性检查及多语言（`zh-CN`/`en-US`）配置请参阅 [ANF-Compiler 用户使用手册](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)。
+完整构建、独立发布包、交互式 TUI、版本与兼容性校验、全图算子兼容性检查及多语言（`zh-CN`/`en-US`）配置请参阅 [ANF-Compiler 用户使用手册](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)。
 
 检测模型默认启用双 Bank，并可通过 `--sample` 指定标定输入。输出 `manifest.json` 包含 `isa: "ANF-ISA-v1"` 与 `min_hw_version: "1.0"`。
 
 ### 3. 板端部署与运行（ANF-Runner）
 
-将 `build/kv260/export/` 下的同名位流和 HWH 文件复制到 KV260 的 `hw/`，将 `runtime/` 和模型包按下图放置。板端脚本使用 `/usr/local/share/pynq-venv/bin/python3`，需要 Python 3.10+、PYNQ 和 NumPy。
+将 `build/kv260/export/` 下的同名位流、HWH 与硬件指纹清单复制到 KV260 的 `hw/`，将 `runtime/` 和模型包按下图放置。板端脚本使用 `/usr/local/share/pynq-venv/bin/python3`，需要 Python 3.10+、PYNQ 和 NumPy。
 
 ```text
 NPU4FPGA/
 ├── hw/
-│   ├── anf_npu_dualhp_250mhz.bit
-│   └── anf_npu_dualhp_250mhz.hwh
+│   ├── anf_npu_dualhp_300mhz.bit
+│   ├── anf_npu_dualhp_300mhz.hwh
+│   └── anf_npu_dualhp_300mhz.hw_manifest.json
 └── runtime/
     ├── run.sh
     ├── bench.py
@@ -122,27 +130,27 @@ NPU4FPGA/
 
 ```bash
 chmod +x runtime/run.sh
-./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit resnet18 vfe_s vfe_m --check
-sudo ./runtime/run.sh --bit hw/
+./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s --check
+sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s
 ```
 
 板端若有 GCC/OpenMP，可执行 `gcc -O3 -fPIC -shared -fopenmp runtime/layout_neon.c -o runtime/layout_neon.so -lm` 编译 NEON 布局加速库；库不可用时运行时自动回退至 NumPy。
 
-### 250 MHz 整机硬件签核
+### 300 MHz 整机硬件签核
 
-时序约束为 `clk_pl_0 = 4.000 ns`（250.000 MHz）：
+`clk_wiz_0` MMCM 输出 `clk_out1` 周期约束为 `3.333 ns`（300.000 MHz）：
 
 | 指标 | 实际结果 |
 | --- | ---: |
-| WNS / TNS | +0.002 ns / 0.000 ns |
+| WNS / TNS | +0.007 ns / 0.000 ns |
 | WHS / THS | +0.010 ns / 0.000 ns |
-| WPWS / TPWS | +0.500 ns / 0.000 ns |
-| 建立、保持、脉宽违例端点 | 0 / 0 / 0 |
+| WPWS / TPWS | +0.167 ns / 0.000 ns |
+| 建立、保持、脉宽违例端点 | 0 / 0 / 0（262,755 个端点） |
 | 未约束内部端点 | 0 |
-| 可布线网络 | 141,172 / 141,172 |
+| 可布线网络 | 140,813 / 140,813 |
 | DRC Error / Critical Warning | 0 / 0 |
-| CLB LUT / FF | 61,455 / 67,133 |
-| BRAM36 等效 / URAM288 / DSP48E2 | 52 / 48 / 670 |
+| CLB LUT / FF | 60,774 / 69,950 |
+| BRAM36 等效 / URAM288 / DSP48E2 | 52 / 48 / 668 |
 
 ## 支持的算子
 
@@ -191,9 +199,10 @@ sudo ./runtime/run.sh --bit hw/
 
 | 层级 | 覆盖内容 |
 | --- | --- |
-| Vivado 250 MHz 签核 | 建立、保持、脉宽零违例，141,172/141,172 条网络布通，DRC Error/Critical Warning 为 0 |
-| KV260 实板 | 249.998 MHz 下 ResNet-18、VFE-S、VFE-M 三模型、三种输入模式、SERIAL/OVERLAP 两种调度均 0 mismatch |
-| ANF-Compiler（原生） | C++17 `test_native_core` 与 Go `go test ./...` 全量通过；Windows `x86_64` / Linux `x86_64` / Linux `aarch64` 三平台确定性构建 |
+| Vivado 300 MHz 签核 | 建立、保持、脉宽零违例（`WNS +0.007 ns`、`WHS +0.010 ns`、`WPWS +0.167 ns`），140,813/140,813 条网络布通，DRC Error/Critical Warning 为 0 |
+| XSim UVM 1.2 | 18/18 项回归全过（0 `UVM_ERROR` / `UVM_FATAL`），覆盖 8 套微指令包与硬件指纹 CSR 检查 |
+| KV260 实板（300 MHz） | 299.997 MHz 下 6 项实板 CSR 与 `hw_manifest.json` 完全一致；8 套微指令包 16/16（`SERIAL` / `OVERLAP`）0 mismatch；LeNet、ResNet-18 与 VFE-S 在 3 种输入模式 × `SERIAL` / `OVERLAP` 共 18/18 均 0 mismatch（含完整 NHWC16 padding 校验） |
+| ANF-Compiler 与 CI | 22/22 C++17 核心单测、Go race/vet/测试、`scripts/check_compat.py`、`runtime/test_compat.py`（10/10）、GitHub Actions 9/9 全绿（Windows 静态 / Linux x86-64 `glibc 2.17` / Linux AArch64 `glibc 2.17`）及 LeNet/ResNet-18/VFE-S 三平台 12/12 产物位级 SHA-256 一致 |
 
 ## 许可证
 
