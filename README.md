@@ -17,7 +17,7 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 </div>
 
-**NPU4FPGA v1.0.0 (pre-release)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
+**NPU4FPGA v1.1.0 (next)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
 
 > [!IMPORTANT]
 > This source release requires a compatible ONNX model and a bitstream built with Vivado 2023.2. Follow the steps below to build the overlay and compile your model.
@@ -26,22 +26,29 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 ## Design overview
 
-| Component | v1.0.0 |
+| Component | v1.1.0 (next) |
 | --- | --- |
 | Compute array | PP=4 × ICP=16 × OCP=16, WP486 dual INT8 MACs, 1,024 MACs/cycle, 512 array DSP48E2s, 64-lane epilogue and 8-page LUT |
 | On-chip memory | 1 MiB of dual-bank activation memory with four true dual-port subbanks per bank, 512 KiB of weight memory, 48 URAM288s in total and a 512-entry instruction ring |
 | Data path | NHWC16, four 128-bit subbanks, 128-bit AXI4 on HP0 for reads and HP1 for writes, separate read IDs for instructions and data |
-| Clock and peak throughput | 250 MHz from PS `pl_clk0` without an MMCM, 512.0 GOPS theoretical peak |
-| Reference build | Vivado 2023.2, WNS +0.002 ns, WHS +0.010 ns, 670 DSPs, 48 URAMs, 52 BRAM tiles, 61,455 LUTs, zero DRC errors or critical warnings |
-| Control | AXI4-Lite, 256-bit ANF-ISA v1 instructions, four DAE queues, AXI fault draining and timeout protection |
+| Clock and peak throughput | 300 MHz via `clk_wiz_0` MMCM from PS `pl_clk0` (99.999 MHz → 299.997 MHz measured on board), 614.4 GOPS theoretical peak (250 MHz zero-MMCM mode still supported) |
+| Reference build | Vivado 2023.2 (300 MHz), WNS +0.007 ns, WHS +0.010 ns, WPWS +0.167 ns, 668 DSPs, 48 URAMs, 52 BRAM tiles, 60,774 LUTs, 69,950 FFs, 140,813 routed nets, zero DRC errors or critical warnings |
+| Control | AXI4-Lite (with 4-slot hardware fingerprint CSRs `0x24–0x34`), 256-bit ANF-ISA v1 instructions, four DAE queues, AXI fault draining and timeout protection |
 
-### End-to-end latency by input mode (OVERLAP)
+### End-to-end latency by input mode (OVERLAP, 300 MHz KV260)
 
-| Model | Input mode | End-to-end latency (ms) |
-| --- | --- | ---: |
-| ResNet-18 | FP32 NCHW | 18.998 |
-| ResNet-18 | INT8 NHWC | 10.113 |
-| LeNet | UINT8 NHWC  | **0.579** |
+Measured on KV260 at **299.997 MHz** (`raw_nhwc16=True`, NEON layout backend, `iters=10`, full NHWC16 padding check, `mismatches=0`, built-in deterministic calibration inputs `synthetic_seed42` / `synthetic_seed31`):
+
+| Model | Input mode | HW (ms) | Wall (ms) | FPS |
+| --- | --- | ---: | ---: | ---: |
+| ResNet-18 | FP32 NCHW | 8.166 | 17.478 | 57.21 |
+| ResNet-18 | INT8 NHWC16 | 8.165 | 8.762 | 114.12 |
+| ResNet-18 | Zero-copy CMA | 8.165 | **8.479** | **117.94** |
+| VFE-S | FP32 NCHW | 24.033 | 51.116 | 19.56 |
+| VFE-S | INT8 NHWC16 | 24.032 | 27.339 | 36.58 |
+| VFE-S | Zero-copy CMA | 24.032 | **25.003** | **39.99** |
+| LeNet | INT8 NHWC16 | 0.096 | 0.570 | 1,752.97 |
+| LeNet | Zero-copy CMA | 0.096 | **0.404** | **2,477.79** |
 
 
 ## Architecture
@@ -82,10 +89,10 @@ On Linux, install Vivado 2023.2 and the `xilinx.com:kv260_som:part0:1.4` board d
 
 ```bash
 source /tools/Xilinx/Vivado/2023.2/settings64.sh
-vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs 250 1
+vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs 300 1
 ```
 
-Review the timing, utilization, DRC and routing reports. Keep the matching `.bit` and `.hwh` files from the same build together.
+Review the timing, utilization, DRC and routing reports. Keep the matching `.bit`, `.hwh`, and `.hw_manifest.json` files from the same build together.
 
 ### 2. Compile an ONNX model
 
@@ -96,7 +103,7 @@ anf inspect --onnx path/to/resnet18.onnx
 anf compile --onnx path/to/resnet18.onnx  --out models/resnet18 --verify
 ```
 
-The [user manual](docs/compiler/ANF_COMPILER_MANUAL.md) covers builds, standalone packages, the TUI and web interface, compatibility checks and localization. Detection models use both banks by default. Pass `--sample` to supply a calibration input. The manifest declares `isa: "ANF-ISA-v1"` and `min_hw_version: "1.0"`.
+The [user manual](docs/compiler/ANF_COMPILER_MANUAL.md) covers builds, standalone packages, the interactive TUI, version/compatibility checks and localization. Detection models use both banks by default. Pass `--sample` to supply a calibration input. The manifest declares `isa: "ANF-ISA-v1"` and `min_hw_version: "1.0"`.
 
 ### 3. Deploy and run on the KV260
 
@@ -105,8 +112,9 @@ Copy the matching files from `build/kv260/export/` to `hw/` on the board. Copy t
 ```text
 NPU4FPGA/
 ├── hw/
-│   ├── anf_npu_dualhp_250mhz.bit
-│   └── anf_npu_dualhp_250mhz.hwh
+│   ├── anf_npu_dualhp_300mhz.bit
+│   ├── anf_npu_dualhp_300mhz.hwh
+│   └── anf_npu_dualhp_300mhz.hw_manifest.json
 └── runtime/
     ├── run.sh
     ├── bench.py
@@ -121,27 +129,27 @@ Run the file check and benchmark from the board project root. List only the mode
 
 ```bash
 chmod +x runtime/run.sh
-./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit resnet18 vfe_s vfe_m --check
-sudo ./runtime/run.sh --bit hw/
+./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s --check
+sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s
 ```
 
 For optional NEON acceleration, run `gcc -O3 -fPIC -shared -fopenmp runtime/layout_neon.c -o runtime/layout_neon.so -lm` on the board. The runner uses NumPy when the shared library is unavailable.
 
-### 250 MHz implementation results
+### 300 MHz implementation results
 
-The `clk_pl_0` period is 4.000 ns.
+The `clk_wiz_0` MMCM output `clk_out1` period is 3.333 ns (300.000 MHz).
 
 | Metric | Result |
 | --- | ---: |
-| WNS / TNS | +0.002 ns / 0.000 ns |
+| WNS / TNS | +0.007 ns / 0.000 ns |
 | WHS / THS | +0.010 ns / 0.000 ns |
-| WPWS / TPWS | +0.500 ns / 0.000 ns |
-| Failing setup, hold and pulse-width endpoints | 0 / 0 / 0 |
+| WPWS / TPWS | +0.167 ns / 0.000 ns |
+| Failing setup, hold and pulse-width endpoints | 0 / 0 / 0 (262,755 endpoints) |
 | Unconstrained internal endpoints | 0 |
-| Routed nets | 141,172 / 141,172 |
+| Routed nets | 140,813 / 140,813 |
 | DRC errors / critical warnings | 0 / 0 |
-| CLB LUTs / registers | 61,455 / 67,133 |
-| BRAM36 equivalents / URAM288s / DSP48E2s | 52 / 48 / 670 |
+| CLB LUTs / registers | 60,774 / 69,950 |
+| BRAM36 equivalents / URAM288s / DSP48E2s | 52 / 48 / 668 |
 
 ## Supported operators
 
@@ -190,9 +198,10 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 
 | Level | Coverage |
 | --- | --- |
-| Vivado at 250 MHz | Zero setup, hold and pulse-width violations, 141,172 fully routed nets and zero DRC errors or critical warnings |
-| KV260 board benchmarks | The reference runs at 249.998 MHz reported zero mismatches for ResNet-18, VFE-S and VFE-M across three input modes and both SERIAL and OVERLAP scheduling |
-| ANF-Compiler | Native core tests, Go tests and deterministic builds on Windows x86-64, Linux x86-64 and Linux AArch64 |
+| Vivado at 300 MHz | Zero setup, hold and pulse-width violations (`WNS +0.007 ns`, `WHS +0.010 ns`, `WPWS +0.167 ns`), 140,813 fully routed nets and zero DRC errors or critical warnings |
+| XSim UVM 1.2 | 18/18 regression tests PASS (0 `UVM_ERROR` / `UVM_FATAL`), including 8 micro-ISA bundles and hardware fingerprint CSR checks |
+| KV260 board (300 MHz) | At 299.997 MHz: all 6 live CSRs matched `hw_manifest.json`; 8 micro-ISA bundles passed 16/16 (`SERIAL` / `OVERLAP`, 0 mismatches); LeNet, ResNet-18 and VFE-S passed 18/18 (`int8_nhwc16` / `fp32_nchw` / `zero_copy` × `SERIAL` / `OVERLAP`, 0 mismatches, full NHWC16 padding check) |
+| ANF-Compiler & CI | 22/22 C++17 core tests, Go race/vet/tests, `scripts/check_compat.py`, `runtime/test_compat.py` (10/10), GitHub Actions 9/9 green (Windows static, Linux x86-64 `glibc 2.17`, Linux AArch64 `glibc 2.17`), and 3-platform 12/12 bit-exact SHA-256 parity across LeNet, ResNet-18 and VFE-S |
 
 ## License
 
