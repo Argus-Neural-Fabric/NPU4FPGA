@@ -145,7 +145,9 @@ def main():
                     help="Unpack outputs from NHWC16 back to NCHW")
     ap.add_argument("--cacheable", action="store_true",
                     help="Allocate cacheable CMA buffer with explicit range flush/invalidate")
-    ap.add_argument("--check", action="store_true", help="Validate files without programming FPGA")
+    ap.add_argument("--check", action="store_true", help="Validate files and compatibility without programming FPGA")
+    ap.add_argument("--ignore-compat", action="store_true",
+                    help="Bypass major/minor/capability compatibility gates (prints loud warnings)")
     ap.add_argument("--no-pad-check", action="store_true", help="Skip raw NHWC16 padding verification")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON report output path")
     args = ap.parse_args()
@@ -154,6 +156,19 @@ def main():
     base = Path(__file__).resolve().parent
     bit = resolve_bitstream(base, args.bit)
     bundles = [resolve_bundle(base, m) for m in args.models]
+
+    from anf_runtime import (
+        RUNTIME_VERSION,
+        check_bundle_compat,
+        load_hw_manifest,
+        parse_semver,
+    )
+
+    hw_manifest = load_hw_manifest(bit)
+    offline_hw_ver = parse_semver(hw_manifest["hw_version"]) if (hw_manifest and "hw_version" in hw_manifest) else None
+    offline_caps = hw_manifest.get("capabilities") if hw_manifest else None
+    offline_isa_maj = int(hw_manifest.get("isa_major", 1)) if hw_manifest else 1
+    offline_isa_min = int(hw_manifest.get("isa_minor", 0)) if hw_manifest else 0
 
     required = [bit, bit.with_suffix(".hwh"), base / "anf_runtime.py"]
     for folder in bundles:
@@ -164,8 +179,14 @@ def main():
         samples = ("input_nchw.npy", "golden_heads.npz") if (folder / "golden_heads.npz").is_file() else (
             "sample_input.npy", "golden.bin")
         required.extend(folder / name for name in ("ddr_image.bin", "golden.bin", *samples))
-        if meta.get("layout") != "nhwc16" or meta.get("isa") != "ANF-ISA-v1" or meta.get("min_hw_version") != "1.0":
-            raise ValueError(f"Expected v1.0 bundle: {folder}")
+        check_bundle_compat(
+            meta,
+            hw_version=offline_hw_ver,
+            hw_caps=offline_caps,
+            isa_major=offline_isa_maj,
+            isa_minor=offline_isa_min,
+            ignore_compat=args.ignore_compat,
+        )
         required.extend([folder / "program.bin", folder / "input_nchw.npy"])
         if len(meta["outputs"]) == 1:
             required.append(folder/"golden_p16.npy")
@@ -178,7 +199,12 @@ def main():
         if not p.is_file() or not p.stat().st_size:
             ap.error(f"Missing or empty file: {p}")
     if args.check:
-        print(f"OK: {bit} + {bit.with_suffix('.hwh').name}")
+        hm_info = (
+            f" + hw_manifest(v{hw_manifest['hw_version']}, git={hw_manifest.get('git_sha', '?')})"
+            if hw_manifest
+            else " (no hw_manifest.json; legacy offline range check)"
+        )
+        print(f"OK: runtime=v{RUNTIME_VERSION} | {bit} + {bit.with_suffix('.hwh').name}{hm_info}")
         for b in bundles:
             print(f"OK: {b}")
         return
@@ -186,18 +212,22 @@ def main():
     from anf_runtime import ANFGraphRunner, _LAYOUT, _DEFAULT_CLOCK
     print("Layout backend:", "NEON" if _LAYOUT else "NumPy")
     freq_arg = _DEFAULT_CLOCK if args.freq is None else args.freq
-    results = {"bitstream": bit.name, "models": {}}
-    with ANFGraphRunner(str(bit), freq_mhz=freq_arg) as runner:
+    results = {"bitstream": bit.name, "runtime_version": RUNTIME_VERSION, "models": {}}
+    with ANFGraphRunner(str(bit), freq_mhz=freq_arg, ignore_compat=args.ignore_compat) as runner:
         clk_desc = (
             f"NPU_CLK={runner.freq_mhz:.3f} MHz (MMCM from PL_CLK0={runner.fclk0_mhz:.3f} MHz)"
             if runner.uses_mmcm
             else f"NPU_CLK={runner.freq_mhz:.3f} MHz (direct PL_CLK0)"
         )
+        caps_desc = "legacy" if runner.hw_info["legacy_v1_0"] else ",".join(runner.hw_capabilities)
         print(
-            f"HW=V{runner.hw_version[0]}.{runner.hw_version[1]} {clk_desc}, "
+            f"HW=v{runner.hw_info['hw_version']} git={runner.hw_info['git_sha']} "
+            f"isa=v{runner.hw_isa_compat[0]}.{runner.hw_isa_compat[1]} caps=[{caps_desc}] "
+            f"runtime=v{RUNTIME_VERSION} {clk_desc}, "
             f"iters={args.iters}, input_mode={args.input_mode}, "
             f"raw_nhwc16={args.raw_nhwc16}, cacheable={args.cacheable}"
         )
+        results["hw_info"] = runner.hw_info
         results["freq_mhz"] = runner.freq_mhz
         results["fclk0_mhz"] = runner.fclk0_mhz
         results["uses_mmcm"] = runner.uses_mmcm

@@ -172,7 +172,10 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | [`verif/`](verif/README.md) | Standalone Vivado 2023.2 XSim UVM 1.2 cycle-decoupled verification suite and C++17 VM golden generator |
 | [`compiler/`](compiler) | [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md), C++17 core, Go frontend and language catalogs |
 | [`runtime/`](runtime) | ANF-Runner, optional AArch64 NEON helper, launcher and benchmark |
+| [`compat.json`](compat.json) | Single source of truth for release version, ABI/ISA ranges, and HW capability bits |
+| [`scripts/check_compat.py`](scripts/check_compat.py) | Anti-drift checker verifying parity across `compat.json`, RTL, Tcl, and runtime |
 | [`docs/overview/`](docs/overview) | Chinese repository README |
+| [`docs/compatibility/`](docs/compatibility/VERSIONING_AND_COMPATIBILITY.md) | Bilingual version compatibility and hardware fingerprint specification |
 | [`docs/arch/`](docs/arch) | Hardware and system diagrams in SVG |
 | [`docs/rtl/`](docs/rtl) | Chinese RTL architecture guide |
 | [`docs/verif/`](docs/verif) | Chinese UVM 1.2 verification suite guide |

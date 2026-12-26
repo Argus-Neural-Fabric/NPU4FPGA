@@ -54,6 +54,7 @@ Files must be compiled with `pkg/` and `if/` **before** modules that import or c
 ### `pkg/` — Packages & Packed Types
 | File | Description |
 | --- | --- |
+| [`pkg/anf_version_pkg.sv`](pkg/anf_version_pkg.sv) | Hardware ABI version (`REG_HW_VERSION`), ISA compatibility (`REG_ISA_COMPAT`), capability bit masks (`REG_ABI_CAPS`), and KV260 board ID mirrored from root [`compat.json`](../../compat.json). |
 | [`pkg/anf_isa_pkg.sv`](pkg/anf_isa_pkg.sv) | 256-bit `ANF-ISA v1` instruction structs (`anf_ctrl_t`, `anf_ld_t`, `anf_st_t`, `anf_conv_t`, `anf_vec_t`, `anf_repack_t`) and opcode definitions. |
 | [`pkg/anf_rtl_types_pkg.sv`](pkg/anf_rtl_types_pkg.sv) | Synthesizable packed internal command structs (`anf_conv_cmd_t`, `anf_vec_cmd_t`, `anf_repack_cmd_t`, `anf_dma_cmd_t`) passed from `anf_npu_top` to engines. |
 
@@ -70,7 +71,7 @@ Files must be compiled with `pkg/` and `if/` **before** modules that import or c
 ### `frontend/` — Control, Prefetch & DAE Scheduler
 | File | Description |
 | --- | --- |
-| [`frontend/npu_ctrl_csr.sv`](frontend/npu_ctrl_csr.sv) | AXI4-Lite CSR bank (`DOORBELL`, `STATUS`, `DDR_BASE`, `COUNT`, `STREAM_OFF`, `OVERLAP`, `MAGIC`, `DDR_LIMIT`, `VERSION`, `PERF[0..7]`). |
+| [`frontend/npu_ctrl_csr.sv`](frontend/npu_ctrl_csr.sv) | AXI4-Lite CSR bank (`DOORBELL`, `STATUS`, `DDR_BASE`, `COUNT`, `STREAM_OFF`, `OVERLAP`, `MAGIC` `0x1C`, `DDR_LIMIT`, `VERSION` `0x24`, `ABI_CAPS` `0x28`, `ISA_COMPAT` `0x2C`, `BUILD_GIT` `0x30`, `BUILD_META` `0x34`, `PERF[0..15]`), parameterized by `BUILD_GIT_HI/LO`, `BUILD_FREQ_MHZ`, `BUILD_BOARD_ID`, `BUILD_DUAL_HP`, `BUILD_USE_MMCM`. |
 | [`frontend/npu_ifetch_ring.sv`](frontend/npu_ifetch_ring.sv) | 512-entry × 256-bit XPM SDPRAM ring prefetcher with 4 KiB boundary clamping and pre-registered AXI burst length (`n_q`, `len_q`). |
 | [`frontend/npu_dae_decode.sv`](frontend/npu_dae_decode.sv) | Instruction legality, bounds, alignment, and stream-end validator. |
 | [`frontend/npu_dae_sched.sv`](frontend/npu_dae_sched.sv) | 4-queue (`LD`, `ST`, `CONV`, `VEC`) Dependency-Aware Execution scheduler supporting `SERIAL` and `OVERLAP` issue with bank/resource hazard checks. |

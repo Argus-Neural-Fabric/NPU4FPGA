@@ -17,6 +17,10 @@ class anf_base_test extends uvm_test;
     localparam bit [31:0] CSR_MAGIC      = 32'h1C;
     localparam bit [31:0] CSR_DDR_LIMIT  = 32'h20;
     localparam bit [31:0] CSR_VERSION    = 32'h24;
+    localparam bit [31:0] CSR_ABI_CAPS   = 32'h28;
+    localparam bit [31:0] CSR_ISA_COMPAT = 32'h2C;
+    localparam bit [31:0] CSR_BUILD_GIT  = 32'h30;
+    localparam bit [31:0] CSR_BUILD_META = 32'h34;
     localparam bit [31:0] CSR_PERF_BASE  = 32'h40;
 
     function new(string name, uvm_component parent);
@@ -148,19 +152,53 @@ class anf_smoke_test extends anf_base_test;
         phase.raise_objection(this);
         env.apply_reset(12);
 
-        // Check static ID registers
+        // Check static ID & 4-slot hardware fingerprint CSRs against anf_version_pkg
         csr_read(CSR_MAGIC, val);
-        if (val !== 32'h414E_4631) begin
-            `uvm_error("SMOKE_CSR", $sformatf("MAGIC mismatch: got 0x%08h exp 0x414E4631", val))
+        if (val !== ANF_HW_SIGNATURE) begin
+            `uvm_error("SMOKE_CSR", $sformatf("MAGIC mismatch: got 0x%08h exp 0x%08h", val, ANF_HW_SIGNATURE))
         end else begin
             `uvm_info("SMOKE_CSR", $sformatf("MAGIC OK: 0x%08h (ANF1)", val), UVM_LOW)
         end
 
         csr_read(CSR_VERSION, val);
-        if (val !== 32'h0001_0000) begin
-            `uvm_error("SMOKE_CSR", $sformatf("VERSION mismatch: got 0x%08h exp 0x00010000", val))
+        if (val !== ANF_HW_VERSION) begin
+            `uvm_error("SMOKE_CSR", $sformatf("VERSION mismatch: got 0x%08h exp 0x%08h", val, ANF_HW_VERSION))
         end else begin
             `uvm_info("SMOKE_CSR", $sformatf("VERSION OK: 0x%08h", val), UVM_LOW)
+        end
+
+        begin
+            bit [31:0] exp_caps = ANF_BASE_ABI_CAPS | ANF_CAP_DUAL_HP;
+            csr_read(CSR_ABI_CAPS, val);
+            if (val !== exp_caps) begin
+                `uvm_error("SMOKE_CSR", $sformatf("ABI_CAPS mismatch: got 0x%08h exp 0x%08h", val, exp_caps))
+            end else begin
+                `uvm_info("SMOKE_CSR", $sformatf("ABI_CAPS OK: 0x%08h", val), UVM_LOW)
+            end
+        end
+
+        csr_read(CSR_ISA_COMPAT, val);
+        if (val !== ANF_ISA_COMPAT) begin
+            `uvm_error("SMOKE_CSR", $sformatf("ISA_COMPAT mismatch: got 0x%08h exp 0x%08h", val, ANF_ISA_COMPAT))
+        end else begin
+            `uvm_info("SMOKE_CSR", $sformatf("ISA_COMPAT OK: 0x%08h", val), UVM_LOW)
+        end
+
+        csr_read(CSR_BUILD_GIT, val);
+        if (val !== 32'h0000_0000) begin
+            `uvm_error("SMOKE_CSR", $sformatf("BUILD_GIT mismatch: got 0x%08h exp 0x00000000", val))
+        end else begin
+            `uvm_info("SMOKE_CSR", $sformatf("BUILD_GIT OK: 0x%08h", val), UVM_LOW)
+        end
+
+        begin
+            bit [31:0] exp_meta = {16'd250, ANF_BOARD_ID_KV260, 6'd0, 1'b0, 1'b1};
+            csr_read(CSR_BUILD_META, val);
+            if (val !== exp_meta) begin
+                `uvm_error("SMOKE_CSR", $sformatf("BUILD_META mismatch: got 0x%08h exp 0x%08h", val, exp_meta))
+            end else begin
+                `uvm_info("SMOKE_CSR", $sformatf("BUILD_META OK: 0x%08h", val), UVM_LOW)
+            end
         end
 
         ddr_base   = 64'h0000_0000_1000_0000;

@@ -1,6 +1,7 @@
 set rtl_dir [file normalize [file join [file dirname [info script]] ../../../rtl]]
 set sv_files {}
 foreach name {
+    pkg/anf_version_pkg.sv
     pkg/anf_isa_pkg.sv
     pkg/anf_rtl_types_pkg.sv
     if/anf_mem_if.sv

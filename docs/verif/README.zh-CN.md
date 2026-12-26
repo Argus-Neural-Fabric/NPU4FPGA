@@ -67,9 +67,9 @@
 | [`uvm/anf_env.svh`](../../verif/uvm/anf_env.svh) | 顶层 UVM 环境，连接各代理、内存模型、计分板与覆盖率订阅器，提供复位辅助方法（`apply_reset`）与中断等待方法（`wait_irq_done`）。 |
 | [`uvm/anf_base_seq.svh`](../../verif/uvm/anf_base_seq.svh) | 可复用 AXI4-Lite CSR 读/写序列（`anf_csr_rd_seq`、`anf_csr_wr_seq`）。 |
 | [`uvm/anf_tests.svh`](../../verif/uvm/anf_tests.svh) | 测试基类（`anf_base_test`，含 CSR/ISA 辅助方法）及 `anf_smoke_test`、`anf_fault_test`、`anf_bundle_test`。 |
-| [`tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp) | 独立 C++17 激励生成器，直接链接 `compiler/core/src/{anf_isa.cpp, vm_interpreter.cpp}`，生成 5 套附带 VM 黄金 DDR 镜像的微指令包。 |
+| [`tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp) | 独立 C++17 激励生成器，通过 `#include` 复用 `compiler/core/src/vm_interpreter.cpp` 并链接 `compiler/core/src/anf_isa.cpp`，生成 8 套附带 VM 黄金 DDR 镜像的微指令包。 |
 | [`scripts/run_xsim.sh`](../../verif/scripts/run_xsim.sh) | 单测例 Vivado 2023.2 XSim 编译（`xvlog`）、展开（`xelab`）、仿真（`xsim`）与 UVM 错误检查驱动脚本。 |
-| [`scripts/run_regression.sh`](../../verif/scripts/run_regression.sh) | 全量回归脚本，依次运行冒烟测试、故障测试套件、全部 5 套微指令包（`OVERLAP+STRESS` 与 `SERIAL` 两种模式）及可选真实 ONNX 模型包。 |
+| [`scripts/run_regression.sh`](../../verif/scripts/run_regression.sh) | 全量回归脚本，依次运行冒烟测试、故障测试套件、全部 8 套微指令包（`OVERLAP+STRESS` 与 `SERIAL` 两种模式）及可选真实 ONNX 模型包。 |
 
 ---
 
@@ -85,14 +85,13 @@
 ```bash
 source /tools/Xilinx/Vitis/2023.2/settings64.sh
 
-# 构建离线微指令生成器（直接复用 compiler/core VM）
+# 构建离线微指令生成器（anf_micro_gen.cpp 已直接 #include vm_interpreter.cpp）
 g++ -std=c++17 -O2 -Icompiler/core/include \
     verif/tools/anf_micro_gen.cpp \
     compiler/core/src/anf_isa.cpp \
-    compiler/core/src/vm_interpreter.cpp \
     -o /tmp/anf_micro_gen
 
-# 生成 5 套微指令包 + meta.env + ddr_init.bin + ddr_golden.bin
+# 生成 8 套微指令包 + meta.env + ddr_init.bin + ddr_golden.bin
 /tmp/anf_micro_gen /tmp/anf_bundles
 ```
 
@@ -104,7 +103,7 @@ BUNDLE_DIR=/tmp/anf_bundles \
 ./verif/scripts/run_regression.sh
 ```
 
-该命令仅编译一次 XSim 快照，并运行 **12 项内置测试**（`anf_smoke_test`、`anf_fault_test` 以及 5 套微指令包 × 2 种调度模式）。
+该命令仅编译一次 XSim 快照，并运行 **18 项内置测试**（`anf_smoke_test`、`anf_fault_test` 以及 8 套微指令包 × 2 种调度模式）。
 
 ### 步骤 3 — 加入真实编译的 ONNX 模型（可选）
 
@@ -149,6 +148,9 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `anf_bundle_test`（`micro_vec_all`） | `OVERLAP+STRESS` 与 `SERIAL` | `nhwc_vec_engine` 算子：MaxPool、AvgPool、逐元素 Add/Sub/Min/Max/Mul（含 `MODE_EW_MUL` 广播）、ReLU 与共享 LUT 路径。 |
 | `anf_bundle_test`（`micro_repack_strided`） | `OVERLAP+STRESS` 与 `SERIAL` | `nhwc_repack` 4 像素高速拷贝/切片/拼接路径，以及单像素跨步 / Resize / DepthToSpace 路径。 |
 | `anf_bundle_test`（`micro_overlap_chain`） | `OVERLAP+STRESS` 与 `SERIAL` | 多引擎 DAE 依赖链（`LD` + `CONV` + `VEC` + `REPACK` + `ST`），在 AXI 反压下验证并发执行。 |
+| `anf_bundle_test`（`micro_lut_reload`） | `OVERLAP+STRESS` 与 `SERIAL` | 超 8 表（12 张 LUT）动态换页、槽位驱逐与重访，交替压测 `CONV(FLAG_ACT_LUT)` 与 `VEC(OP_G_ACT_LUT)`。 |
+| `anf_bundle_test`（`micro_add_post_lut`） | `OVERLAP+STRESS` 与 `SERIAL` | 双尺度 `OP_G_EW_ADD` 融合 `FLAG_ACT_LUT` 尾表，覆盖正负饱和与半整数偶舍入边界。 |
+| `anf_bundle_test`（`micro_lut_prefetch`） | `OVERLAP+STRESS` 与 `SERIAL` | `K=2` 乒乓暂存预取，在 AXI 反压下压测 10 张 LUT 的驱逐与重访。 |
 | `anf_bundle_test`（经 `MODEL_DIR` 传入真实 ONNX） | `OVERLAP+STRESS` | 端到端神经网络推理（如 LeNet），逐字节比对 `anf-cc --verify` 生成的 `golden_raw.bin`。 |
 
 ---
@@ -164,7 +166,7 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `SNAP_NAME` | `anf_uvm_snap` | 展开后的 XSim 快照名。 |
 | `SKIP_COMPILE` | `0` | 设为 `1` 可在仅切换 `UVM_TESTNAME` 或 plusarg 时跳过 `xvlog`/`xelab`。 |
 | `UVM_VERBOSITY` | `UVM_LOW` | 传递给 `--testplusarg UVM_VERBOSITY=...`（`UVM_LOW`、`UVM_MEDIUM`、`UVM_HIGH`）。 |
-| `BUNDLE_DIR` | `${WORK_DIR}/bundles` | 存放 `anf_micro_gen` 生成的 5 套微指令包子目录的路径。 |
+| `BUNDLE_DIR` | `${WORK_DIR}/bundles` | 存放 `anf_micro_gen` 生成的 8 套微指令包子目录的路径。 |
 | `MODEL_DIR` | *（空）* | 可选目录，包含真实模型编译包（`ddr_image.bin`、`golden_raw.bin`、`meta.env`）。 |
 
 ### 运行期 Plusarg（`anf_bundle_test`）
