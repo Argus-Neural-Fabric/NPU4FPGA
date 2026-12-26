@@ -1,0 +1,52 @@
+{
+  "compat_schema": 1,
+  "release_version": "1.1.0",
+  "contracts": {
+    "isa": {
+      "name": "ANF-ISA-v1",
+      "major": 1,
+      "minor": 0,
+      "min_sw_minor": 0
+    },
+    "hw_abi": {
+      "current": "1.1.0",
+      "runtime_min": "1.0.0",
+      "runtime_max": "1.1.999",
+      "signature_hex": "0x414E4631"
+    },
+    "bundle_schema": {
+      "current": 1,
+      "min": 1,
+      "max": 1
+    },
+    "core_schema": {
+      "current": 1,
+      "min": 1,
+      "max": 1
+    }
+  },
+  "hw_capabilities": {
+    "CAPS_VALID": 0,
+    "DUAL_ACT_BANK": 1,
+    "DYN_LUT_8PAGE": 2,
+    "DUAL_HP": 3,
+    "MMCM_CLK": 4,
+    "TIMING_300MHZ_ARCH": 5
+  },
+  "components": {
+    "rtl_hw": {
+      "version": "1.1.0"
+    },
+    "runtime": {
+      "version": "1.1.0"
+    },
+    "compiler_core": {
+      "version": "1.1.0",
+      "enforced_in_phase3": true
+    },
+    "compiler_cli": {
+      "version": "1.1.0",
+      "enforced_in_phase3": true
+    }
+  }
+}
