@@ -33,13 +33,16 @@ set cfh [open $compat_path r]
 set compat_raw [read $cfh]
 close $cfh
 
-if {![regexp {"hw_abi"\s*:\s*\{[^}]*"current"\s*:\s*"([0-9]+)\.([0-9]+)\.([0-9]+)"} $compat_raw _ hw_maj hw_min hw_pat]} {
+set re_hw   {"hw_abi"\s*:\s*\x7b[^\x7d]*"current"\s*:\s*"([0-9]+)\.([0-9]+)\.([0-9]+)"}
+set re_isa  {"isa"\s*:\s*\x7b[^\x7d]*"name"\s*:\s*"([^"]+)"[^\x7d]*"major"\s*:\s*([0-9]+)[^\x7d]*"minor"\s*:\s*([0-9]+)[^\x7d]*"min_sw_minor"\s*:\s*([0-9]+)}
+set re_caps {"hw_capabilities"\s*:\s*\x7b([^\x7d]*)\x7d}
+if {![regexp $re_hw $compat_raw _ hw_maj hw_min hw_pat]} {
     error "ERROR: Cannot parse contracts.hw_abi.current from compat.json"
 }
-if {![regexp {"isa"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"[^}]*"major"\s*:\s*([0-9]+)[^}]*"minor"\s*:\s*([0-9]+)[^}]*"min_sw_minor"\s*:\s*([0-9]+)} $compat_raw _ isa_name isa_maj isa_min isa_min_sw]} {
+if {![regexp $re_isa $compat_raw _ isa_name isa_maj isa_min isa_min_sw]} {
     error "ERROR: Cannot parse contracts.isa from compat.json"
 }
-if {![regexp {"hw_capabilities"\s*:\s*\{([^}]*)\}} $compat_raw _ cap_block]} {
+if {![regexp $re_caps $compat_raw _ cap_block]} {
     error "ERROR: Cannot parse hw_capabilities from compat.json"
 }
 array set cap_bits {}
