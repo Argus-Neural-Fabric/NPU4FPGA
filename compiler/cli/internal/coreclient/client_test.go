@@ -86,3 +86,40 @@ func TestTargetsWithRealCoreIfPresent(t *testing.T) {
 		t.Fatalf("expected >=5 dynamic params, got %d", len(doc.Targets[0].Params))
 	}
 }
+
+func TestBuildCompileArgsWithSchemaValidation(t *testing.T) {
+	tgt := &TargetSchema{
+		ID: "kv260",
+		Params: []ParamSchema{
+			{ID: "pipeline", Type: "enum"},
+			{ID: "dual_bank", Type: "bool"},
+		},
+	}
+	okReq := CompileRequest{
+		Target:   "kv260",
+		ONNXPath: "m.onnx",
+		OutDir:   "out",
+		Params:   map[string]any{"pipeline": "auto", "dual_bank": true},
+	}
+	if _, err := BuildCompileArgsWithSchema(okReq, tgt, false); err != nil {
+		t.Fatalf("expected valid params accepted, got: %v", err)
+	}
+
+	badReq := CompileRequest{
+		Target:   "kv260",
+		ONNXPath: "m.onnx",
+		OutDir:   "out",
+		Params:   map[string]any{"pipeline": "auto", "future_opt": "yes"},
+	}
+	if _, err := BuildCompileArgsWithSchema(badReq, tgt, false); err == nil {
+		t.Fatal("expected error for unknown param without ignoreCompat")
+	}
+	args, err := BuildCompileArgsWithSchema(badReq, tgt, true)
+	if err != nil {
+		t.Fatalf("expected override with ignoreCompat=true, got: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--ignore-compat") || !strings.Contains(joined, "future_opt=yes") {
+		t.Fatalf("expected --ignore-compat and future_opt=yes in args: %s", joined)
+	}
+}
