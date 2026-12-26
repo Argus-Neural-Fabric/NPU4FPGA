@@ -1,4 +1,5 @@
 """ANF-ISA v1 single-stream runtime for KV260 (direct PL_CLK0 & MMCM bitstreams)."""
+from __future__ import annotations
 import ctypes
 import json
 import pathlib
