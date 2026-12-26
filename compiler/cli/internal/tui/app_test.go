@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,8 +15,11 @@ import (
 
 func testSchema() *coreclient.SchemaDocument {
 	return &coreclient.SchemaDocument{
-		SchemaVersion: 1,
-		CoreVersion:   "1.0.0",
+		SchemaVersion:       1,
+		BundleSchemaVersion: 1,
+		CoreVersion:         "1.1.0",
+		MinHWABI:            "1.0.0",
+		MaxHWABI:            "1.1.999",
 		Targets: []coreclient.TargetSchema{
 			{
 				ID:          "kv260",
@@ -236,5 +241,53 @@ func TestWideTerminalUnclampedBoxWidth(t *testing.T) {
 	outerW, innerW := m.boxWidths()
 	if outerW != 178 || innerW != 174 {
 		t.Fatalf("expected unclamped box widths (178, 174) for width=180, got (%d, %d)", outerW, innerW)
+	}
+}
+
+func TestHeroVersionsAndCompatTab(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	bdir := filepath.Join(tmp, "bundle")
+	if err := os.MkdirAll(bdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(bdir, "manifest.json"), []byte(`{"layout":"nhwc16","isa":"ANF-ISA-v1","bundle_schema":1,"min_hw_version":"1.0"}`), 0o644)
+	hwBad := filepath.Join(tmp, "bad.hw_manifest.json")
+	_ = os.WriteFile(hwBad, []byte(`{"hw_version":"2.0.0","capabilities":["CAPS_VALID"],"git_sha":"deadbeef"}`), 0o644)
+
+	m := NewModel(nil, testSchema(), loc, "", bdir)
+	m.width = 120
+	m.height = 40
+	view := m.View()
+	for _, want := range []string{"v1.1.0", "版本兼容"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in hero view, got:\n%s", want, view)
+		}
+	}
+
+	// Switch to tab 5 (Software & Compat) and inspect incompatible HW manifest
+	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	m = u.(Model)
+	if m.activeTab != tabCompat {
+		t.Fatalf("expected tabCompat, got %v", m.activeTab)
+	}
+	m.compatHWManifest = hwBad
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m = u.(Model)
+	tabView := m.View()
+	for _, want := range []string{"软件详情与契约信息", "[FAIL]", "Apache-2.0", "建议"} {
+		if !strings.Contains(tabView, want) {
+			t.Fatalf("expected %q in compat tab view, got:\n%s", want, tabView)
+		}
+	}
+
+	// Toggle ignoreCompat -> FAIL becomes WARN*
+	m.SetIgnoreCompat(true)
+	tabWarn := m.View()
+	if !strings.Contains(tabWarn, "[WARN*]") {
+		t.Fatalf("expected [WARN*] when ignoreCompat enabled, got:\n%s", tabWarn)
 	}
 }

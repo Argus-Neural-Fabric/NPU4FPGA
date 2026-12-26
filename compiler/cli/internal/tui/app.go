@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
 )
@@ -23,6 +25,7 @@ const (
 	tabParams
 	tabLogs
 	tabAnalysis
+	tabCompat
 )
 
 type inspectDoneMsg struct {
@@ -63,9 +66,13 @@ type Model struct {
 	modelInfo    map[string]any
 	compatIssues []map[string]any
 	analysis     map[string]any
-	verifyRes    map[string]any
-	lastErr      string
-	evCh         <-chan coreclient.CoreEvent
+	verifyRes        map[string]any
+	lastErr          string
+	evCh             <-chan coreclient.CoreEvent
+	ignoreCompat     bool
+	compatBundleDir  string
+	compatHWManifest string
+	compatReport     *compat.Report
 }
 
 var (
@@ -242,14 +249,37 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		onnxPath:  initialONNX,
 		outDir:    initialOut,
 		params:    make(map[string]any),
-		statusKey: "status.ready",
-		logs:      []string{},
+		statusKey:       "status.ready",
+		logs:            []string{},
+		compatBundleDir: initialOut,
 	}
 	m.resetParamsFromSchema()
 	if client != nil {
 		m.appendLog(loc.T("log.core_found", map[string]any{"path": client.CoreBin}))
 	}
+	m.runCompatAnalysis()
 	return m
+}
+
+// SetIgnoreCompat toggles the compatibility gate override flag and refreshes the report.
+func (m *Model) SetIgnoreCompat(ignore bool) {
+	m.ignoreCompat = ignore
+	m.runCompatAnalysis()
+}
+
+func (m *Model) runCompatAnalysis() {
+	corePath := ""
+	if m.client != nil {
+		corePath = m.client.CoreBin
+	}
+	rep := compat.Analyze(compat.AnalyzeInput{
+		CoreBin:        corePath,
+		Schema:         m.schema,
+		BundleDir:      m.compatBundleDir,
+		HWManifestPath: m.compatHWManifest,
+		IgnoreCompat:   m.ignoreCompat,
+	})
+	m.compatReport = &rep
 }
 
 func (m *Model) resetParamsFromSchema() {
@@ -366,6 +396,8 @@ func (m Model) listLenForTab() int {
 			return len(t.Params)
 		}
 		return 0
+	case tabCompat:
+		return 4 // bundleDir, hwManifest, ignoreCompat, run button
 	default:
 		return 0
 	}
@@ -531,11 +563,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loc.CycleLocale()
 			return m, nil
 		case "tab":
-			m.activeTab = (m.activeTab + 1) % 4
+			m.activeTab = (m.activeTab + 1) % 5
 			m.cursor = 0
 			return m, nil
 		case "shift+tab":
-			m.activeTab = (m.activeTab + 3) % 4
+			m.activeTab = (m.activeTab + 4) % 5
 			m.cursor = 0
 			return m, nil
 		case "1":
@@ -548,6 +580,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.activeTab = tabLogs
 		case "4":
 			m.activeTab = tabAnalysis
+		case "5":
+			m.activeTab = tabCompat
+			m.cursor = 0
+		case "a":
+			m.runCompatAnalysis()
+			m.activeTab = tabCompat
+			return m, nil
 		case "up", "k":
 			if m.activeTab == tabLogs {
 				m.logScroll++
@@ -616,6 +655,22 @@ func (m *Model) activateSelected() {
 		}
 		return
 	}
+	if m.activeTab == tabCompat {
+		switch m.cursor {
+		case 0:
+			m.editing = true
+			m.editBuf = m.compatBundleDir
+		case 1:
+			m.editing = true
+			m.editBuf = m.compatHWManifest
+		case 2:
+			m.ignoreCompat = !m.ignoreCompat
+			m.runCompatAnalysis()
+		case 3:
+			m.runCompatAnalysis()
+		}
+		return
+	}
 	if m.activeTab == tabParams {
 		t := m.currentTarget()
 		if t == nil || m.cursor >= len(t.Params) {
@@ -650,6 +705,33 @@ func (m *Model) commitEdit() {
 			m.onnxPath = coreclient.SanitizeInputPath(m.editBuf)
 		} else if m.cursor == 2 {
 			m.outDir = coreclient.SanitizeInputPath(m.editBuf)
+			if m.compatBundleDir == "" {
+				m.compatBundleDir = m.outDir
+			}
+		}
+		return
+	}
+	if m.activeTab == tabCompat {
+		if m.cursor == 0 {
+			m.compatBundleDir = coreclient.SanitizeInputPath(m.editBuf)
+		} else if m.cursor == 1 {
+			m.compatHWManifest = coreclient.SanitizeInputPath(m.editBuf)
+		}
+		return
+	}
+	if m.activeTab == tabCompat {
+		switch m.cursor {
+		case 0:
+			m.editing = true
+			m.editBuf = m.compatBundleDir
+		case 1:
+			m.editing = true
+			m.editBuf = m.compatHWManifest
+		case 2:
+			m.ignoreCompat = !m.ignoreCompat
+			m.runCompatAnalysis()
+		case 3:
+			m.runCompatAnalysis()
 		}
 		return
 	}
@@ -703,23 +785,45 @@ func (m Model) compatBadgeText() (string, lipgloss.Style) {
 	return "✓ " + m.loc.T("compat.ok"), okStyle
 }
 
+func (m Model) sysCompatBadge() (string, lipgloss.Style) {
+	if m.compatReport == nil {
+		return m.loc.T("compat.pending"), mutedStyle
+	}
+	switch m.compatReport.Overall {
+	case compat.StatusFail:
+		return "✗ " + m.loc.T("compat.sys_fail"), errStyle
+	case compat.StatusWarn:
+		return "⚠ " + m.loc.T("compat.sys_warn"), warnStyle
+	default:
+		return "✓ " + m.loc.T("compat.sys_ok"), okStyle
+	}
+}
+
 func (m Model) renderHero(outerW int) string {
 	targetName := "-"
 	if t := m.currentTarget(); t != nil {
 		targetName = t.DisplayName
 	}
-	coreVer := "1.0.0"
-	if m.schema != nil && m.schema.CoreVersion != "" {
-		coreVer = m.schema.CoreVersion
+	coreVer := "-"
+	schemaVer := compat.CoreSchemaMin
+	if m.schema != nil {
+		if m.schema.CoreVersion != "" {
+			coreVer = "v" + m.schema.CoreVersion
+		}
+		if m.schema.SchemaVersion > 0 {
+			schemaVer = m.schema.SchemaVersion
+		}
 	}
+	cliVer := "v" + compat.FrontendVersion
 	langPill := pillBase.Foreground(accentColor).Background(surfaceColor).Render(
 		fmt.Sprintf("L  %s", m.loc.T("app.lang_name")),
 	)
 	compatTxt, compatSty := m.compatBadgeText()
+	sysTxt, sysSty := m.sysCompatBadge()
 
 	// Compact single-line header for narrow or short terminals.
 	if m.width < 92 || m.height < 28 {
-		left := headerStyle.Render(m.loc.T("app.title")) + "  " + dimStyle.Render("v"+coreVer)
+		left := headerStyle.Render(m.loc.T("app.title")) + "  " + dimStyle.Render(cliVer+" / "+coreVer) + "  " + sysSty.Render(sysTxt)
 		gap := outerW - lipgloss.Width(left) - lipgloss.Width(langPill)
 		if gap < 1 {
 			gap = 1
@@ -743,8 +847,9 @@ func (m Model) renderHero(outerW int) string {
 	subRow := mutedStyle.Render(truncateDisplay(m.loc.T("app.subtitle"), rightInnerW))
 	divider := dimStyle.Render(strings.Repeat("─", rightInnerW))
 	meta1 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_target")), 10) + truncateDisplay(targetName, rightInnerW-10)
-	meta2 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_core")), 10) + fmt.Sprintf("v%s   ", coreVer) + langPill
-	meta3 := padDisplay(mutedStyle.Render(m.loc.T("label.compat")), 10) + compatSty.Render(truncateDisplay(compatTxt, rightInnerW-10))
+	meta2 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_frontend")), 10) + cliVer + " · " + mutedStyle.Render(m.loc.T("label.hero_core")) + " " + coreVer + "  " + langPill
+	meta3 := padDisplay(mutedStyle.Render(m.loc.T("label.sys_compat")), 10) + sysSty.Render(truncateDisplay(sysTxt, rightInnerW-10))
+	meta4 := padDisplay(mutedStyle.Render(m.loc.T("label.compat")), 10) + compatSty.Render(truncateDisplay(compatTxt, rightInnerW-10))
 
 	cardBody := strings.Join([]string{
 		titleRow,
@@ -753,8 +858,8 @@ func (m Model) renderHero(outerW int) string {
 		meta1,
 		meta2,
 		meta3,
-		"",
-		dimStyle.Render(truncateDisplay(m.loc.T("app.schema_version")+" v1 · Zero-CGO JSON/NDJSON", rightInnerW)),
+		meta4,
+		dimStyle.Render(truncateDisplay(fmt.Sprintf("%s v%d · HW ABI %s..%s", m.loc.T("app.schema_version"), schemaVer, compat.HWAbiMin, compat.HWAbiMax), rightInnerW)),
 	}, "\n")
 
 	rightCard := heroCardStyle.Width(rightOuterW - 2).Height(11).Render(cardBody)
@@ -793,6 +898,7 @@ func (m Model) renderFooter(outerW int) string {
 		{"Enter", m.loc.T("key.edit")},
 		{"i", m.loc.T("key.inspect")},
 		{"c", m.loc.T("key.compile")},
+		{"a", m.loc.T("key.compat")},
 		{"L", m.loc.T("key.lang")},
 		{"q", m.loc.T("key.quit")},
 	}
@@ -817,6 +923,7 @@ func (m Model) View() string {
 		{tabParams, "tab.params"},
 		{tabLogs, "tab.logs"},
 		{tabAnalysis, "tab.analysis"},
+		{tabCompat, "tab.compat"},
 	}
 	var tabLine []string
 	for i, tb := range tabs {
@@ -839,6 +946,8 @@ func (m Model) View() string {
 		body = m.renderLogsTab(innerW)
 	case tabAnalysis:
 		body = m.renderAnalysisTab(innerW)
+	case tabCompat:
+		body = m.renderCompatTab(innerW)
 	}
 
 	// lipgloss Width() sets width inside border (including horizontal padding).
@@ -1079,7 +1188,10 @@ func (m Model) renderAnalysisTab(innerW int) string {
 	lines = append(lines, renderGauge(m.loc.T("mem.wgt_pong"), asNum(mem["wgt_pong_peak_bytes"]), asNum(mem["wgt_half_capacity_bytes"]), innerW))
 	lutDetail := fmt.Sprintf("%.0f / %.0f", asNum(mem["lut_pages_used"]), asNum(mem["lut_pages_capacity"]))
 	if loads := asNum(mem["lut_loads"]); loads > 0 {
-		lutDetail += fmt.Sprintf(" (%.0f loads / %.0f unique)", loads, asNum(mem["lut_unique"]))
+		lutDetail += " " + m.loc.T("metric.lut_loads_detail", map[string]any{
+			"loads":  fmt.Sprintf("%.0f", loads),
+			"unique": fmt.Sprintf("%.0f", asNum(mem["lut_unique"])),
+		})
 	}
 	lines = append(lines, truncateDisplay(fmt.Sprintf("  %s: %s   %s: %.0f / %.0f",
 		m.loc.T("metric.lut_pages"), lutDetail,
@@ -1110,6 +1222,94 @@ func (m Model) renderAnalysisTab(innerW int) string {
 			parts = append(parts, fmt.Sprintf("%s=%.0f", k, asNum(ops[k])))
 		}
 		lines = append(lines, "  "+mutedStyle.Render(truncateDisplay(strings.Join(parts, " "), innerW-2)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderCompatTab(innerW int) string {
+	var lines []string
+	lines = append(lines, headerStyle.Render(m.loc.T("about.section")))
+
+	coreVer := "-"
+	coreSchema := "-"
+	bundleSchema := "-"
+	isaName := fmt.Sprintf("ANF-ISA-v%d.%d", compat.ISAMajor, compat.ISAMinorMin)
+	if m.schema != nil {
+		if m.schema.CoreVersion != "" {
+			coreVer = "v" + m.schema.CoreVersion
+		}
+		coreSchema = fmt.Sprintf("v%d", m.schema.SchemaVersion)
+		if m.schema.BundleSchemaVersion > 0 {
+			bundleSchema = fmt.Sprintf("v%d", m.schema.BundleSchemaVersion)
+		} else {
+			bundleSchema = "v1"
+		}
+		if m.schema.ISA != "" {
+			isaName = m.schema.ISA
+		}
+	}
+	coreBin := "-"
+	if m.client != nil && m.client.CoreBin != "" {
+		coreBin = m.client.CoreBin
+	}
+
+	kvLine := func(label, val string) string {
+		const lw = 24
+		return truncateDisplay("  "+mutedStyle.Render(padDisplay(label, lw))+dimStyle.Render(" : ")+val, innerW)
+	}
+	lines = append(lines, kvLine(m.loc.T("about.frontend"), fmt.Sprintf("v%s (git=%s, built=%s)", compat.FrontendVersion, compat.GitCommit, compat.BuildDate)))
+	lines = append(lines, kvLine(m.loc.T("about.core"), coreVer))
+	lines = append(lines, kvLine(m.loc.T("about.core_path"), coreBin))
+	lines = append(lines, kvLine(m.loc.T("about.schema"), fmt.Sprintf("Core %s / Bundle %s", coreSchema, bundleSchema)))
+	lines = append(lines, kvLine(m.loc.T("about.hw_abi"), fmt.Sprintf("v%s .. v%s", compat.HWAbiMin, compat.HWAbiMax)))
+	lines = append(lines, kvLine(m.loc.T("about.isa"), isaName))
+	lines = append(lines, kvLine(m.loc.T("about.platform"), fmt.Sprintf("%s/%s (%s)", runtime.GOOS, runtime.GOARCH, runtime.Version())))
+	lines = append(lines, kvLine(m.loc.T("about.license"), "Apache-2.0 · THIRD_PARTY_NOTICES"))
+
+	lines = append(lines, "")
+	lines = append(lines, headerStyle.Render(m.loc.T("compat.section.manual")))
+	bundleVal := m.compatBundleDir
+	if bundleVal == "" && !(m.cursor == 0 && m.editing) {
+		bundleVal = dimStyle.Render(m.loc.T("label.bundle_dir"))
+	}
+	hwVal := m.compatHWManifest
+	if hwVal == "" && !(m.cursor == 1 && m.editing) {
+		hwVal = dimStyle.Render(m.loc.T("label.placeholder_hw_manifest"))
+	}
+	ignVal := m.loc.T("label.off")
+	if m.ignoreCompat {
+		ignVal = warnStyle.Render(m.loc.T("label.on"))
+	}
+	lines = append(lines, m.renderRow(0, m.loc.T("label.bundle_dir"), bundleVal, innerW))
+	lines = append(lines, m.renderRow(1, m.loc.T("label.hw_manifest"), hwVal, innerW))
+	lines = append(lines, m.renderRow(2, m.loc.T("label.ignore_compat"), ignVal, innerW))
+	lines = append(lines, m.renderRow(3, m.loc.T("btn.run_compat"), "⏎", innerW))
+
+	lines = append(lines, "")
+	lines = append(lines, headerStyle.Render(m.loc.T("compat.section.results")))
+	if m.compatReport == nil || len(m.compatReport.Items) == 0 {
+		lines = append(lines, "  "+mutedStyle.Render(m.loc.T("compat.pending")))
+		return strings.Join(lines, "\n")
+	}
+	for _, it := range m.compatReport.Items {
+		var badge string
+		switch it.Status {
+		case compat.StatusFail:
+			badge = errStyle.Render("[FAIL]")
+		case compat.StatusWarn:
+			badge = warnStyle.Render("[WARN]")
+		default:
+			badge = okStyle.Render("[PASS]")
+		}
+		if it.Overridden {
+			badge = warnStyle.Render("[WARN*]")
+		}
+		row := fmt.Sprintf("  %s %s  %s → %s", badge, m.loc.T(it.TitleKey), it.Actual, it.Expected)
+		lines = append(lines, truncateDisplay(row, innerW))
+		if it.SuggestionKey != "" && it.Status != compat.StatusPass {
+			sug := fmt.Sprintf("         → %s: %s", m.loc.T("compat.hint_prefix"), m.loc.T(it.SuggestionKey))
+			lines = append(lines, mutedStyle.Render(truncateDisplay(sug, innerW)))
+		}
 	}
 	return strings.Join(lines, "\n")
 }
