@@ -461,6 +461,279 @@ void gen_micro_overlap_chain(const fs::path& out_dir) {
     emit_bundle(out_dir, "micro_overlap_chain", ddr, cmds, 0x10000, 4 * bytes);
 }
 
+// 6. Dynamic LUT Reload (>8 distinct LUTs across 8 physical slots: CONV + VEC ACT_LUT + evict + refetch)
+void gen_micro_lut_reload(const fs::path& out_dir) {
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+    const uint64_t H = 2, W = 4, C = 1;
+    const uint64_t bytes = H * W * C * 16;          // 128 bytes per tile
+    const uint64_t w_bytes = C * 1 * 1 * C * 256;   // 256 bytes (identity-like 1x1 conv)
+
+    fill_rand_i8(ddr, 0x0000, bytes, 601, -60, 60);
+    fill_rand_i8(ddr, 0x4000, w_bytes, 602, -24, 24);
+
+    // 12 distinct 256-byte LUTs stored at 0x6000 + k*256
+    const int kNumLuts = 12;
+    for (int k = 0; k < kNumLuts; ++k) {
+        size_t base = 0x6000 + static_cast<size_t>(k) * 256;
+        for (int i = 0; i < 256; ++i) {
+            int v = ((i * 13 + k * 29 + 5) % 241) - 120;
+            ddr[base + static_cast<size_t>(i)] = static_cast<int8_t>(v);
+        }
+    }
+
+    // Sequence touches all 12 LUTs (forcing evictions on 8 physical pages) then revisits LUT 0 & 1
+    const int seq[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1};
+    const uint64_t kStagingRel = 0x3FF00ULL;  // PING tail 256 B
+    const uint64_t kStagingWbase = kStagingRel / 32ULL;
+
+    std::vector<isa::RawWord> cmds;
+    cmds.push_back(ld_2d(0x0000, 0, 0, H, W, C));
+    cmds.push_back(ld_wgt(0x4000, 0x0000, w_bytes));
+
+    int slot_table[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int next_evict = 0;
+    int cur_bank = 0;
+    for (size_t step = 0; step < sizeof(seq) / sizeof(seq[0]); ++step) {
+        int lut_id = seq[step];
+        int slot = -1;
+        for (int s = 0; s < 8; ++s) {
+            if (slot_table[s] == lut_id) { slot = s; break; }
+        }
+        if (slot < 0) {
+            for (int s = 0; s < 8; ++s) {
+                if (slot_table[s] < 0) { slot = s; break; }
+            }
+            if (slot < 0) {
+                slot = next_evict;
+                next_evict = (next_evict + 1) & 7;
+            }
+            cmds.push_back(ld_wgt(0x6000ULL + static_cast<uint64_t>(lut_id) * 256ULL, kStagingRel, 256ULL));
+            cmds.push_back(isa::encode(isa::VEC, isa::OP_G_LOAD_LUT, {
+                {"lut_slot", static_cast<uint64_t>(slot)},
+                {"lut_wbase", kStagingWbase},
+            }));
+            slot_table[slot] = lut_id;
+        }
+        // Alternate CONV(FLAG_ACT_LUT) and VEC(OP_G_ACT_LUT) to stress cross-queue slot WAR/RAW!
+        if ((step % 3) == 0) {
+            int nxt_bank = cur_bank ^ 1;
+            cmds.push_back(isa::encode(isa::CONV, 0, {
+                {"op_flags", isa::FLAG_REQUANT | isa::FLAG_ACT_LUT},
+                {"lut_slot", static_cast<uint64_t>(slot)},
+                {"src0_bank", static_cast<uint64_t>(cur_bank)},
+                {"dst_bank", static_cast<uint64_t>(nxt_bank)},
+                {"wgt_half", 0ULL},
+                {"src0_sbase", 0ULL}, {"dst_sbase", 0ULL},
+                {"wgt_wbase", 0ULL}, {"bias_wbase", 0ULL},
+                {"cin_blks", C}, {"cout_blks", C}, {"dst_c_blks", C},
+                {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+                {"kh", 1}, {"kw", 1}, {"sh", 1}, {"sw", 1},
+                {"pad_top", 0}, {"pad_left", 0},
+                {"shift", 9}, {"scale", 64},
+                {"src0_span", act_span(H, W, C)},
+                {"dst_span", act_span(H, W, C)},
+            }));
+            cur_bank = nxt_bank;
+        } else {
+            cmds.push_back(isa::encode(isa::VEC, isa::OP_G_ACT_LUT, {
+                {"lut_slot", static_cast<uint64_t>(slot)},
+                {"src0_bank", static_cast<uint64_t>(cur_bank)},
+                {"dst_bank", static_cast<uint64_t>(cur_bank)},
+                {"src0_sbase", 0ULL}, {"dst_sbase", 0ULL},
+                {"c_blks", C}, {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+                {"src0_span", act_span(H, W, C)},
+                {"dst_span", act_span(H, W, C)},
+            }));
+        }
+    }
+
+    uint64_t out_sp = (cur_bank == 0) ? 0ULL : 2ULL;
+    cmds.push_back(st_2d(0x10000, out_sp, 0, H, W, C));
+    emit_bundle(out_dir, "micro_lut_reload", ddr, cmds, 0x10000, bytes);
+}
+
+// -----------------------------------------------------------------------------
+// 7. micro_add_post_lut: M2 dual-scale OP_G_EW_ADD + FLAG_ACT_LUT verification
+//    Exercises saturation (100+100->127->64, NOT broken 100), negative saturation
+//    (-100-100->-128->-64), and half-integer tie-to-even (1->0, 3->2, -1->0, -3->-2),
+//    cross-checked against an independent mathematical reference before emitting!
+// -----------------------------------------------------------------------------
+void gen_micro_add_post_lut(const fs::path& out_dir) {
+    const uint64_t H = 2, W = 4, C = 1;
+    const uint64_t bytes = H * W * C * 16;  // 128 B
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+
+    // Build deterministic edge-case + random A/B tensors at compute_scale=1.0, output_scale=2.0
+    fill_rand_i8(ddr, 0x0000, bytes, 2001, -128, 127);
+    fill_rand_i8(ddr, 0x1000, bytes, 2002, -128, 127);
+
+    // Directed edge-case vectors in lanes 0..15 of pixel 0
+    const int8_t edge_a[16] = { 100, -100,   1,   3,  -1,  -3,   5,  -5, 127, -128, 127, -128,  64, -64,  0,  42};
+    const int8_t edge_b[16] = { 100, -100,   0,   0,   0,   0,   0,   0,   1,   -1, -128,  127,  64, -64,  0,  43};
+    for (size_t i = 0; i < 16; ++i) {
+        ddr[0x0000 + i] = edge_a[i];
+        ddr[0x1000 + i] = edge_b[i];
+    }
+
+    // Populate post_lut at DDR 0x2000: R(q, compute=1.0, output=2.0) = sat_i8(rint_even(q / 2.0))
+    auto rint_even_local = [](double x) -> int64_t {
+        double f = std::floor(x);
+        double frac = x - f;
+        if (frac > 0.5) return static_cast<int64_t>(f + 1.0);
+        if (frac < 0.5) return static_cast<int64_t>(f);
+        int64_t fi = static_cast<int64_t>(f);
+        return (fi & 1LL) ? (fi + 1LL) : fi;
+    };
+    for (int u = 0; u < 256; ++u) {
+        int8_t qi = static_cast<int8_t>(static_cast<uint8_t>(u));
+        int64_t r = rint_even_local(static_cast<double>(qi) / 2.0);
+        if (r > 127) r = 127;
+        if (r < -128) r = -128;
+        ddr[0x2000 + static_cast<size_t>(u)] = static_cast<int8_t>(r);
+    }
+
+    // Independent mathematical reference (never shares LUT execution path!)
+    std::vector<int8_t> indep_ref(bytes, 0);
+    for (size_t i = 0; i < bytes; ++i) {
+        int32_t s = static_cast<int32_t>(ddr[0x0000 + i]) + static_cast<int32_t>(ddr[0x1000 + i]);
+        if (s > 127) s = 127;
+        if (s < -128) s = -128;
+        int64_t r = rint_even_local(static_cast<double>(s) / 2.0);
+        if (r > 127) r = 127;
+        if (r < -128) r = -128;
+        indep_ref[i] = static_cast<int8_t>(r);
+    }
+    // Sanity check directed counterexample & tie-to-even outputs on independent reference
+    if (indep_ref[0] != 64 || indep_ref[1] != -64 || indep_ref[2] != 0 ||
+        indep_ref[3] != 2 || indep_ref[4] != 0 || indep_ref[5] != -2) {
+        throw std::runtime_error("micro_add_post_lut independent reference self-check failed");
+    }
+
+    const uint64_t kStagingRel = 0x3FF00ULL;
+    const uint64_t kStagingWbase = kStagingRel / 32ULL;
+    std::vector<isa::RawWord> cmds = {
+        ld_2d(0x0000, 0, 0x0000, H, W, C),  // A -> ACT_BANK0 @ sbase=0
+        ld_2d(0x1000, 2, 0x0000, H, W, C),  // B -> ACT_BANK1 @ sbase=0
+        ld_wgt(0x2000, kStagingRel, 256ULL),
+        isa::encode(isa::VEC, isa::OP_G_LOAD_LUT, {
+            {"lut_slot", 3ULL},
+            {"lut_wbase", kStagingWbase},
+        }),
+        isa::encode(isa::VEC, isa::OP_G_EW_ADD, {
+            {"op_flags", isa::FLAG_ACT_LUT},
+            {"lut_slot", 3ULL},
+            {"src0_bank", 0ULL}, {"src1_bank", 1ULL}, {"dst_bank", 0ULL},
+            {"src1_valid", 1ULL},
+            {"src0_sbase", 0ULL}, {"src1_sbase", 0ULL}, {"dst_sbase", 16ULL},
+            {"c_blks", C}, {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+            {"src0_span", act_span(H, W, C)},
+            {"src1_span", act_span(H, W, C)},
+            {"dst_span", act_span(H, W, C)},
+        }),
+        st_2d(0x10000, 0, 16ULL, H, W, C),
+    };
+
+    emit_bundle(out_dir, "micro_add_post_lut", ddr, cmds, 0x10000, bytes);
+
+    // Cross-check emitted VM golden against independent mathematical reference!
+    std::ifstream gfs(out_dir / "micro_add_post_lut" / "ddr_golden.bin", std::ios::binary);
+    std::vector<int8_t> gddr(DDR_SIZE);
+    gfs.read(reinterpret_cast<char*>(gddr.data()), static_cast<std::streamsize>(DDR_SIZE));
+    for (size_t i = 0; i < bytes; ++i) {
+        if (gddr[0x10000 + i] != indep_ref[i]) {
+            throw std::runtime_error("micro_add_post_lut VM golden diverged from independent ref at byte " +
+                                     std::to_string(i));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. micro_lut_prefetch: M3 K=2 ping-pong LUT prefetch (0x3FE00 & 0x3FF00) with
+//    intervening LD_2D transfers (testing dep_ld=2/3), >8 distinct LUTs (10 tables
+//    across 8 physical pages with eviction + revisit), and independent ref check!
+// -----------------------------------------------------------------------------
+void gen_micro_lut_prefetch(const fs::path& out_dir) {
+    const uint64_t H = 2, W = 4, C = 1;
+    const uint64_t bytes = H * W * C * 16;  // 128 B
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+
+    fill_rand_i8(ddr, 0x0000, bytes, 3001, -96, 96);
+    fill_rand_i8(ddr, 0x0800, bytes, 3002, -32, 32);  // background bank-1 dummy activation
+
+    // 10 distinct non-linear 256-byte LUTs at DDR 0x4000 + k*256
+    std::array<std::array<int8_t, 256>, 10> luts{};
+    for (int k = 0; k < 10; ++k) {
+        uint64_t base = 0x4000ULL + static_cast<uint64_t>(k) * 256ULL;
+        for (int u = 0; u < 256; ++u) {
+            int x = static_cast<int>(static_cast<int8_t>(static_cast<uint8_t>(u)));
+            int y = ((x * (k + 3)) / 5) ^ (k * 9 + 5);
+            if (y > 127) y = 127;
+            if (y < -128) y = -128;
+            luts[static_cast<size_t>(k)][static_cast<size_t>(u)] = static_cast<int8_t>(y);
+            ddr[base + static_cast<size_t>(u)] = static_cast<int8_t>(y);
+        }
+    }
+
+    // Sequence touches all 10 LUTs (forcing physical slot eviction on 8 pages) then revisits 0 & 1
+    const int seq[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1};
+
+    // Independent mathematical reference
+    std::vector<int8_t> indep_ref(ddr.begin(), ddr.begin() + static_cast<ptrdiff_t>(bytes));
+    for (int k : seq) {
+        for (size_t i = 0; i < bytes; ++i) {
+            indep_ref[i] = luts[static_cast<size_t>(k)][static_cast<uint8_t>(indep_ref[i])];
+        }
+    }
+
+    // K=2 ping-pong staging slots: slot 0 @ 0x3FE00 (wbase=8176), slot 1 @ 0x3FF00 (wbase=8184)
+    const uint64_t stg_rel[2] = {0x3FE00ULL, 0x3FF00ULL};
+    const uint64_t stg_wbase[2] = {0x3FE00ULL / 32ULL, 0x3FF00ULL / 32ULL};
+
+    std::vector<isa::RawWord> cmds;
+    // Load initial activation into ACT_BANK0, and prefetch LUT 0 (slot 0) + LUT 1 (slot 1) back-to-back!
+    cmds.push_back(ld_2d(0x0000, 0, 0, H, W, C));
+    cmds.push_back(ld_wgt(0x4000ULL + 0ULL * 256ULL, stg_rel[0], 256ULL));  // LUT 0 -> stg 0
+    cmds.push_back(ld_wgt(0x4000ULL + 1ULL * 256ULL, stg_rel[1], 256ULL));  // LUT 1 -> stg 1 (ping-pong!)
+    cmds.push_back(ld_2d(0x0800, 2, 0, H, W, C));  // Intervening LD_2D on bank 1 -> LOAD_LUT(0) gets dep_ld=3!
+
+    int phys_slots[12] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3};  // evicts 0,1 then revisits 0,1 into 2,3
+    for (int step = 0; step < 12; ++step) {
+        int stg = step & 1;
+        int phys = phys_slots[step];
+        cmds.push_back(isa::encode(isa::VEC, isa::OP_G_LOAD_LUT, {
+            {"lut_slot", static_cast<uint64_t>(phys)},
+            {"lut_wbase", stg_wbase[stg]},
+        }));
+        // Prefetch step+2 into the SAME staging slot after LOAD_LUT(step) starts (or step+1 already prefetched in other slot!)
+        if (step + 2 < 12) {
+            int nxt_lut = seq[step + 2];
+            cmds.push_back(ld_wgt(0x4000ULL + static_cast<uint64_t>(nxt_lut) * 256ULL, stg_rel[stg], 256ULL));
+        }
+        cmds.push_back(isa::encode(isa::VEC, isa::OP_G_ACT_LUT, {
+            {"lut_slot", static_cast<uint64_t>(phys)},
+            {"src0_bank", 0ULL}, {"dst_bank", 0ULL},
+            {"src0_sbase", 0ULL}, {"dst_sbase", 0ULL},
+            {"c_blks", C}, {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+            {"src0_span", act_span(H, W, C)},
+            {"dst_span", act_span(H, W, C)},
+        }));
+    }
+    cmds.push_back(st_2d(0x10000, 0, 0, H, W, C));
+
+    emit_bundle(out_dir, "micro_lut_prefetch", ddr, cmds, 0x10000, bytes);
+
+    // Independent mathematical reference verification
+    std::ifstream gfs(out_dir / "micro_lut_prefetch" / "ddr_golden.bin", std::ios::binary);
+    std::vector<int8_t> gddr(DDR_SIZE);
+    gfs.read(reinterpret_cast<char*>(gddr.data()), static_cast<std::streamsize>(DDR_SIZE));
+    for (size_t i = 0; i < bytes; ++i) {
+        if (gddr[0x10000 + i] != indep_ref[i]) {
+            throw std::runtime_error("micro_lut_prefetch VM golden diverged from independent ref at byte " +
+                                     std::to_string(i));
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -476,6 +749,9 @@ int main(int argc, char** argv) {
         gen_micro_vec_all(out_dir);
         gen_micro_repack_strided(out_dir);
         gen_micro_overlap_chain(out_dir);
+        gen_micro_lut_reload(out_dir);
+        gen_micro_add_post_lut(out_dir);
+        gen_micro_lut_prefetch(out_dir);
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
         return 1;

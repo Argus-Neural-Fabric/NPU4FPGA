@@ -1077,9 +1077,13 @@ func (m Model) renderAnalysisTab(innerW int) string {
 	lines = append(lines, renderGauge(m.loc.T("mem.act_bank1"), asNum(mem["act_bank1_peak_bytes"]), asNum(mem["act_bank1_capacity_bytes"]), innerW))
 	lines = append(lines, renderGauge(m.loc.T("mem.wgt_ping"), asNum(mem["wgt_ping_peak_bytes"]), asNum(mem["wgt_half_capacity_bytes"]), innerW))
 	lines = append(lines, renderGauge(m.loc.T("mem.wgt_pong"), asNum(mem["wgt_pong_peak_bytes"]), asNum(mem["wgt_half_capacity_bytes"]), innerW))
-	lines = append(lines, fmt.Sprintf("  %s: %.0f / %.0f   %s: %.0f / %.0f",
-		m.loc.T("metric.lut_pages"), asNum(mem["lut_pages_used"]), asNum(mem["lut_pages_capacity"]),
-		m.loc.T("metric.uram_used"), asNum(mem["uram288_used"]), asNum(mem["uram288_total"])))
+	lutDetail := fmt.Sprintf("%.0f / %.0f", asNum(mem["lut_pages_used"]), asNum(mem["lut_pages_capacity"]))
+	if loads := asNum(mem["lut_loads"]); loads > 0 {
+		lutDetail += fmt.Sprintf(" (%.0f loads / %.0f unique)", loads, asNum(mem["lut_unique"]))
+	}
+	lines = append(lines, truncateDisplay(fmt.Sprintf("  %s: %s   %s: %.0f / %.0f",
+		m.loc.T("metric.lut_pages"), lutDetail,
+		m.loc.T("metric.uram_used"), asNum(mem["uram288_used"]), asNum(mem["uram288_total"])), innerW))
 
 	lines = append(lines, "")
 	lines = append(lines, headerStyle.Render(m.loc.T("metric.section.ddr")))

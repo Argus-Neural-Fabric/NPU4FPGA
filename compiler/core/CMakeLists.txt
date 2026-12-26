@@ -12,6 +12,12 @@ set(ANF_CORE_SOURCES
     src/anf_isa.cpp
     src/math_quant.cpp
     src/onnx_ir.cpp
+    src/cost_model.cpp
+    src/dma_planner.cpp
+    src/lut_planner.cpp
+    src/memory_planner.cpp
+    src/quant_fusion.cpp
+    src/schedule_verifier.cpp
     src/program_builder.cpp
     src/resnet_pass.cpp
     src/detection_pass.cpp

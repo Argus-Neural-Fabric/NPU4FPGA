@@ -82,7 +82,14 @@ std::vector<DecodedCmd> validate_stream(const std::vector<uint8_t>& raw,
 std::vector<Access> accesses(const DecodedCmd& d);
 bool conflicts(const std::vector<Access>& a, const std::vector<Access>& b);
 
+struct ScheduleInput {
+    RawWord raw{};
+    uint64_t id = 0;
+    std::vector<uint64_t> explicit_pred_ids;
+};
+
 std::vector<RawWord> schedule(const std::vector<RawWord>& commands);
+std::vector<RawWord> schedule_with_preds(const std::vector<ScheduleInput>& commands);
 
 JsonValue to_json(const DecodedCmd& d, size_t pc);
 std::string q_class_name(uint8_t q_class);

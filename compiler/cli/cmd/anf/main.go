@@ -49,6 +49,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-pipeline":           true,
 		"--max-halo-overhead": true,
 		"-max-halo-overhead":  true,
+		"--lut-prefetch":      true,
+		"-lut-prefetch":       true,
 		"--freq":              true,
 		"-freq":               true,
 		"--bundle":            true,
@@ -99,6 +101,9 @@ func main() {
 	noConcatFuse := fs.Bool("no-concat-fuse", false, "Disable Concat+Head fusion")
 	noStripFuse := fs.Bool("no-strip-fuse", false, "Disable strip fusion")
 	noWgtCache := fs.Bool("no-wgt-cache", false, "Disable weight ping/pong cache")
+	noQuantFusion := fs.Bool("no-quant-fusion", false, "Disable equivalent rescale fusion")
+	noOnchipChain := fs.Bool("no-onchip-chain", false, "Disable on-chip Add/Resize/Concat chaining")
+	lutPrefetch := fs.String("lut-prefetch", "off", "LUT prefetch mode: off|k1|k2|auto")
 	maxHalo := fs.Float64("max-halo-overhead", 0.18, "Max halo overhead")
 	freq := fs.Float64("freq", 250.0, "PL clock MHz")
 	verify := fs.Bool("verify", false, "Run VM verification after compile")
@@ -190,6 +195,9 @@ func main() {
 				"opt_concat_fuse":   !*noConcatFuse,
 				"opt_strip_fuse":    !*noStripFuse,
 				"opt_wgt_cache":     !*noWgtCache,
+				"opt_quant_fusion":  !*noQuantFusion,
+				"opt_onchip_chain":  !*noOnchipChain,
+				"opt_lut_prefetch":  *lutPrefetch,
 				"max_halo_overhead": *maxHalo,
 				"freq_mhz":          *freq,
 				"verify":            *verify,

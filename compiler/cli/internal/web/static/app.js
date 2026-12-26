@@ -176,11 +176,12 @@
     const ddr = a.ddr || {};
     const lat = a.latency || {};
 
+    const lutSuffix = (mem.lut_loads || 0) > 0 ? ` (${mem.lut_loads} loads / ${mem.lut_unique || 0} unique)` : "";
     $("kpi-grid").innerHTML = `
       <div class="kpi"><div class="label">${t("metric.overlap_latency")}</div><div class="val">${(lat.overlap_ms || 0).toFixed(3)} ms</div><div class="sub">${(lat.overlap_fps || 0).toFixed(1)} FPS · ${(lat.speedup_vs_serial || 1).toFixed(2)}x</div></div>
       <div class="kpi"><div class="label">${t("metric.logical_macs")}</div><div class="val">${((comp.logical_macs || 0) / 1e6).toFixed(2)} M</div><div class="sub">${t("metric.halo_overhead")}: ${(comp.halo_overhead_pct || 0).toFixed(2)}%</div></div>
       <div class="kpi"><div class="label">${t("metric.total_traffic")}</div><div class="val">${fmtBytes(ddr.total_traffic_bytes || 0)}</div><div class="sub">${(ddr.ops_per_byte || 0).toFixed(1)} OPS/B</div></div>
-      <div class="kpi"><div class="label">${t("metric.uram_used")}</div><div class="val">${mem.uram288_used || 0} / ${mem.uram288_total || 48}</div><div class="sub">${t("metric.lut_pages")}: ${mem.lut_pages_used || 0} / ${mem.lut_pages_capacity || 8}</div></div>
+      <div class="kpi"><div class="label">${t("metric.uram_used")}</div><div class="val">${mem.uram288_used || 0} / ${mem.uram288_total || 48}</div><div class="sub">${t("metric.lut_pages")}: ${mem.lut_pages_used || 0} / ${mem.lut_pages_capacity || 8}${lutSuffix}</div></div>
       <div class="kpi"><div class="label">${t("metric.num_instructions")}</div><div class="val">${comp.num_instructions || 0}</div><div class="sub">${t("metric.dma_overlap")}: ${(lat.dma_overlap_pct || 0).toFixed(1)}%</div></div>
     `;
 
@@ -195,7 +196,7 @@
     $("memory-bars").innerHTML = banks.map((b) =>
       barRow(escHtml(t(b.label_key, b.default_label)), memMap[b.id] || 0, b.capacity_bytes, escHtml(b.color_hint || "#38bdf8"))
     ).join("") + barRow(escHtml(t("metric.lut_pages")), mem.lut_pages_used || 0, mem.lut_pages_capacity || 8, "#38bdf8",
-      `${mem.lut_pages_used || 0} / ${mem.lut_pages_capacity || 8}`);
+      `${mem.lut_pages_used || 0} / ${mem.lut_pages_capacity || 8}${lutSuffix}`);
 
     const totDDR = ddr.total_traffic_bytes || 1;
     $("ddr-chart").innerHTML = [

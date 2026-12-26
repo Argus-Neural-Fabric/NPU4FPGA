@@ -29,6 +29,9 @@ MICRO_BUNDLES=(
     micro_vec_all
     micro_repack_strided
     micro_overlap_chain
+    micro_lut_reload
+    micro_add_post_lut
+    micro_lut_prefetch
 )
 
 for b in "${MICRO_BUNDLES[@]}"; do
