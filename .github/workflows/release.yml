@@ -113,22 +113,34 @@ jobs:
           if-no-files-found: error
 
   build-core-linux-arm64:
-    name: Build Core (linux-arm64)
+    name: Build Core (linux-arm64, glibc 2.17)
     runs-on: ubuntu-24.04-arm
     needs: verify-release
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Build and verify anf-cc on arm64
+      - name: Build and verify anf-cc in manylinux2014_aarch64
         run: |
-          set -euo pipefail
-          bash compiler/core/scripts/build.sh
-          chmod 0755 compiler/core/build/anf-cc
-          if readelf -d compiler/core/build/anf-cc | grep -q "libstdc++\.so"; then
-            echo "::error::anf-cc dynamically links libstdc++.so"
-            exit 1
-          fi
+          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux2014_aarch64 bash -lc '
+            set -euo pipefail
+            bash compiler/core/scripts/build.sh
+            bin="compiler/core/build/anf-cc"
+            chmod 0755 "$bin"
+            if readelf -d "$bin" | grep -q "libstdc++\.so"; then
+              echo "ERROR: anf-cc dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            max_glibc="$(objdump -T "$bin" | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 1 || true)"
+            echo "Max required GLIBC symbol: ${max_glibc:-none}"
+            if [ -n "$max_glibc" ]; then
+              highest="$(printf "%s\nGLIBC_2.17\n" "$max_glibc" | sort -V | tail -n 1)"
+              if [ "$highest" != "GLIBC_2.17" ]; then
+                echo "ERROR: $bin requires $max_glibc (> GLIBC_2.17)" >&2
+                exit 1
+              fi
+            fi
+          '
 
       - name: Upload anf-cc-linux-arm64
         uses: actions/upload-artifact@v7
