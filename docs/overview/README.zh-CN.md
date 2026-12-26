@@ -173,7 +173,10 @@ sudo ./runtime/run.sh --bit hw/
 | [`verif/`](../verif/README.zh-CN.md) | 独立运行的 Vivado 2023.2 XSim UVM 1.2 周期解耦验证平台与 C++17 VM 黄金包生成器 |
 | [`compiler/`](../../compiler) | **[ANF-Compiler](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)**（`core/` C++17 `anf-cc` 核心 + `cli/` 纯 Go `anf` 统一 CLI/TUI/Web UI 与双语词典） |
 | [`runtime/`](../../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
+| [`compat.json`](../../compat.json) | 发布版本、ABI/ISA 兼容范围与硬件能力位的单一真源 |
+| [`scripts/check_compat.py`](../../scripts/check_compat.py) | 防漂移校验脚本，核对 `compat.json`、RTL、Tcl 与运行时的一致性 |
 | [`docs/overview/`](.) | 中文仓库首页 README |
+| [`docs/compatibility/`](../compatibility/VERSIONING_AND_COMPATIBILITY.zh-CN.md) | 中英文版版本兼容性与硬件指纹规范 |
 | [`docs/arch/`](../arch) | 硬件与系统架构图及 SVG 源文件 |
 | [`docs/rtl/`](../rtl) | 中文版 RTL 架构指南 |
 | [`docs/verif/`](../verif) | 中文版 UVM 1.2 验证套件指南 |

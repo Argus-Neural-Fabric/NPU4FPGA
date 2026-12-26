@@ -54,6 +54,7 @@
 ### `pkg/` — 包定义与打包结构体
 | 文件 | 说明 |
 | --- | --- |
+| [`pkg/anf_version_pkg.sv`](../../hw/rtl/pkg/anf_version_pkg.sv) | 硬件 ABI 版本（`REG_HW_VERSION`）、ISA 兼容字段（`REG_ISA_COMPAT`）、能力位掩码（`REG_ABI_CAPS`）与 KV260 板型 ID，与根目录 [`compat.json`](../../compat.json) 保持一致。 |
 | [`pkg/anf_isa_pkg.sv`](../../hw/rtl/pkg/anf_isa_pkg.sv) | 256-bit `ANF-ISA v1` 指令结构体（`anf_ctrl_t`、`anf_ld_t`、`anf_st_t`、`anf_conv_t`、`anf_vec_t`、`anf_repack_t`）与操作码定义。 |
 | [`pkg/anf_rtl_types_pkg.sv`](../../hw/rtl/pkg/anf_rtl_types_pkg.sv) | 从 `anf_npu_top` 下发至各引擎的可综合打包内部命令结构体（`anf_conv_cmd_t`、`anf_vec_cmd_t`、`anf_repack_cmd_t`、`anf_dma_cmd_t`）。 |
 
@@ -70,7 +71,7 @@
 ### `frontend/` — 控制、预取与 DAE 调度器
 | 文件 | 说明 |
 | --- | --- |
-| [`frontend/npu_ctrl_csr.sv`](../../hw/rtl/frontend/npu_ctrl_csr.sv) | AXI4-Lite CSR 寄存器组（`DOORBELL`、`STATUS`、`DDR_BASE`、`COUNT`、`STREAM_OFF`、`OVERLAP`、`MAGIC`、`DDR_LIMIT`、`VERSION`、`PERF[0..7]`）。 |
+| [`frontend/npu_ctrl_csr.sv`](../../hw/rtl/frontend/npu_ctrl_csr.sv) | AXI4-Lite CSR 寄存器组（`DOORBELL`、`STATUS`、`DDR_BASE`、`COUNT`、`STREAM_OFF`、`OVERLAP`、`MAGIC` `0x1C`、`DDR_LIMIT`、`VERSION` `0x24`、`ABI_CAPS` `0x28`、`ISA_COMPAT` `0x2C`、`BUILD_GIT` `0x30`、`BUILD_META` `0x34`、`PERF[0..15]`），支持 `BUILD_GIT_HI/LO`、`BUILD_FREQ_MHZ`、`BUILD_BOARD_ID`、`BUILD_DUAL_HP`、`BUILD_USE_MMCM` 参数注入。 |
 | [`frontend/npu_ifetch_ring.sv`](../../hw/rtl/frontend/npu_ifetch_ring.sv) | 512 项 × 256-bit XPM SDPRAM 环形指令预取器，具备 4 KiB 边界截断与预寄存 AXI 突发长度（`n_q`、`len_q`）。 |
 | [`frontend/npu_dae_decode.sv`](../../hw/rtl/frontend/npu_dae_decode.sv) | 指令合法性、边界、对齐及指令流结束检查器。 |
 | [`frontend/npu_dae_sched.sv`](../../hw/rtl/frontend/npu_dae_sched.sv) | 四队列（`LD`、`ST`、`CONV`、`VEC`）依赖感知调度器，支持 `SERIAL` 与 `OVERLAP` 发射及 Bank/资源冲突检测。 |
