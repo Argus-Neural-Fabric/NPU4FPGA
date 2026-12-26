@@ -12,7 +12,7 @@ NPU4FPGA 在 [`.github/workflows/`](../../.github/workflows) 下维护两套 Git
 | --- | --- | --- |
 | `compat-and-hygiene` | `ubuntu-latest`（Python 3.11） | 运行 `scripts/check_compat.py` 与 `runtime/test_compat.py`；检查全部受跟踪 `*.sh` 为 LF 行尾；核对 `scripts/check_compat.py`、`scripts/package_compiler.py` 与 `verif/scripts/*.sh` 的 git 权限位为 `100755`；扫描全部受跟踪 Markdown 文件的相对路径链接 |
 | `core-linux-x64` | `ubuntu-latest` + Docker `quay.io/pypa/manylinux2014_x86_64` | 构建 `anf-cc` 并运行 `test_native_core`；断言最高 `GLIBC_*` 符号版本 ≤ `GLIBC_2.17` 且无动态 `libstdc++.so` 依赖 |
-| `core-linux-arm64` | `ubuntu-24.04-arm` | ARM64 原生构建并运行 `test_native_core`；断言无动态 `libstdc++.so` 依赖 |
+| `core-linux-arm64` | `ubuntu-24.04-arm` + Docker `quay.io/pypa/manylinux2014_aarch64` | 构建 `anf-cc` 并运行 `test_native_core`；断言最高 `GLIBC_*` 符号版本 ≤ `GLIBC_2.17`（确保兼容 Ubuntu 22.04 KV260/KR260 板卡）且无动态 `libstdc++.so` 依赖 |
 | `core-windows-x64` | `windows-latest` + MSYS2 UCRT64（`gcc`、`cmake`、`ninja`） | 调用 `compiler/core/scripts/build.ps1` 静态构建；用 `objdump -p` 校验仅依赖 Windows 系统 DLL；在精简 `PATH`（`C:\Windows\System32;C:\Windows`）下执行 `test_native_core.exe` |
 | `cli-go` | `ubuntu-latest`（Go 1.22） | 执行 `go test -race -v ./...`、`CGO_ENABLED=0 go vet ./...` 与 `compiler/cli/scripts/build.sh` 三平台交叉编译（上传完整 `anf-cli-dist`） |
 | `package-dry-run` | `ubuntu-latest`（Python 3.11） | 调用共用脚本 [`scripts/package_compiler.py`](../../scripts/package_compiler.py) 按 `ci-<short-sha>` 演练打包，用 `sha256sum -c` 自检 `SHA256SUMS.txt`，并上传三平台成品包 artifact `anf-compiler-ci-packages` |
