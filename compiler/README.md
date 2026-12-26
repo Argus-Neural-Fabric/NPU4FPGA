@@ -6,10 +6,10 @@ This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 
 - **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool` and `Reshape`, full-graph operator compatibility preflight with actionable modification hints, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
 - **`cli/` (`anf`)** — Pure Go (`CGO_ENABLED=0`) unified frontend providing:
-  - Scriptable CLI (`anf compile`, `inspect`, `analyze`, `verify`, `targets`)
-  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss)
-  - Offline zero-CDN embedded Web UI (`anf web`, REST + SSE progress stream + browser `.onnx`/`.npy` upload + `.zip` bundle download)
+  - Scriptable CLI (`anf compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`)
+  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss) with 5 tabs including **Software & Compat** details and manual compatibility diagnostics
   - Decoupled multi-language JSON catalogs (`locales/zh-CN.json`, `locales/en-US.json`, plus runtime `--locales-dir` override)
+  - *(Breaking change in v1.1.0: the embedded Web UI was removed; `anf web` prints a migration notice to `anf tui` and exits with code 2.)*
 
 ## 1. Technical Feasibility Evaluation (C++ vs. Go vs. Python vs. CGO)
 
@@ -58,15 +58,18 @@ Standalone package layout:
 - `anf` / `anf.exe`
 - `anf-cc` / `anf-cc.exe` (discovered automatically next to `anf`, via `--core-bin`, `ANF_CORE_BIN`, `../core/build/`, or `PATH`)
 - `locales/` (optional external JSON override directory; `zh-CN.json` and `en-US.json` are already embedded in `anf`)
+- `LICENSE`, `NOTICE`, [`THIRD_PARTY_NOTICES`](../THIRD_PARTY_NOTICES) (bundled automatically by `build.ps1` / `build.sh`)
 
 ## 3. Usage
 
 ### Unified CLI
 ```bash
+anf version                                              # Show frontend, core, and handshake versions
+anf compat --bundle bundle_dir --hw-manifest hw.json     # Analyze bundle/hardware ABI compatibility
 anf targets                                              # Inspect hardware backend & parameter schema
 anf inspect --onnx model.onnx                            # Show graph summary, shapes, opset, and compatibility report
 anf compile --onnx model.onnx --out bundle_dir --verify  # Preflight check, compile, and run built-in VM check
-anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --verify
+anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # MACs, DDR traffic, URAM/LUT peaks, 4-queue DAE latency
 anf verify --bundle bundle_dir                           # Verify physical outputs against golden
 ```
@@ -78,19 +81,12 @@ The core (`anf-cc`) also accepts repeatable `--param <id>=<value>` flags matchin
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab`: Switch between Compile, Parameters, Logs, and Analysis tabs
-- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit dynamic schema-driven parameters
-- `i`: Inspect ONNX model · `c`: Compile bundle & stream live progress · `L`: Instant live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
+- `Tab` / `Shift+Tab` (`1`–`5`): Switch between Compile, Parameters, Logs, Analysis, and Software & Compat tabs
+- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit dynamic schema-driven parameters or compatibility paths
+- `i`: Inspect ONNX model · `c`: Compile bundle & stream live progress · `a`: Run manual compatibility analysis · `L`: Instant live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
 
-### Embedded Offline Web UI (`anf web`)
-```bash
-anf web --addr 127.0.0.1:8080
-```
-Over SSH, forward the port locally and open `http://127.0.0.1:8080`:
-```bash
-ssh -L 8080:127.0.0.1:8080 user@host
-```
-The Web UI serves embedded assets with zero external CDNs and supports server-side paths, browser `.onnx`/`.npy` uploads, real-time SSE progress/logs, interactive URAM/DDR/4-queue DAE latency/opcode charts, VM verification, and `.zip` bundle download (validated to require `manifest.json`).
+> [!NOTE]
+> The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.
 
 ## 4. Multi-Language (`i18n`) & Backend Extensibility
 

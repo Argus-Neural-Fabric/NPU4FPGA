@@ -131,7 +131,8 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | Command | Usage & Purpose |
 | --- | --- |
 | `tui` *(default)* | Launch interactive SSH terminal workbench (`anf` or `anf tui --onnx m.onnx --out ./out`) |
-| `web` | Start embedded offline Web UI (`anf web --addr 127.0.0.1:8080`) |
+| `version` | Print frontend (`anf`), core (`anf-cc`), schema, and HW ABI compatibility versions (`--version` / `-v` shortcut) |
+| `compat` | Analyze compatibility across frontend, core, optional `--bundle`, and `--hw-manifest` (`--ignore-compat`, `--json`) |
 | `targets` | Print JSON target schema, memory banks, supported ops, and parameter specs |
 | `inspect` | Parse ONNX graph and print shapes, opset, parameter count, suggested pipeline, and full-graph `compatibility` report |
 | `compile` | Run preflight compatibility check, compile ONNX to a v1.0.0 bundle, analyze metrics, and optionally verify on VM |
@@ -153,6 +154,11 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | `--no-concat-fuse` | `false` | Disable detection-head Concat + 1×1 fusion |
 | `--no-wgt-cache` | `false` | Disable weight Ping/Pong residency & prefetching |
 | `--no-clear-tail` | `false` | Disable backward `clear_tail` zero-DMA pruning |
+| `--no-quant-fusion` | `false` | Disable equivalent rescale LUT fusion (M2) |
+| `--no-onchip-chain` | `false` | Disable on-chip `Add`/`Resize`/`Concat` chaining (M4) |
+| `--lut-prefetch <mode>` | `off` | Dynamic LUT prefetch mode: `off` \| `k1` \| `k2` \| `auto` (6-candidate joint search) |
+| `--param <k>=<v>` | *(none)* | Repeatable schema-driven parameter override validated against target schema |
+| `--ignore-compat` | `false` | Bypass compatibility gates (major/minor/unknown `--param`) with loud warnings |
 | `--max-halo-overhead <f>` | `0.18` | Maximum allowed MAC recomputation ratio for strip chaining (`0.0–1.0`) |
 | `--verify` | `false` | Run built-in ANF-ISA VM verification immediately after compilation |
 
@@ -206,25 +212,10 @@ anf tui --onnx model.onnx --out ./bundle_out
 
 ---
 
-## 6. Embedded Offline Web UI Guide (`anf web`)
+## 6. Web UI Removal Notice (`v1.1.0`)
 
-Start the zero-CDN embedded Web UI on localhost (or a headless Linux server):
-
-```bash
-anf web --addr 127.0.0.1:8080
-```
-
-When running on a remote Linux host or KV260 over SSH, forward the port locally and open `http://127.0.0.1:8080` in your browser:
-
-```bash
-ssh -L 8080:127.0.0.1:8080 user@host
-```
-
-Key capabilities:
-- **Dual Input Modes:** Enter a server-side `.onnx` / `.npy` path or drag-and-drop upload directly from your browser.
-- **Live Compatibility Panel:** Clicking **Inspect Model** renders green “All compatible” status or red per-node issue cards with localized reasons and actionable modification hints (updates live when switching languages).
-- **Real-Time SSE Compilation:** Streams stage progress and full diagnostics without page reloads.
-- **Interactive Analysis & Export:** Visual KPI cards, URAM/WGT/LUT bars, DDR breakdown, 4-Queue DAE queue finish cycles, fused schedule table, one-click VM verify, and `.zip` bundle download (validated to require `manifest.json`).
+> [!IMPORTANT]
+> The embedded Web UI (`anf web`) was **removed in NPU4FPGA v1.1.0** (`BREAKING CHANGE`). The UI now focuses exclusively on the responsive SSH-friendly terminal workbench (`anf tui`), including the new **Software & Compat** tab (Tab 5) for inspecting frontend/core/schema/HW ABI versions and running manual compatibility diagnostics against bundles and `.hw_manifest.json` files. Running `anf web` prints a migration message and exits with status `2`.
 
 ---
 
@@ -313,7 +304,7 @@ On KV260, `runtime/run.sh` supports `--input-mode int8_nhwc16`, `fp32_nchw`, and
 | `anf-cc not found` | Place `anf-cc` next to `anf`, set `ANF_CORE_BIN`, or pass `--core-bin <path>` |
 | `ANF_E_WP486_TRAP` | Weight value `-128` generated; WP486 dual-MAC strictly enforces `[-127, +127]` |
 | `ANF_E_ACT_OVERFLOW` / `WGT_OVERFLOW` | Strip/weight exceeds URAM bank capacity; verify `--dual-bank` is enabled (disable `--single-bank`) |
-| `ANF_E_LUT_OVERFLOW` | More than 8 distinct activation LUT pages required in one graph |
+| `ANF_E_LUT_OVERFLOW` | Legacy static 8-page limit error (superseded in v1.1.0 by dynamic Belady MIN 8-page LUT paging & reload) |
 | Garbled borders or clipped hero in TUI | Enlarge terminal to ≥ 92×28 for full ASCII hero (smaller terminals auto-collapse) |
 | `CentOS 7`: `No C++17-capable compiler` | Install `devtoolset-11-gcc-c++` (or `devtoolset-8/9/10`), then re-run `core/scripts/build.sh` |
 
