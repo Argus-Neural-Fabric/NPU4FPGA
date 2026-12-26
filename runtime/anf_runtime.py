@@ -3,10 +3,33 @@ import ctypes
 import json
 import pathlib
 import re
+import sys
 import time
+import warnings
 import xml.etree.ElementTree as ET
-import numpy as np
-from pynq import Clocks, MMIO, Overlay, allocate
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - allows pure compat checks without numpy
+    np = None
+try:
+    from pynq import Clocks, MMIO, Overlay, allocate
+except ImportError:  # pragma: no cover - allows host/CI unit tests without PYNQ
+    Clocks = MMIO = Overlay = allocate = None
+
+RUNTIME_VERSION = "1.1.0"
+HW_ABI_MIN = (1, 0, 0)
+HW_ABI_MAX = (1, 1, 999)
+ISA_MAJOR = 1
+ISA_MINOR_MIN = 0
+ISA_MINOR_MAX = 0
+CAP_BITS = {
+    "CAPS_VALID": 0,
+    "DUAL_ACT_BANK": 1,
+    "DYN_LUT_8PAGE": 2,
+    "DUAL_HP": 3,
+    "MMCM_CLK": 4,
+    "TIMING_300MHZ_ARCH": 5,
+}
 
 REG_CTRL        = 0x00  # [0]=START, [1]=CANCEL
 REG_STATUS      = 0x04
@@ -17,7 +40,11 @@ REG_STREAM_OFF   = 0x14
 REG_SCHED_MODE  = 0x18
 REG_SIGNATURE   = 0x1C
 REG_DDR_LIMIT    = 0x20
-REG_HW_VERSION  = 0x24  # v1.0: 0x0001_0000
+REG_HW_VERSION  = 0x24  # [31:16]=MAJOR, [15:8]=MINOR, [7:0]=PATCH (v1.0.0=0x00010000, v1.1.0=0x00010100)
+REG_ABI_CAPS    = 0x28  # capability bitmask (bit0=CAPS_VALID; legacy v1.0 reads 0x00000000)
+REG_ISA_COMPAT  = 0x2C  # [31:16]=ISA_MAJOR, [15:8]=ISA_MINOR, [7:0]=MIN_SW_MINOR
+REG_BUILD_GIT   = 0x30  # 32-bit Git short SHA
+REG_BUILD_META  = 0x34  # [31:16]=FREQ_MHZ, [15:8]=BOARD_ID, [1]=USE_MMCM, [0]=DUAL_HP
 
 PERF_REGS = {
     "total":        0x40,
@@ -43,6 +70,185 @@ _PINNED = []  # A hung master can still reference this memory. Never recycle it.
 
 class CmaLockedError(RuntimeError):
     """The FPGA may still own the CMA buffer and requires a system reset."""
+
+
+class CompatError(ValueError):
+    """Raised when software, bundle, hardware manifest, or CSR versions/capabilities are incompatible."""
+
+
+def _emit_compat_failure(msg: str, ignore_compat: bool):
+    if ignore_compat:
+        full = f"[COMPAT WARNING --ignore-compat] {msg}"
+        warnings.warn(full, RuntimeWarning, stacklevel=2)
+        print(full, file=sys.stderr, flush=True)
+        return
+    raise CompatError(msg)
+
+
+def parse_semver(val) -> tuple:
+    """Parse '1.0', '1.1.0', or (maj, min[, patch]) into a 3-tuple of ints."""
+    if isinstance(val, (tuple, list)):
+        if len(val) == 2:
+            return (int(val[0]), int(val[1]), 0)
+        if len(val) >= 3:
+            return (int(val[0]), int(val[1]), int(val[2]))
+    s = str(val).strip().lstrip("vV")
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", s)
+    if not m:
+        raise CompatError(f"Invalid SemVer string: {val!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def format_semver(ver: tuple) -> str:
+    v = parse_semver(ver)
+    return f"{v[0]}.{v[1]}.{v[2]}"
+
+
+def parse_isa_version(isa_str: str) -> tuple:
+    """Parse 'ANF-ISA-v1' -> (1, 0) or 'ANF-ISA-v1.2' -> (1, 2)."""
+    m = re.match(r"^ANF-ISA-v(\d+)(?:\.(\d+))?$", str(isa_str).strip())
+    if not m:
+        raise CompatError(f"Unsupported or invalid ISA identifier: {isa_str!r}")
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def decode_hw_version(reg: int) -> tuple:
+    """Decode CSR 0x24 into (major, minor, patch)."""
+    r = int(reg) & 0xFFFFFFFF
+    return ((r >> 16) & 0xFFFF, (r >> 8) & 0xFF, r & 0xFF)
+
+
+def decode_abi_caps(reg: int) -> list:
+    """Decode CSR 0x28 bitmask into capability names. Legacy v1.0 returns []."""
+    r = int(reg) & 0xFFFFFFFF
+    if not (r & (1 << CAP_BITS["CAPS_VALID"])):
+        return []
+    return [name for name, bit in CAP_BITS.items() if r & (1 << bit)]
+
+
+def decode_isa_compat(reg: int) -> tuple:
+    """Decode CSR 0x2C into (isa_major, isa_minor, min_sw_minor)."""
+    r = int(reg) & 0xFFFFFFFF
+    return ((r >> 16) & 0xFFFF, (r >> 8) & 0xFF, r & 0xFF)
+
+
+def decode_build_meta(reg: int) -> dict:
+    """Decode CSR 0x34 into structured build metadata."""
+    r = int(reg) & 0xFFFFFFFF
+    return {
+        "freq_mhz": (r >> 16) & 0xFFFF,
+        "board_id": (r >> 8) & 0xFF,
+        "use_mmcm": bool(r & 0x2),
+        "dual_hp": bool(r & 0x1),
+    }
+
+
+def check_version_range(actual, min_ver, max_ver, subject: str, ignore_compat: bool = False) -> tuple:
+    """Enforce cross-major and minor-out-of-range gates; patch diffs within (major, minor) pass."""
+    a = parse_semver(actual)
+    lo = parse_semver(min_ver)
+    hi = parse_semver(max_ver)
+    if a[0] != lo[0] or a[0] != hi[0]:
+        _emit_compat_failure(
+            f"{subject} major version mismatch: actual={format_semver(a)} "
+            f"outside allowed range [{format_semver(lo)}, {format_semver(hi)}]",
+            ignore_compat,
+        )
+        return a
+    if a[1] < lo[1] or a[1] > hi[1]:
+        _emit_compat_failure(
+            f"{subject} minor version out of range: actual={format_semver(a)} "
+            f"outside allowed range [{format_semver(lo)}, {format_semver(hi)}]",
+            ignore_compat,
+        )
+    return a
+
+
+def load_hw_manifest(bit_path) -> dict | None:
+    """Load companion <bit_stem>.hw_manifest.json next to bitstream if present."""
+    p = pathlib.Path(bit_path).with_suffix(".hw_manifest.json")
+    if not p.is_file():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def check_hw_manifest_vs_csr(hw_manifest: dict, hw_info: dict, ignore_compat: bool = False) -> None:
+    """Cross-check companion .hw_manifest.json fingerprint against live chip CSR readback."""
+    if not hw_manifest:
+        return
+    mismatches = []
+    if "hw_version" in hw_manifest:
+        m_ver = format_semver(hw_manifest["hw_version"])
+        c_ver = format_semver(hw_info["hw_version"])
+        if m_ver != c_ver:
+            mismatches.append(f"hw_version manifest={m_ver} vs CSR={c_ver}")
+    if "abi_caps_hex" in hw_manifest:
+        m_caps = int(str(hw_manifest["abi_caps_hex"]), 16)
+        c_caps = int(hw_info["abi_caps_raw"])
+        if m_caps != c_caps:
+            mismatches.append(f"abi_caps manifest=0x{m_caps:08x} vs CSR=0x{c_caps:08x}")
+    if "isa_compat_hex" in hw_manifest:
+        m_isa = int(str(hw_manifest["isa_compat_hex"]), 16)
+        c_isa = int(hw_info["isa_compat_raw"])
+        if m_isa != c_isa:
+            mismatches.append(f"isa_compat manifest=0x{m_isa:08x} vs CSR=0x{c_isa:08x}")
+    if "git_sha" in hw_manifest and hw_info.get("build_git_raw", 0) != 0:
+        m_git = str(hw_manifest["git_sha"]).lower().zfill(8)
+        c_git = f"{int(hw_info['build_git_raw']):08x}"
+        if m_git != c_git:
+            mismatches.append(f"git_sha manifest={m_git} vs CSR={c_git}")
+    if mismatches:
+        _emit_compat_failure(
+            "Hardware manifest does not match live CSR fingerprint: " + "; ".join(mismatches),
+            ignore_compat,
+        )
+
+
+def check_bundle_compat(
+    manifest: dict,
+    hw_version=None,
+    hw_caps=None,
+    isa_major: int = ISA_MAJOR,
+    isa_minor: int = ISA_MINOR_MIN,
+    ignore_compat: bool = False,
+) -> None:
+    """Validate bundle manifest layout, ISA, HW ABI range, and required capabilities."""
+    if manifest.get("layout") != "nhwc16":
+        _emit_compat_failure(
+            f"Unsupported bundle layout {manifest.get('layout')!r} (expected 'nhwc16')",
+            ignore_compat,
+        )
+    isa_str = manifest.get("isa", "")
+    try:
+        b_isa_maj, b_isa_min = parse_isa_version(isa_str)
+    except CompatError as exc:
+        _emit_compat_failure(str(exc), ignore_compat)
+        b_isa_maj, b_isa_min = None, None
+    if b_isa_maj is not None:
+        if b_isa_maj != isa_major or b_isa_min > isa_minor:
+            _emit_compat_failure(
+                f"Bundle ISA {isa_str} (v{b_isa_maj}.{b_isa_min}) incompatible with "
+                f"hardware/runtime ISA v{isa_major}.{isa_minor}",
+                ignore_compat,
+            )
+
+    min_hw = parse_semver(manifest.get("min_hw_version", "1.0.0"))
+    max_hw = parse_semver(manifest["max_hw_version"]) if "max_hw_version" in manifest else HW_ABI_MAX
+    if hw_version is not None:
+        check_version_range(hw_version, min_hw, max_hw, "Bundle->HW ABI", ignore_compat=ignore_compat)
+    else:
+        # Offline check: ensure bundle min_hw_version overlaps runtime's supported [HW_ABI_MIN, HW_ABI_MAX]
+        check_version_range(min_hw, HW_ABI_MIN, HW_ABI_MAX, "Bundle min_hw_version vs runtime", ignore_compat=ignore_compat)
+
+    req_caps = manifest.get("required_capabilities") or []
+    if req_caps and hw_caps is not None:
+        cap_set = set(hw_caps)
+        missing = [c for c in req_caps if c not in cap_set]
+        if missing:
+            _emit_compat_failure(
+                f"Hardware missing required capabilities: {missing} (present: {sorted(cap_set)})",
+                ignore_compat,
+            )
 
 
 def _sync_cma_range(buf, off: int, size: int, is_flush: bool):
@@ -166,12 +372,16 @@ def _native_shape(meta, storage):
 
 
 class ANFGraphRunner:
-    """PYNQ hardware inference runner for NPU4FPGA v1.0 KV260 bundles."""
+    """PYNQ hardware inference runner for NPU4FPGA KV260 bundles (HW ABI v1.0 - v1.1)."""
 
-    def __init__(self, bit_path: str, freq_mhz=_DEFAULT_CLOCK):
+    def __init__(self, bit_path: str, freq_mhz=_DEFAULT_CLOCK, ignore_compat: bool = False):
+        if Overlay is None or MMIO is None or Clocks is None or allocate is None:
+            raise RuntimeError("PYNQ is required to instantiate ANFGraphRunner on board")
         if _PINNED:
             raise RuntimeError("DMA still owns CMA. System reset required.")
         self.bit_path = str(bit_path)
+        self.ignore_compat = bool(ignore_compat)
+        self.hw_manifest = load_hw_manifest(self.bit_path)
         clk_info = _inspect_hwh_clocks(self.bit_path)
         self.uses_mmcm = bool(clk_info["uses_mmcm"])
 
@@ -233,10 +443,45 @@ class ANFGraphRunner:
         if sig != HW_SIGNATURE:
             raise RuntimeError(f"Hardware signature mismatch: got 0x{sig:08x}, expected 0x{HW_SIGNATURE:08x}")
 
-        ver_reg = self.mmio.read(REG_HW_VERSION)
-        if ver_reg != 0x00010000:
-            raise RuntimeError(f"Expected v1.0, got 0x{ver_reg:08x}")
-        self.hw_version = (1, 0)
+        ver_reg = int(self.mmio.read(REG_HW_VERSION))
+        self.hw_version = check_version_range(
+            decode_hw_version(ver_reg),
+            HW_ABI_MIN,
+            HW_ABI_MAX,
+            f"HW ABI CSR 0x24 (0x{ver_reg:08x}) vs runtime v{RUNTIME_VERSION}",
+            ignore_compat=self.ignore_compat,
+        )
+        caps_reg = int(self.mmio.read(REG_ABI_CAPS))
+        isa_reg = int(self.mmio.read(REG_ISA_COMPAT))
+        git_reg = int(self.mmio.read(REG_BUILD_GIT))
+        meta_reg = int(self.mmio.read(REG_BUILD_META))
+
+        self.hw_abi_caps = caps_reg
+        self.hw_capabilities = decode_abi_caps(caps_reg)
+        self.hw_isa_compat = decode_isa_compat(isa_reg) if (caps_reg & 1) else (ISA_MAJOR, ISA_MINOR_MIN, 0)
+        self.hw_build_git = f"{git_reg:08x}"
+        self.hw_build_meta = decode_build_meta(meta_reg) if (caps_reg & 1) else {}
+        self.hw_info = {
+            "runtime_version": RUNTIME_VERSION,
+            "hw_version": format_semver(self.hw_version),
+            "hw_version_hex": f"0x{ver_reg:08x}",
+            "abi_caps_raw": caps_reg,
+            "abi_caps_hex": f"0x{caps_reg:08x}",
+            "capabilities": list(self.hw_capabilities),
+            "legacy_v1_0": not bool(caps_reg & 1),
+            "isa_compat_raw": isa_reg,
+            "isa_compat_hex": f"0x{isa_reg:08x}",
+            "isa_major": self.hw_isa_compat[0],
+            "isa_minor": self.hw_isa_compat[1],
+            "isa_min_sw_minor": self.hw_isa_compat[2],
+            "build_git_raw": git_reg,
+            "git_sha": self.hw_build_git,
+            "build_meta_hex": f"0x{meta_reg:08x}",
+            "build_meta": dict(self.hw_build_meta),
+            "hw_manifest_present": self.hw_manifest is not None,
+        }
+        if self.hw_manifest is not None:
+            check_hw_manifest_vs_csr(self.hw_manifest, self.hw_info, ignore_compat=self.ignore_compat)
         self.cma_buf = self.manifest = self.bundle_dir = None
         self._locked = False
 
@@ -267,16 +512,23 @@ class ANFGraphRunner:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-    def _check_bundle_compat(self, manifest: dict):
+    def _check_bundle_compat(self, manifest: dict, ignore_compat=None):
         self._guard()
-        if (manifest.get("isa") != "ANF-ISA-v1" or manifest.get("layout") != "nhwc16"
-                or manifest.get("min_hw_version") != "1.0"):
-            raise ValueError("Expected a v1.0 ANF-ISA v1 NHWC16 model")
+        eff_ignore = self.ignore_compat if ignore_compat is None else bool(ignore_compat)
+        hw_caps = self.hw_capabilities if not self.hw_info.get("legacy_v1_0") else None
+        check_bundle_compat(
+            manifest,
+            hw_version=self.hw_version,
+            hw_caps=hw_caps,
+            isa_major=self.hw_isa_compat[0],
+            isa_minor=self.hw_isa_compat[1],
+            ignore_compat=eff_ignore,
+        )
 
-    def load_bundle(self, bundle_dir: str, cacheable: bool = False):
+    def load_bundle(self, bundle_dir: str, cacheable: bool = False, ignore_compat=None):
         bdir = pathlib.Path(bundle_dir)
         manifest = json.loads((bdir / "manifest.json").read_text())
-        self._check_bundle_compat(manifest)
+        self._check_bundle_compat(manifest, ignore_compat=ignore_compat)
         ddr_bytes = (bdir / "ddr_image.bin").read_bytes()
 
         limit = int(manifest["ddr_image_size"])
