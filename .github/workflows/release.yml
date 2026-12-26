@@ -1,0 +1,337 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag label for dry-run packaging (defaults to compat.json v<release_version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-release:
+    name: Verify Release Contract
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run compatibility checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check_compat.py
+          python3 -m unittest -v runtime/test_compat.py
+
+      - name: Validate tag matches compat.json
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          compat = json.loads(Path("compat.json").read_text(encoding="utf-8"))
+          rel_ver = compat["release_version"]
+          expected_tag = f"v{rel_ver}"
+
+          is_tag = os.environ["EVENT_NAME"] == "push" and os.environ["REF_TYPE"] == "tag"
+          if is_tag:
+              tag = os.environ["REF_NAME"]
+              if tag != expected_tag:
+                  print(
+                      f"::error::Git tag '{tag}' does not match compat.json release_version '{rel_ver}' (expected '{expected_tag}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          else:
+              tag = os.environ.get("INPUT_TAG", "").strip() or expected_tag
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={rel_ver}\n")
+              fh.write(f"is_tag={'true' if is_tag else 'false'}\n")
+          print(f"Release metadata validated: tag={tag}, version={rel_ver}, is_tag={is_tag}")
+          PY
+
+  build-core-linux-x64:
+    name: Build Core (linux-amd64, glibc 2.17)
+    runs-on: ubuntu-latest
+    needs: verify-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and verify anf-cc in manylinux2014_x86_64
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux2014_x86_64 bash -lc '
+            set -euo pipefail
+            bash compiler/core/scripts/build.sh
+            bin="compiler/core/build/anf-cc"
+            chmod 0755 "$bin"
+            if readelf -d "$bin" | grep -q "libstdc++\.so"; then
+              echo "ERROR: anf-cc dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            max_glibc="$(objdump -T "$bin" | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" | sort -Vu | tail -n 1 || true)"
+            echo "Max required GLIBC symbol: ${max_glibc:-none}"
+            if [ -n "$max_glibc" ]; then
+              highest="$(printf "%s\nGLIBC_2.17\n" "$max_glibc" | sort -V | tail -n 1)"
+              if [ "$highest" != "GLIBC_2.17" ]; then
+                echo "ERROR: $bin requires $max_glibc (> GLIBC_2.17)" >&2
+                exit 1
+              fi
+            fi
+          '
+
+      - name: Upload anf-cc-linux-amd64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-linux-amd64
+          path: compiler/core/build/anf-cc
+          retention-days: 7
+          if-no-files-found: error
+
+  build-core-linux-arm64:
+    name: Build Core (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    needs: verify-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and verify anf-cc on arm64
+        run: |
+          set -euo pipefail
+          bash compiler/core/scripts/build.sh
+          chmod 0755 compiler/core/build/anf-cc
+          if readelf -d compiler/core/build/anf-cc | grep -q "libstdc++\.so"; then
+            echo "::error::anf-cc dynamically links libstdc++.so"
+            exit 1
+          fi
+
+      - name: Upload anf-cc-linux-arm64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-linux-arm64
+          path: compiler/core/build/anf-cc
+          retention-days: 7
+          if-no-files-found: error
+
+  build-core-windows-x64:
+    name: Build Core (windows-amd64, static)
+    runs-on: windows-latest
+    needs: verify-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build, inspect DLLs, and test under minimal PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ucrtBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
+          $env:PATH = "$ucrtBin;$env:PATH"
+
+          pwsh -NoProfile -File compiler/core/scripts/build.ps1
+
+          $exe = "compiler/core/build/anf-cc.exe"
+          $testExe = (Resolve-Path "compiler/core/build/test_native_core.exe").Path
+          $dllLines = & objdump -p $exe | Select-String "DLL Name:"
+          $bad = @()
+          foreach ($m in $dllLines) {
+            if ($m.Line -match "DLL Name:\s+(\S+)") {
+              $dll = $Matches[1]
+              $allowed = $dll -match "^(KERNEL32|msvcrt|ADVAPI32|USER32|WS2_32|SHELL32|ole32|RPCRT4|ntdll|CRYPT32|bcrypt|SECHOST)\.dll$" -or
+                         $dll -match "^api-ms-win-.*\.dll$"
+              if (-not $allowed) { $bad += $dll }
+            }
+          }
+          if ($bad.Count -gt 0) {
+            throw "Unexpected non-system DLL dependencies: $($bad -join ', ')"
+          }
+
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            & $testExe
+            if ($LASTEXITCODE -ne 0) { throw "test_native_core.exe failed with exit code $LASTEXITCODE" }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+      - name: Upload anf-cc-windows-amd64
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cc-windows-amd64
+          path: compiler/core/build/anf-cc.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  build-cli:
+    name: Build Go CLI/TUI (3 platforms)
+    runs-on: ubuntu-latest
+    needs: verify-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: compiler/cli/go.sum
+
+      - name: Test and cross-build CLI
+        run: |
+          set -euo pipefail
+          (cd compiler/cli && go test -race -v ./... && CGO_ENABLED=0 go vet ./...)
+          bash compiler/cli/scripts/build.sh
+
+      - name: Upload anf-cli-dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-cli-dist
+          path: compiler/cli/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  package-and-release:
+    name: Package Archives & Publish Release
+    runs-on: ubuntu-latest
+    needs:
+      - verify-release
+      - build-core-linux-x64
+      - build-core-linux-arm64
+      - build-core-windows-x64
+      - build-cli
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: stage/artifacts
+
+      - name: Assemble archives and SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.verify-release.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          art = Path("stage/artifacts")
+          out_dir = Path("release-out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          common_files = [
+              ("en-US.json", Path("compiler/cli/locales/en-US.json")),
+              ("zh-CN.json", Path("compiler/cli/locales/zh-CN.json")),
+              ("LICENSE", Path("LICENSE")),
+              ("NOTICE", Path("NOTICE")),
+              ("THIRD_PARTY_NOTICES", Path("THIRD_PARTY_NOTICES")),
+              ("compat.json", Path("compat.json")),
+          ]
+
+          for _, src in common_files:
+              if not src.is_file():
+                  raise FileNotFoundError(f"Missing required release file: {src}")
+
+          def add_tar_file(tf: tarfile.TarFile, src: Path, arcname: str, mode: int) -> None:
+              info = tf.gettarinfo(str(src), arcname=arcname)
+              info.mode = mode
+              info.uid = 0
+              info.gid = 0
+              info.uname = ""
+              info.gname = ""
+              with src.open("rb") as fh:
+                  tf.addfile(info, fh)
+
+          for plat in ("linux-amd64", "linux-arm64"):
+              root_name = f"anf-compiler-{tag}-{plat}"
+              archive_path = out_dir / f"{root_name}.tar.gz"
+              anf_bin = art / "anf-cli-dist" / plat / "anf"
+              core_bin = art / f"anf-cc-{plat}" / "anf-cc"
+              with tarfile.open(archive_path, "w:gz") as tf:
+                  add_tar_file(tf, anf_bin, f"{root_name}/anf", 0o755)
+                  add_tar_file(tf, core_bin, f"{root_name}/anf-cc", 0o755)
+                  for name, src in common_files:
+                      add_tar_file(tf, src, f"{root_name}/{name}", 0o644)
+              print(f"Created {archive_path}")
+
+          win_root = f"anf-compiler-{tag}-windows-amd64"
+          win_zip = out_dir / f"{win_root}.zip"
+          win_anf = art / "anf-cli-dist" / "windows-amd64" / "anf.exe"
+          win_core = art / "anf-cc-windows-amd64" / "anf-cc.exe"
+          with zipfile.ZipFile(win_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write(win_anf, f"{win_root}/anf.exe")
+              zf.write(win_core, f"{win_root}/anf-cc.exe")
+              for name, src in common_files:
+                  zf.write(src, f"{win_root}/{name}")
+          print(f"Created {win_zip}")
+          PY
+
+          (
+            cd release-out
+            sha256sum anf-compiler-* > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload release archives artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anf-compiler-release-${{ needs.verify-release.outputs.tag }}
+          path: release-out/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.verify-release.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-out/* --clobber
+          else
+            gh release create "$TAG" release-out/* --title "NPU4FPGA $TAG" --generate-notes
+          fi
