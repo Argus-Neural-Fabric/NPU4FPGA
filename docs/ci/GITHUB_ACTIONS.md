@@ -6,16 +6,17 @@ NPU4FPGA uses two GitHub Actions workflows under [`.github/workflows/`](../../.g
 
 ## 1. Continuous Integration ([`ci.yml`](../../.github/workflows/ci.yml))
 
-Triggered on `push` and `pull_request` targeting `main` or `next`, as well as manual `workflow_dispatch`. Permissions are restricted to `contents: read`, and superseded runs on the same ref are canceled automatically.
+Triggered on `push` and `pull_request` targeting `main` or `next`, as well as manual `workflow_dispatch`. Permissions are restricted to `contents: read`, and superseded runs on the same ref are canceled automatically. All official actions use Node.js 24-native major versions (`actions/checkout@v7`, `actions/setup-python@v7`, `actions/setup-go@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, and `msys2/setup-msys2@v2`).
 
 | Job | Runner / Environment | What it verifies |
 | --- | --- | --- |
-| `compat-and-hygiene` | `ubuntu-latest` (Python 3.11) | `scripts/check_compat.py`, `runtime/test_compat.py`, LF endings on all tracked `*.sh`, git mode `100755` on `scripts/check_compat.py` and `verif/scripts/*.sh`, and zero broken relative Markdown links |
+| `compat-and-hygiene` | `ubuntu-latest` (Python 3.11) | `scripts/check_compat.py`, `runtime/test_compat.py`, LF endings on all tracked `*.sh`, git mode `100755` on `scripts/check_compat.py`, `scripts/package_compiler.py`, and `verif/scripts/*.sh`, and zero broken relative Markdown links |
 | `core-linux-x64` | `ubuntu-latest` + Docker `quay.io/pypa/manylinux2014_x86_64` | Builds `anf-cc` and runs `test_native_core`; asserts max required `GLIBC_*` symbol ≤ `GLIBC_2.17` and no dynamic `libstdc++.so` |
 | `core-linux-arm64` | `ubuntu-24.04-arm` | Native ARM64 build and `test_native_core`; asserts no dynamic `libstdc++.so` |
 | `core-windows-x64` | `windows-latest` + MSYS2 UCRT64 (`gcc`, `cmake`, `ninja`) | Static build via `compiler/core/scripts/build.ps1`; inspects PE imports via `objdump -p` (system DLLs only); runs `test_native_core.exe` under minimal `PATH` (`C:\Windows\System32;C:\Windows`) |
-| `cli-go` | `ubuntu-latest` (Go 1.22) | `go test -race -v ./...`, `CGO_ENABLED=0 go vet ./...`, and three-platform cross-build via `compiler/cli/scripts/build.sh` |
-| `e2e-smoke` | `ubuntu-latest` | Downloads `anf-cc` and `anf` (`linux-amd64`), runs `anf targets --core-bin ./anf-cc` (asserts `"kv260"`), and runs `anf version --core-bin ./anf-cc` when available |
+| `cli-go` | `ubuntu-latest` (Go 1.22) | `go test -race -v ./...`, `CGO_ENABLED=0 go vet ./...`, and three-platform cross-build via `compiler/cli/scripts/build.sh` (uploads full `anf-cli-dist`) |
+| `package-dry-run` | `ubuntu-latest` (Python 3.11) | Runs the shared [`scripts/package_compiler.py`](../../scripts/package_compiler.py) script with tag `ci-<short-sha>`, verifies `SHA256SUMS.txt` via `sha256sum -c`, and uploads the three ready-to-use archives as artifact `anf-compiler-ci-packages` |
+| `e2e-smoke` | Matrix: `ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest` | Downloads `anf-compiler-ci-packages`, verifies SHA-256, extracts without `chmod +x` (verifying `0755` preservation on Linux), checks all 8 bundled files, and runs sibling auto-discovery smoke (`anf targets`, `anf version`, `anf compat`, and `anf web` asserting exit code `2`). Windows runs under minimal `PATH` (`C:\Windows\System32;C:\Windows`) |
 
 ## 2. Three-Platform Release ([`release.yml`](../../.github/workflows/release.yml))
 
@@ -27,7 +28,7 @@ The `verify-release` job runs `scripts/check_compat.py` and `runtime/test_compat
 
 ### Release archives
 
-`package-and-release` assembles three self-contained archives alongside `SHA256SUMS.txt` (verified with `sha256sum -c`):
+`package-and-release` calls the shared [`scripts/package_compiler.py`](../../scripts/package_compiler.py) script (also exercised in CI by `package-dry-run`) to assemble three self-contained archives alongside `SHA256SUMS.txt` (verified with `sha256sum -c`):
 
 | Archive | Root folder |
 | --- | --- |
