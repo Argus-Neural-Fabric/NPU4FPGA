@@ -31,6 +31,12 @@ func TestExtractSubcommand(t *testing.T) {
 			wantFlags: []string{"--lang=en-US", "--core-bin", "/x", "--onnx", "a.onnx"},
 		},
 		{
+			name:      "lut-prefetch value flag before and after compile",
+			args:      []string{"--lut-prefetch", "auto", "compile", "--onnx", "a.onnx", "--no-onchip-chain"},
+			wantSub:   "compile",
+			wantFlags: []string{"--lut-prefetch", "auto", "--onnx", "a.onnx", "--no-onchip-chain"},
+		},
+		{
 			name:      "subcommand before global flag",
 			args:      []string{"targets", "--lang", "zh-CN"},
 			wantSub:   "targets",

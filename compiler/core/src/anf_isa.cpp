@@ -318,18 +318,19 @@ bool conflicts(const std::vector<Access>& a, const std::vector<Access>& b) {
     return false;
 }
 
-std::vector<RawWord> schedule(const std::vector<RawWord>& commands) {
+std::vector<RawWord> schedule_with_preds(const std::vector<ScheduleInput>& commands) {
     struct QueueEntry {
         size_t stamp;
         std::vector<Access> acc;
         std::array<size_t, 4> clock;
     };
     std::array<std::vector<QueueEntry>, 4> queues;
+    std::map<uint64_t, std::pair<int, size_t>> id_to_qpos;  // id -> (queue_idx 0..3, 1-based n)
     std::vector<RawWord> out;
     out.reserve(commands.size());
 
     for (size_t pc = 0; pc < commands.size(); ++pc) {
-        DecodedCmd d = decode(commands[pc]);
+        DecodedCmd d = decode(commands[pc].raw);
         int q = static_cast<int>(d.q_class()) - 1;
         if (q >= 0) {
             auto current = accesses(d);
@@ -359,6 +360,20 @@ std::vector<RawWord> schedule(const std::vector<RawWord>& commands) {
                     }
                 }
             }
+            for (uint64_t pred_id : commands[pc].explicit_pred_ids) {
+                if (pred_id == 0) continue;
+                auto it = id_to_qpos.find(pred_id);
+                if (it == id_to_qpos.end()) {
+                    throw CompilerError("ANF_E_SCHED_FUTURE_DEP",
+                                        "Explicit predecessor id=" + std::to_string(pred_id) +
+                                            " not yet scheduled at pc=" + std::to_string(pc));
+                }
+                int pred_q = it->second.first;
+                size_t pred_n = it->second.second;
+                if (pred_q != q) {
+                    needs.push_back({queues[pred_q][pred_n - 1].stamp, pred_q, pred_n});
+                }
+            }
             // Sort descending by (stamp, qi, n) matching Python tuple reverse sort
             std::sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
                 if (a.stamp != b.stamp) return a.stamp > b.stamp;
@@ -377,10 +392,22 @@ std::vector<RawWord> schedule(const std::vector<RawWord>& commands) {
             }
             clock[q] += 1;
             queues[q].push_back({pc, std::move(current), clock});
+            if (commands[pc].id != 0) {
+                id_to_qpos[commands[pc].id] = {q, queues[q].size()};
+            }
         }
         out.push_back(encode(d.q_class(), d.sub_op(), d.fields));
     }
     return out;
+}
+
+std::vector<RawWord> schedule(const std::vector<RawWord>& commands) {
+    std::vector<ScheduleInput> inputs;
+    inputs.reserve(commands.size());
+    for (const auto& c : commands) {
+        inputs.push_back({c, 0, {}});
+    }
+    return schedule_with_preds(inputs);
 }
 
 std::string q_class_name(uint8_t q_class) {

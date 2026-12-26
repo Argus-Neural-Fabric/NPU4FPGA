@@ -1,8 +1,13 @@
+#include "anf/analyzer.hpp"
 #include "anf/compiler.hpp"
+#include "anf/cost_model.hpp"
 #include "anf/diagnostics.hpp"
+#include "anf/dma_planner.hpp"
 #include "anf/math_quant.hpp"
+#include "anf/memory_planner.hpp"
 #include "anf/npy_npz.hpp"
 #include "anf/program_builder.hpp"
+#include "anf/quant_fusion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <tuple>
@@ -77,6 +83,7 @@ struct ConvSpec {
     std::vector<uint8_t> wgt_packed;
     int wgt_only_bytes = 0;
     int wgt_nb = 0;
+    int total_wgt_bytes = 0;
     bool single_chunk = false;
 };
 
@@ -136,7 +143,7 @@ bool chain_strip_trace(const std::vector<const ConvSpec*>& chain, int first_last
 }
 
 PlanResult plan_chain_strips(const std::vector<const ConvSpec*>& chain, int bank_size,
-                             bool cross_bank, bool stem = false) {
+                             bool cross_bank, bool stem = false, bool has_tail_add = false) {
     const auto* last = chain.back();
     int h_last = last->conv_h;
     int in0_sram_row = sram_span_bytes(1, chain[0]->in_shape[1], chain[0]->in_shape[2]);
@@ -182,6 +189,8 @@ PlanResult plan_chain_strips(const std::vector<const ConvSpec*>& chain, int bank
             int in0_b = tr[0].in_count * in0_sram_row;
             int fin_b = tr.back().out_rows * fin_sram_row;
             if (!cross_bank && (in0_b + fin_b > bank_size)) return false;
+            // For SingleBank/ModeA with TailAdd, conv output + skip reside at opposite ends of same bank
+            if (!cross_bank && has_tail_add && (2 * fin_b > bank_size)) return false;
             strips.push_back(std::move(tr));
             first += rows;
         }
@@ -281,27 +290,42 @@ PlanResult plan_chain_strips(const std::vector<const ConvSpec*>& chain, int bank
 
 double estimate_chain_cycles(const std::vector<const ConvSpec*>& chain,
                              const std::vector<std::vector<StageTrace>>& strips,
-                             bool dual_bank, bool cross_bank) {
+                             bool dual_bank, bool cross_bank,
+                             bool has_tail_add = false, bool tail_add_post_lut = false) {
     int in0_ddr_row = ddr_row_bytes(chain[0]->in_shape[1], chain[0]->in_shape[2]);
     const auto* last = chain.back();
     int fin_ddr_row = last->out_tensor.row() * last->block;
     double tot = 0.0;
     for (size_t idx = 0; idx < strips.size(); ++idx) {
         const auto& tr = strips[idx];
-        double in_cyc = (static_cast<double>(tr[0].in_count) * in0_ddr_row) / 16.0;
-        double out_cyc = (static_cast<double>(tr.back().out_rows) * fin_ddr_row) / 16.0;
+        uint64_t in_bytes = static_cast<uint64_t>(tr[0].in_count) * static_cast<uint64_t>(in0_ddr_row);
+        uint64_t out_bytes = static_cast<uint64_t>(tr.back().out_rows) * static_cast<uint64_t>(fin_ddr_row);
+        double in_cyc = static_cast<double>(estimate_dma_transfer_cycles(in_bytes));
+        double out_cyc = static_cast<double>(estimate_dma_transfer_cycles(out_bytes));
+        if (has_tail_add) {
+            // TailAdd also loads skip tensor strip from DDR before OP_G_EW_ADD
+            in_cyc += static_cast<double>(estimate_dma_transfer_cycles(out_bytes));
+        }
         double comp_cyc = 0.0;
         for (size_t k = 0; k < chain.size(); ++k) {
             const auto* sp = chain[k];
             const auto& st = tr[k];
-            int cin_b = ceil_div(sp->in_shape[2], 16);
-            int cout_b = ceil_div(sp->conv_co, 16);
-            int out_grps = st.out_rows * ceil_div(sp->conv_w, 4);
-            double s2_mult = (sp->sw == 2 && !cross_bank) ? 2.0 : 1.0;
-            comp_cyc += static_cast<double>(out_grps) * s2_mult * cin_b * cout_b * sp->kh * sp->kw;
+            uint64_t cin_b = static_cast<uint64_t>(ceil_div(sp->in_shape[2], 16));
+            uint64_t cout_b = static_cast<uint64_t>(ceil_div(sp->conv_co, 16));
+            comp_cyc += static_cast<double>(estimate_conv_op_cycles(
+                static_cast<uint64_t>(st.out_rows), static_cast<uint64_t>(sp->conv_w),
+                cin_b, cout_b, static_cast<uint64_t>(sp->kh), static_cast<uint64_t>(sp->kw),
+                static_cast<uint64_t>(sp->sw), cross_bank));
             if (sp->block > 1) {
-                comp_cyc += (static_cast<double>(st.out_rows) * fin_ddr_row) / 16.0;
+                uint64_t d2s_words = static_cast<uint64_t>(st.out_rows) *
+                                     static_cast<uint64_t>(last->out_tensor.sram_row() * last->block) / 64ULL;
+                comp_cyc += static_cast<double>(estimate_repack_op_cycles(d2s_words));
             }
+        }
+        if (has_tail_add) {
+            uint64_t add_words = static_cast<uint64_t>(tr.back().out_rows) *
+                                 static_cast<uint64_t>(last->out_tensor.sram_row()) / 64ULL;
+            comp_cyc += static_cast<double>(estimate_vec_add_cycles(add_words, false, tail_add_post_lut));
         }
         if (dual_bank && !cross_bank) {
             if (idx == 0) tot += in_cyc + comp_cyc;
@@ -314,12 +338,13 @@ double estimate_chain_cycles(const std::vector<const ConvSpec*>& chain,
     return tot;
 }
 
-void emit_rescale(ProgramBuilder& pb, const DetTensor& source, int base,
-                  int rows, int w, int c, double target) {
-    if (source.scale == target) return;
-    auto table = rescale_table(source.scale, target);
-    pb.emit_load_lut(table);
-    pb.emit_vector(isa::OP_G_ACT_LUT, base, base, rows, w, c);
+void emit_rescale(ProgramBuilder& pb, double src_scale, int base,
+                  int rows, int w, int c, double target, bool elide_identity = false) {
+    if (src_scale == target) return;
+    auto table = rescale_table(src_scale, target);
+    if (elide_identity && is_identity_lut(table)) return;
+    LutId lid = pb.register_lut(table);
+    pb.emit_vector(isa::OP_G_ACT_LUT, base, base, rows, w, c, -1, false, 0, false, false, lid);
 }
 
 FoldedConvWeights fold_conv_weights(const onnx::Node& node, const onnx::Node* bn,
@@ -427,7 +452,8 @@ FoldedConvWeights fold_conv_weights(const onnx::Node& node, const onnx::Node* bn
 
 ConvSpec prepare_conv_spec(int idx, const std::string& in_name, const std::string& out_name,
                            const DetTensor& x, int64_t addr, const FoldedConvWeights& fw,
-                           bool has_act, const std::string& act_kind, double act_alpha) {
+                           bool has_act, const std::string& act_kind, double act_alpha,
+                           int wgt_ping_usable = WGT_PING_USABLE) {
     bool relu = has_act && (act_kind == "Relu");
     auto qr = quant_conv_per_ch(x.data, x.scale, fw.w, fw.co_eff, fw.ci, fw.kh, fw.kw,
                                 fw.b, fw.sh, fw.sw, fw.pads[0], fw.pads[1], fw.pads[2], fw.pads[3],
@@ -499,7 +525,8 @@ ConvSpec prepare_conv_spec(int idx, const std::string& in_name, const std::strin
     int cout_blks = ceil_div(co, 16);
     int bytes_per_oc_blk = cin_blks * fw.kh * fw.kw * 256 + 96;
     int total_wgt_bytes = cout_blks * bytes_per_oc_blk;
-    sp.single_chunk = (total_wgt_bytes <= (WGT_PING_USABLE - 1024));
+    sp.total_wgt_bytes = total_wgt_bytes;
+    sp.single_chunk = (total_wgt_bytes <= (wgt_ping_usable - 1024));
     if (sp.single_chunk) {
         auto pw = pack_weights(sp.qw, co, x.data.c, fw.kh, fw.kw,
                                   nullptr, &sp.bias, &sp.scales);
@@ -510,20 +537,47 @@ ConvSpec prepare_conv_spec(int idx, const std::string& in_name, const std::strin
     return sp;
 }
 
+struct TailAddRuntime {
+    const DetTensor* skip_tensor = nullptr;
+    const DetTensor* out_tensor = nullptr;
+    AddScaleSpec* add_spec = nullptr;
+    double emitted_scale_conv = 1.0;
+    double emitted_scale_skip = 1.0;
+    bool opt_quant_fusion = true;
+};
+
+void emit_tail_add_onchip(ProgramBuilder& pb, const TailAddRuntime& ta,
+                          int conv_base, int skip_base, int first, int rows, int w, int c) {
+    pb.current_layer_idx = ta.add_spec->op_idx;
+    pb.load_act(ta.skip_tensor->addr + static_cast<int64_t>(first) * ta.skip_tensor->row(),
+                skip_base, rows, w, c);
+    emit_rescale(pb, ta.emitted_scale_conv, conv_base, rows, w, c,
+                 ta.add_spec->compute_scale, ta.opt_quant_fusion);
+    emit_rescale(pb, ta.emitted_scale_skip, skip_base, rows, w, c,
+                 ta.add_spec->compute_scale, ta.opt_quant_fusion);
+    LutId post_lid = ta.add_spec->use_post_lut ? pb.register_lut(ta.add_spec->post_lut) : kNoLut;
+    if (ta.add_spec->use_post_lut) ta.add_spec->post_lut_id = post_lid;
+    pb.emit_vector(isa::OP_G_EW_ADD, conv_base, conv_base, rows, w, c,
+                   skip_base, false, 0,
+                   ta.add_spec->has_relu, ta.add_spec->use_post_lut, post_lid);
+}
+
 void emit_chain_single_or_mode_a(ProgramBuilder& pb, const std::vector<const ConvSpec*>& chain,
                                   const DetTensor& x,
                                   const std::vector<std::vector<StageTrace>>& strips,
                                   const std::vector<WeightBundleItem>* wgt_items,
                                   bool needs_clean_tail, bool dual_bank, bool opt_wgt_cache,
-                                  const std::vector<WeightBundleItem>* next_wgt_items) {
+                                  const std::vector<WeightBundleItem>* next_wgt_items,
+                                  const TailAddRuntime* tail_add = nullptr) {
     const auto* last = chain.back();
+    const DetTensor& store_t = tail_add ? *tail_add->out_tensor : last->out_tensor;
     int in0_ddr_row = x.row();
     int in0_sram_row = sram_span_bytes(1, chain[0]->in_shape[1], chain[0]->in_shape[2]);
     std::vector<int> out_sram_rows(chain.size());
     for (size_t k = 0; k < chain.size(); ++k) {
         out_sram_rows[k] = sram_span_bytes(1, chain[k]->conv_w, chain[k]->conv_co);
     }
-    int fin_ddr_row = last->out_tensor.row() * last->block;
+    int fin_ddr_row = store_t.row() * last->block;
     int fin_sram_row = last->out_tensor.sram_row() * last->block;
     size_t n_stages = chain.size();
 
@@ -563,19 +617,21 @@ void emit_chain_single_or_mode_a(ProgramBuilder& pb, const std::vector<const Con
                 else conv_off = 0;
                 d2s_off = conv_off;
             }
-            if (sp->use_lut) pb.emit_load_lut(sp->lut);
+            pb.current_layer_idx = sp->idx;
+            LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
             if (use_cached_wgt) {
                 auto loc = wgt_map.at("L" + std::to_string(sp->idx));
                 pb.emit_conv_resident(bank_base + cur_off, st.in_count, sp->in_shape[1], sp->in_shape[2],
                                       bank_base + conv_off, st.out_rows, sp->conv_w, sp->conv_co,
                                       loc.w_sram, loc.b_sram, loc.nb,
                                       sp->kh, sp->kw, sp->sh, sp->sw, st.pad_top, sp->pads[1],
-                                      sp->shift, sp->relu, sp->use_lut);
+                                      sp->shift, sp->relu, sp->use_lut, -1, lid);
             } else {
                 pb.emit_conv_chunked(bank_base + cur_off, st.in_count, sp->in_shape[1], sp->in_shape[2],
                                      bank_base + conv_off, st.out_rows, sp->conv_w, sp->conv_co,
                                      sp->qw, nullptr, sp->kh, sp->kw, sp->sh, sp->sw, st.pad_top, sp->pads[1],
-                                     1, sp->shift, true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut);
+                                     1, sp->shift, true, sp->relu, -1, -1, &sp->bias, &sp->scales,
+                                     sp->use_lut, lid);
             }
             if (is_last && sp->block > 1) {
                 int oh = st.out_rows * sp->block;
@@ -594,15 +650,22 @@ void emit_chain_single_or_mode_a(ProgramBuilder& pb, const std::vector<const Con
 
     if (!dual_bank || strips.size() == 1) {
         for (size_t s_idx = 0; s_idx < strips.size(); ++s_idx) {
+            pb.current_strip_idx = static_cast<int>(s_idx);
             const auto& tr = strips[s_idx];
             ensure_weights_staged();
             pb.load_act(x.addr + static_cast<int64_t>(tr[0].in_lo) * in0_ddr_row,
                         ACT_BANK0_BASE, tr[0].in_count, x.data.w, x.data.c);
             int out_off = run_strip_stages(ACT_BANK0_BASE, false, tr);
+            if (tail_add) {
+                int out_b = tr.back().out_rows * fin_sram_row;
+                int skip_off = (out_off == 0) ? ((ACT_BANK_SIZE - out_b) & ~63) : 0;
+                emit_tail_add_onchip(pb, *tail_add, ACT_BANK0_BASE + out_off, ACT_BANK0_BASE + skip_off,
+                                     tr.back().out_first, tr.back().out_rows, last->out_shape[1], last->out_shape[2]);
+            }
             if (s_idx + 1 == strips.size() && opt_wgt_cache && next_wgt_items && !next_wgt_items->empty()) {
                 (void)pb.stage_weight_bundle(*next_wgt_items, -1, wgt_half);
             }
-            pb.store_act(last->out_tensor.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
+            pb.store_act(store_t.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
                          ACT_BANK0_BASE + out_off,
                          tr.back().out_rows * last->block, last->out_shape[1], last->out_shape[2]);
         }
@@ -625,10 +688,17 @@ void emit_chain_single_or_mode_a(ProgramBuilder& pb, const std::vector<const Con
     }
 
     for (size_t s_idx = 0; s_idx < strips.size(); ++s_idx) {
+        pb.current_strip_idx = static_cast<int>(s_idx);
         const auto& tr = strips[s_idx];
         bool can_continue = (s_idx + 1 < strips.size());
         int out_off = run_strip_stages(bank_bases[b_cur], in_top_cur, tr);
         bank_out_at_top[b_cur] = (out_off > 0) ? 1 : 0;
+        if (tail_add) {
+            int out_b = tr.back().out_rows * fin_sram_row;
+            int skip_off = (out_off == 0) ? ((ACT_BANK_SIZE - out_b) & ~63) : 0;
+            emit_tail_add_onchip(pb, *tail_add, bank_bases[b_cur] + out_off, bank_bases[b_cur] + skip_off,
+                                 tr.back().out_first, tr.back().out_rows, last->out_shape[1], last->out_shape[2]);
+        }
         bool in_top_nxt = false;
         if (can_continue) {
             int nb = 1 - b_cur;
@@ -641,7 +711,7 @@ void emit_chain_single_or_mode_a(ProgramBuilder& pb, const std::vector<const Con
         } else if (opt_wgt_cache && next_wgt_items && !next_wgt_items->empty()) {
             (void)pb.stage_weight_bundle(*next_wgt_items, -1, wgt_half);
         }
-        pb.store_act(last->out_tensor.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
+        pb.store_act(store_t.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
                      bank_bases[b_cur] + out_off,
                      tr.back().out_rows * last->block, last->out_shape[1], last->out_shape[2]);
         if (can_continue) {
@@ -667,19 +737,21 @@ void emit_stem(ProgramBuilder& pb, const std::vector<const ConvSpec*>& chain,
         for (int k = 0; k < 3; ++k) {
             const auto* sp = chain[k];
             const auto& st = tr[k];
-            if (sp->use_lut) pb.emit_load_lut(sp->lut);
+            pb.current_layer_idx = sp->idx;
+            pb.current_strip_idx = static_cast<int>(i);
+            LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
             auto loc = weights.at("L" + std::to_string(sp->idx));
             pb.emit_conv_resident(srcs[k], st.in_count, sp->in_shape[1], sp->in_shape[2],
                                   dsts[k], st.out_rows, sp->conv_w, sp->conv_co,
                                   loc.w_sram, loc.b_sram, loc.nb,
                                   sp->kh, sp->kw, sp->sh, sp->sw, st.pad_top, sp->pads[1],
-                                  sp->shift, sp->relu, sp->use_lut);
+                                  sp->shift, sp->relu, sp->use_lut, -1, lid);
         }
         const auto& y = chain.back()->out_tensor;
         pb.store_act(y.addr + static_cast<int64_t>(tr[2].out_first) * y.row(),
                      out, tr[2].out_rows, y.data.w, y.data.c);
         if (drain && i + 1 < strips.size()) {
-            pb.drain_before_conv = true;
+            pb.mark_drain_before_conv();
         }
     }
 }
@@ -688,10 +760,12 @@ void emit_chain_mode_b(ProgramBuilder& pb, const std::vector<const ConvSpec*>& c
                        const DetTensor& x, const std::vector<std::vector<StageTrace>>& strips,
                        const std::vector<WeightBundleItem>* wgt_items,
                        bool needs_clean_tail, bool opt_wgt_cache,
-                       const std::vector<WeightBundleItem>* next_wgt_items) {
+                       const std::vector<WeightBundleItem>* next_wgt_items,
+                       const TailAddRuntime* tail_add = nullptr) {
     const auto* last = chain.back();
+    const DetTensor& store_t = tail_add ? *tail_add->out_tensor : last->out_tensor;
     int in0_ddr_row = x.row();
-    int fin_ddr_row = last->out_tensor.row() * last->block;
+    int fin_ddr_row = store_t.row() * last->block;
     int bank_bases[2] = {ACT_BANK0_BASE, ACT_BANK1_BASE};
     bool use_cached_wgt = opt_wgt_cache && wgt_items && !wgt_items->empty();
     int wgt_half = 0;
@@ -711,19 +785,22 @@ void emit_chain_mode_b(ProgramBuilder& pb, const std::vector<const ConvSpec*>& c
             const auto* sp = chain[k];
             const auto& st = tr[k];
             int nxt_bank = 1 - cur_bank;
-            if (sp->use_lut) pb.emit_load_lut(sp->lut);
+            pb.current_layer_idx = sp->idx;
+            pb.current_strip_idx = static_cast<int>(s_idx);
+            LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
             if (use_cached_wgt) {
                 auto loc = wgt_map.at("L" + std::to_string(sp->idx));
                 pb.emit_conv_resident(bank_bases[cur_bank], st.in_count, sp->in_shape[1], sp->in_shape[2],
                                       bank_bases[nxt_bank], st.out_rows, sp->conv_w, sp->conv_co,
                                       loc.w_sram, loc.b_sram, loc.nb,
                                       sp->kh, sp->kw, sp->sh, sp->sw, st.pad_top, sp->pads[1],
-                                      sp->shift, sp->relu, sp->use_lut);
+                                      sp->shift, sp->relu, sp->use_lut, -1, lid);
             } else {
                 pb.emit_conv_chunked(bank_bases[cur_bank], st.in_count, sp->in_shape[1], sp->in_shape[2],
                                      bank_bases[nxt_bank], st.out_rows, sp->conv_w, sp->conv_co,
                                      sp->qw, nullptr, sp->kh, sp->kw, sp->sh, sp->sw, st.pad_top, sp->pads[1],
-                                     1, sp->shift, true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut);
+                                     1, sp->shift, true, sp->relu, -1, -1, &sp->bias, &sp->scales,
+                                     sp->use_lut, lid);
             }
             cur_bank = nxt_bank;
             if (k + 1 == chain.size() && sp->block > 1) {
@@ -736,121 +813,215 @@ void emit_chain_mode_b(ProgramBuilder& pb, const std::vector<const ConvSpec*>& c
                 cur_bank = d2s_bank;
             }
         }
+        if (tail_add) {
+            emit_tail_add_onchip(pb, *tail_add, bank_bases[cur_bank], bank_bases[1 - cur_bank],
+                                 tr.back().out_first, tr.back().out_rows, last->out_shape[1], last->out_shape[2]);
+        }
         if (s_idx + 1 == strips.size() && opt_wgt_cache && next_wgt_items && !next_wgt_items->empty()) {
             (void)pb.stage_weight_bundle(*next_wgt_items, -1, wgt_half);
         }
-        pb.store_act(last->out_tensor.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
+        pb.store_act(store_t.addr + static_cast<int64_t>(tr.back().out_first) * fin_ddr_row,
                      bank_bases[cur_bank],
                      tr.back().out_rows * last->block, last->out_shape[1], last->out_shape[2]);
     }
 }
 
 int emit_fused_concat_heads(ProgramBuilder& pb,
-                            const std::vector<const DetTensor*>& branch_tensors,
+                            const std::vector<DetOp>& ops,
+                            const std::map<std::string, DetTensor*>& tensors,
+                            const ConcatChainPlan& cplan,
                             const DetTensor& concat_tensor,
                             const std::vector<const ConvSpec*>& head_specs,
-                            bool dual_bank, bool opt_wgt_cache,
+                            bool dual_bank, bool opt_wgt_cache, bool opt_quant_fusion,
                             const std::vector<WeightBundleItem>* next_wgt_items) {
     int h = concat_tensor.data.h;
     int w = concat_tensor.data.w;
     int c_tot = concat_tensor.data.c;
     int c_sram_row = concat_tensor.sram_row();
-    int max_b_sram = 0, max_h_sram = 0, sum_h_sram = 0, stage_row = 0;
-    for (const auto* t : branch_tensors) {
-        max_b_sram = std::max(max_b_sram, t->sram_row());
-        if (t->scale != concat_tensor.scale) stage_row += t->sram_row();
-    }
+    int sy_lcm = std::max(1, cplan.sy_lcm);
+
+    auto branch_in_tensor = [&](const ConcatBranchPlan& b) -> const DetTensor* {
+        return tensors.at(b.ddr_source_name);
+    };
+    auto branch_out_c = [&](const ConcatBranchPlan& b) -> int {
+        return tensors.at(b.branch_tensor_name)->data.c;
+    };
+    auto branch_stage_bytes = [&](const ConcatBranchPlan& b, int st_rows) -> int {
+        if (b.kind == ConcatBranchSource::DirectDdr) {
+            if (b.emitted_scale == concat_tensor.scale) return 0;
+            return st_rows * tensors.at(b.branch_tensor_name)->sram_row();
+        }
+        if (b.kind == ConcatBranchSource::InlineResize) {
+            int in_r = st_rows / b.resize_sy;
+            return in_r * branch_in_tensor(b)->sram_row();
+        }
+        // InlineConv1x1
+        return st_rows * branch_in_tensor(b)->sram_row();
+    };
+    auto branch_scratch_bytes = [&](const ConcatBranchPlan& b, int st_rows) -> int {
+        if (b.kind == ConcatBranchSource::InlineResize) {
+            return (st_rows / b.resize_sy) * branch_in_tensor(b)->sram_row();
+        }
+        return st_rows * branch_in_tensor(b)->sram_row();
+    };
+
+    int max_h_sram = 0, sum_h_sram = 0;
     for (const auto* sp : head_specs) {
         int sr = sp->out_tensor.sram_row();
         max_h_sram = std::max(max_h_sram, sr);
         sum_h_sram += sr;
     }
-    int scratch_sram = std::max(max_b_sram, max_h_sram);
+
+    // Collect combined WGT bundle: all detection heads + all InlineConv1x1 branches
+    std::vector<const ConvSpec*> all_wgt_convs = head_specs;
+    for (size_t ci : cplan.inline_conv_op_idxs) {
+        all_wgt_convs.push_back(&ops[ci].conv);
+    }
 
     std::vector<WeightBundleItem> head_wgt_items;
     bool has_head_wgt = false;
-    if (opt_wgt_cache && std::all_of(head_specs.begin(), head_specs.end(),
+    if (opt_wgt_cache && std::all_of(all_wgt_convs.begin(), all_wgt_convs.end(),
                                      [](const ConvSpec* sp) { return sp->single_chunk; })) {
         int tot_wb = 0;
-        for (const auto* sp : head_specs) tot_wb += align32(static_cast<int>(sp->wgt_packed.size()));
-        if (tot_wb <= WGT_PING_USABLE) {
+        for (const auto* sp : all_wgt_convs) tot_wb += align32(static_cast<int>(sp->wgt_packed.size()));
+        if (tot_wb <= pb.wgt_half_usable(0)) {
             has_head_wgt = true;
-            for (const auto* sp : head_specs) {
+            for (const auto* sp : all_wgt_convs) {
                 head_wgt_items.push_back({"L" + std::to_string(sp->idx), sp->wgt_packed, sp->wgt_only_bytes, sp->wgt_nb});
             }
         }
     }
 
-    int step = std::min({h, ACT_BANK_SIZE / (2 * c_sram_row + stage_row),
-                         ACT_BANK_SIZE / (2 * sum_h_sram)});
-    bool all_aligned16 = std::all_of(branch_tensors.begin(), branch_tensors.end(),
-                                     [](const DetTensor* t) { return t->data.c % 16 == 0; });
+    // Find maximum valid TwoPhase strip height (multiple of sy_lcm)
+    int step = 0;
+    bool has_any_stage = false;
+    for (int cand = (h / sy_lcm) * sy_lcm; cand >= sy_lcm; cand -= sy_lcm) {
+        int stg_b = 0;
+        for (const auto& b : cplan.branches) stg_b += branch_stage_bytes(b, cand);
+        if (2 * cand * c_sram_row + stg_b <= ACT_BANK_SIZE &&
+            2 * cand * sum_h_sram <= ACT_BANK_SIZE) {
+            step = cand;
+            has_any_stage = (stg_b > 0);
+            break;
+        }
+    }
+    bool all_aligned16 = std::all_of(cplan.branches.begin(), cplan.branches.end(),
+                                     [&](const ConcatBranchPlan& b) { return branch_out_c(b) % 16 == 0; });
+
     if (step > 0 && dual_bank && has_head_wgt && all_aligned16) {
         auto weights = pb.stage_weight_bundle(head_wgt_items).second;
-        struct StoreArgs { uint64_t ddr; int sram; int rows; int ow; int oc; };
-        std::vector<isa::RawWord> delayed;
-        std::vector<StoreArgs> previous, waiting;
+        std::vector<std::vector<VirtualCommand>> delayed_heads;
+        std::vector<DelayedStoreArgs> previous, waiting;
+        VCmdId prev_strip_last_stage = kNoVCmd;
 
         int strip_i = 0;
         for (int first = 0; first < h; first += step, ++strip_i) {
+            pb.current_layer_idx = -1;
+            pb.current_strip_idx = strip_i;
             int rows = std::min(step, h - first);
             int cat = (strip_i % 2) * step * c_sram_row;
             int dst = ACT_BANK1_BASE + (strip_i % 2) * step * sum_h_sram;
             int stage = 2 * step * c_sram_row;
-            struct Pending { const DetTensor* t; int base; int offset; };
+
+            struct Pending {
+                const ConcatBranchPlan* bp;
+                int base;
+                int offset;
+                int in_rows;
+            };
             std::vector<Pending> pending;
             int offset = 0;
-            for (size_t bi = 0; bi < branch_tensors.size(); ++bi) {
-                const auto* t = branch_tensors[bi];
-                bool wait_vec = (strip_i > 0 && bi == 0 && stage_row > 0);
-                int c = t->data.c;
-                if (t->scale == concat_tensor.scale) {
-                    pb.load_act(t->addr + static_cast<int64_t>(first) * t->row(),
-                                cat, rows, w, c, c_tot, offset, wait_vec);
+            for (size_t bi = 0; bi < cplan.branches.size(); ++bi) {
+                const auto& b = cplan.branches[bi];
+                const DetTensor* src_t = branch_in_tensor(b);
+                int out_c = branch_out_c(b);
+                bool wait_stage = (strip_i > 0 && bi == 0 && has_any_stage);
+                VCmdId wait_id = wait_stage ? prev_strip_last_stage : kNoVCmd;
+
+                if (b.kind == ConcatBranchSource::DirectDdr && b.emitted_scale == concat_tensor.scale) {
+                    pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                                cat, rows, w, out_c, c_tot, offset, false, wait_id);
+                } else if (b.kind == ConcatBranchSource::DirectDdr) {
+                    pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                                stage, rows, w, out_c, 0, 0, false, wait_id);
+                    pending.push_back({&b, stage, offset, rows});
+                    stage += step * src_t->sram_row();
+                } else if (b.kind == ConcatBranchSource::InlineResize) {
+                    int in_first = first / b.resize_sy;
+                    int in_rows = rows / b.resize_sy;
+                    pb.load_act(src_t->addr + static_cast<int64_t>(in_first) * src_t->row(),
+                                stage, in_rows, src_t->data.w, src_t->data.c, 0, 0, false, wait_id);
+                    pending.push_back({&b, stage, offset, in_rows});
+                    stage += (step / b.resize_sy) * src_t->sram_row();
                 } else {
-                    pb.load_act(t->addr + static_cast<int64_t>(first) * t->row(),
-                                stage, rows, w, c, 0, 0, wait_vec);
-                    pending.push_back({t, stage, offset});
-                    stage += step * t->sram_row();
+                    // InlineConv1x1: load Conv input strip into stage
+                    pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                                stage, rows, src_t->data.w, src_t->data.c, 0, 0, false, wait_id);
+                    pending.push_back({&b, stage, offset, rows});
+                    stage += step * src_t->sram_row();
                 }
-                offset += c / 16;
+                offset += out_c / 16;
             }
-            for (size_t j = 0; j < delayed.size(); ++j) {
-                pb.commands.push_back(delayed[j]);
-                if (!previous.empty()) {
-                    const auto& st = previous[j];
-                    pb.store_act(st.ddr, st.sram, st.rows, st.ow, st.oc);
-                }
-            }
+            pb.replay_delayed_heads(delayed_heads, previous);
+            VCmdId strip_last_stage = kNoVCmd;
             for (const auto& p : pending) {
-                emit_rescale(pb, *p.t, p.base, rows, w, p.t->data.c, concat_tensor.scale);
-                pb.emit_repack(isa::OP_G_CONCAT, p.base, cat, rows, w, p.t->data.c,
-                               -1, c_tot, 0, p.offset);
+                const auto& b = *p.bp;
+                const DetTensor* src_t = branch_in_tensor(b);
+                int out_c = branch_out_c(b);
+                if (b.kind == ConcatBranchSource::DirectDdr) {
+                    emit_rescale(pb, b.emitted_scale, p.base, rows, w, out_c, concat_tensor.scale, opt_quant_fusion);
+                    strip_last_stage = pb.emit_repack(isa::OP_G_CONCAT, p.base, cat, rows, w, out_c,
+                                                      -1, c_tot, 0, p.offset);
+                } else if (b.kind == ConcatBranchSource::InlineResize) {
+                    pb.current_layer_idx = static_cast<int>(b.producer_op_idx);
+                    if (b.resize_apply_pre_lut) {
+                        LutId lid = pb.register_lut(b.resize_pre_lut);
+                        pb.emit_vector(isa::OP_G_ACT_LUT, p.base, p.base, p.in_rows, src_t->data.w, src_t->data.c,
+                                       -1, false, 0, false, false, lid);
+                    } else if (b.emitted_scale != concat_tensor.scale) {
+                        emit_rescale(pb, b.emitted_scale, p.base, p.in_rows, src_t->data.w, src_t->data.c,
+                                     concat_tensor.scale, opt_quant_fusion);
+                    }
+                    strip_last_stage = pb.emit_repack(isa::OP_G_RESIZE_NEAREST, p.base, cat,
+                                                      p.in_rows, src_t->data.w, src_t->data.c,
+                                                      -1, c_tot, 0, p.offset, b.resize_sy, b.resize_sx);
+                } else {
+                    const auto& isp = ops[b.producer_op_idx].conv;
+                    pb.current_layer_idx = isp.idx;
+                    LutId lid = isp.use_lut ? pb.register_lut(isp.lut) : kNoLut;
+                    auto loc = weights.at("L" + std::to_string(isp.idx));
+                    pb.emit_conv_resident(p.base, rows, src_t->data.w, src_t->data.c,
+                                          cat + 64 * p.offset, rows, isp.conv_w, isp.conv_co,
+                                          loc.w_sram, loc.b_sram, loc.nb,
+                                          1, 1, 1, 1, 0, 0, isp.shift, isp.relu, isp.use_lut,
+                                          c_tot / 16, lid);
+                    strip_last_stage = pb.vcommands.back().id;
+                }
             }
-            std::vector<StoreArgs> stores;
-            size_t begin = pb.commands.size();
+            if (strip_last_stage != kNoVCmd) {
+                prev_strip_last_stage = strip_last_stage;
+            }
+            std::vector<DelayedStoreArgs> stores;
+            std::vector<std::vector<VirtualCommand>> next_delayed;
+            next_delayed.reserve(head_specs.size());
             for (const auto* sp : head_specs) {
-                if (sp->use_lut) pb.emit_load_lut(sp->lut);
+                pb.current_layer_idx = sp->idx;
+                size_t h_begin = pb.vcommands.size();
+                LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
                 auto loc = weights.at("L" + std::to_string(sp->idx));
                 pb.emit_conv_resident(cat, rows, w, c_tot, dst, rows, sp->conv_w, sp->conv_co,
                                       loc.w_sram, loc.b_sram, loc.nb,
-                                      1, 1, 1, 1, 0, 0, sp->shift, sp->relu, sp->use_lut);
+                                      1, 1, 1, 1, 0, 0, sp->shift, sp->relu, sp->use_lut, -1, lid);
+                next_delayed.push_back(pb.take_vcmds_since(h_begin));
                 stores.push_back({static_cast<uint64_t>(sp->out_tensor.addr + static_cast<int64_t>(first) * sp->out_tensor.row()),
                                   dst, rows, w, sp->conv_co});
                 dst += step * sp->out_tensor.sram_row();
             }
             previous = std::move(waiting);
             waiting = std::move(stores);
-            delayed.assign(pb.commands.begin() + static_cast<ptrdiff_t>(begin), pb.commands.end());
-            pb.commands.erase(pb.commands.begin() + static_cast<ptrdiff_t>(begin), pb.commands.end());
+            delayed_heads = std::move(next_delayed);
         }
-        for (size_t j = 0; j < delayed.size(); ++j) {
-            pb.commands.push_back(delayed[j]);
-            if (!previous.empty()) {
-                const auto& st = previous[j];
-                pb.store_act(st.ddr, st.sram, st.rows, st.ow, st.oc);
-            }
-        }
+        pb.replay_delayed_heads(delayed_heads, previous);
         for (const auto& st : waiting) {
             pb.store_act(st.ddr, st.sram, st.rows, st.ow, st.oc);
         }
@@ -859,20 +1030,33 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
 
     int max_rows = 0;
     bool use_cross_bank = false;
+    auto fits_fallback = [&](int cand, bool xbank) -> bool {
+        int max_b = 0;
+        for (const auto& b : cplan.branches) max_b = std::max(max_b, branch_scratch_bytes(b, cand));
+        if (xbank) {
+            return (cand * c_sram_row <= ACT_BANK_SIZE) &&
+                   (std::max(max_b, cand * sum_h_sram) <= ACT_BANK_SIZE);
+        }
+        return (cand * c_sram_row + std::max(max_b, cand * max_h_sram) <= ACT_BANK_SIZE);
+    };
     if (dual_bank) {
-        int rows_b = std::min({h, ACT_BANK_SIZE / c_sram_row,
-                               ACT_BANK_SIZE / std::max(max_b_sram, sum_h_sram)});
-        if (rows_b >= 1) { max_rows = rows_b; use_cross_bank = true; }
-        else { max_rows = ACT_BANK_SIZE / (c_sram_row + scratch_sram); use_cross_bank = false; }
-    } else {
-        max_rows = ACT_BANK_SIZE / (c_sram_row + scratch_sram);
-        use_cross_bank = false;
+        for (int cand = (h / sy_lcm) * sy_lcm; cand >= sy_lcm; cand -= sy_lcm) {
+            if (fits_fallback(cand, true)) { max_rows = cand; use_cross_bank = true; break; }
+        }
+    }
+    if (max_rows == 0) {
+        for (int cand = (h / sy_lcm) * sy_lcm; cand >= sy_lcm; cand -= sy_lcm) {
+            if (fits_fallback(cand, false)) { max_rows = cand; use_cross_bank = false; break; }
+        }
     }
     if (max_rows < 1) throw CompilerError("ANF_E_ACT_OVERFLOW", "Cannot fit fused Concat+Heads row into ACT URAM");
 
     int wgt_half = 0;
     std::map<std::string, CachedWeightLoc> wgt_map;
-    for (int first = 0; first < h; first += max_rows) {
+    int fb_strip = 0;
+    for (int first = 0; first < h; first += max_rows, ++fb_strip) {
+        pb.current_layer_idx = -1;
+        pb.current_strip_idx = fb_strip;
         int rows = std::min(max_rows, h - first);
         bool is_last_strip = (first + rows >= h);
         if (has_head_wgt) {
@@ -883,12 +1067,52 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
         int concat_base = ACT_BANK0_BASE;
         int scratch_base = use_cross_bank ? ACT_BANK1_BASE : (ACT_BANK0_BASE + rows * c_sram_row);
         int cb_off = 0;
-        for (const auto* t : branch_tensors) {
-            pb.load_act(t->addr + static_cast<int64_t>(first) * t->row(), scratch_base, rows, w, t->data.c);
-            emit_rescale(pb, *t, scratch_base, rows, w, t->data.c, concat_tensor.scale);
-            pb.emit_repack(isa::OP_G_CONCAT, scratch_base, concat_base, rows, w, t->data.c,
-                           -1, c_tot, 0, cb_off);
-            cb_off += t->data.c / 16;
+        for (size_t bi = 0; bi < cplan.branches.size(); ++bi) {
+            const auto& b = cplan.branches[bi];
+            const DetTensor* src_t = branch_in_tensor(b);
+            int out_c = branch_out_c(b);
+            if (b.kind == ConcatBranchSource::DirectDdr) {
+                pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(), scratch_base, rows, w, out_c);
+                emit_rescale(pb, b.emitted_scale, scratch_base, rows, w, out_c, concat_tensor.scale, opt_quant_fusion);
+                pb.emit_repack(isa::OP_G_CONCAT, scratch_base, concat_base, rows, w, out_c,
+                               -1, c_tot, 0, cb_off);
+            } else if (b.kind == ConcatBranchSource::InlineResize) {
+                int in_first = first / b.resize_sy;
+                int in_rows = rows / b.resize_sy;
+                pb.current_layer_idx = static_cast<int>(b.producer_op_idx);
+                pb.load_act(src_t->addr + static_cast<int64_t>(in_first) * src_t->row(),
+                            scratch_base, in_rows, src_t->data.w, src_t->data.c);
+                if (b.resize_apply_pre_lut) {
+                    LutId lid = pb.register_lut(b.resize_pre_lut);
+                    pb.emit_vector(isa::OP_G_ACT_LUT, scratch_base, scratch_base, in_rows, src_t->data.w, src_t->data.c,
+                                   -1, false, 0, false, false, lid);
+                } else if (b.emitted_scale != concat_tensor.scale) {
+                    emit_rescale(pb, b.emitted_scale, scratch_base, in_rows, src_t->data.w, src_t->data.c,
+                                 concat_tensor.scale, opt_quant_fusion);
+                }
+                pb.emit_repack(isa::OP_G_RESIZE_NEAREST, scratch_base, concat_base,
+                               in_rows, src_t->data.w, src_t->data.c,
+                               -1, c_tot, 0, cb_off, b.resize_sy, b.resize_sx);
+            } else {
+                const auto& isp = ops[b.producer_op_idx].conv;
+                pb.current_layer_idx = isp.idx;
+                LutId lid = isp.use_lut ? pb.register_lut(isp.lut) : kNoLut;
+                pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                            scratch_base, rows, src_t->data.w, src_t->data.c);
+                if (has_head_wgt) {
+                    auto loc = wgt_map.at("L" + std::to_string(isp.idx));
+                    pb.emit_conv_resident(scratch_base, rows, src_t->data.w, src_t->data.c,
+                                          concat_base + 64 * cb_off, rows, isp.conv_w, isp.conv_co,
+                                          loc.w_sram, loc.b_sram, loc.nb, 1, 1, 1, 1, 0, 0,
+                                          isp.shift, isp.relu, isp.use_lut, c_tot / 16, lid);
+                } else {
+                    pb.emit_conv_chunked(scratch_base, rows, src_t->data.w, src_t->data.c,
+                                         concat_base + 64 * cb_off, rows, isp.conv_w, isp.conv_co,
+                                         isp.qw, nullptr, 1, 1, 1, 1, 0, 0, 1, isp.shift,
+                                         true, isp.relu, c_tot / 16, -1, &isp.bias, &isp.scales, isp.use_lut, lid);
+                }
+            }
+            cb_off += out_c / 16;
         }
         if (use_cross_bank) {
             int h_off = 0;
@@ -896,18 +1120,19 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
             std::vector<SA> stores;
             for (size_t hi = 0; hi < head_specs.size(); ++hi) {
                 const auto* sp = head_specs[hi];
-                if (sp->use_lut) pb.emit_load_lut(sp->lut);
+                pb.current_layer_idx = sp->idx;
+                LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
                 int out_sz = rows * sp->out_tensor.sram_row();
                 int dst_sram = scratch_base + h_off;
                 if (has_head_wgt) {
                     auto loc = wgt_map.at("L" + std::to_string(sp->idx));
                     pb.emit_conv_resident(concat_base, rows, w, c_tot, dst_sram, rows, sp->conv_w, sp->conv_co,
                                           loc.w_sram, loc.b_sram, loc.nb, 1, 1, 1, 1, 0, 0,
-                                          sp->shift, sp->relu, sp->use_lut);
+                                          sp->shift, sp->relu, sp->use_lut, -1, lid);
                 } else {
                     pb.emit_conv_chunked(concat_base, rows, w, c_tot, dst_sram, rows, sp->conv_w, sp->conv_co,
                                          sp->qw, nullptr, 1, 1, 1, 1, 0, 0, 1, sp->shift,
-                                         true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut);
+                                         true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut, lid);
                 }
                 if (is_last_strip && hi + 1 == head_specs.size() && opt_wgt_cache && next_wgt_items && !next_wgt_items->empty()) {
                     (void)pb.stage_weight_bundle(*next_wgt_items, -1, wgt_half);
@@ -920,16 +1145,17 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
         } else {
             for (size_t hi = 0; hi < head_specs.size(); ++hi) {
                 const auto* sp = head_specs[hi];
-                if (sp->use_lut) pb.emit_load_lut(sp->lut);
+                pb.current_layer_idx = sp->idx;
+                LutId lid = sp->use_lut ? pb.register_lut(sp->lut) : kNoLut;
                 if (has_head_wgt) {
                     auto loc = wgt_map.at("L" + std::to_string(sp->idx));
                     pb.emit_conv_resident(concat_base, rows, w, c_tot, scratch_base, rows, sp->conv_w, sp->conv_co,
                                           loc.w_sram, loc.b_sram, loc.nb, 1, 1, 1, 1, 0, 0,
-                                          sp->shift, sp->relu, sp->use_lut);
+                                          sp->shift, sp->relu, sp->use_lut, -1, lid);
                 } else {
                     pb.emit_conv_chunked(concat_base, rows, w, c_tot, scratch_base, rows, sp->conv_w, sp->conv_co,
                                          sp->qw, nullptr, 1, 1, 1, 1, 0, 0, 1, sp->shift,
-                                         true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut);
+                                         true, sp->relu, -1, -1, &sp->bias, &sp->scales, sp->use_lut, lid);
                 }
                 if (is_last_strip && hi + 1 == head_specs.size() && opt_wgt_cache && next_wgt_items && !next_wgt_items->empty()) {
                     (void)pb.stage_weight_bundle(*next_wgt_items, -1, wgt_half);
@@ -977,7 +1203,6 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         return static_cast<uint64_t>(ddr_tensor_bytes(h, w, c));
     };
 
-    ProgramBuilder pb(opts.dual_bank);
     auto [ih0, iw0, ic0] = shape_hwc(inp);
     std::vector<float> raw;
     std::string cal_mode;
@@ -1012,24 +1237,10 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     DetTensor source;
     source.data = {ih0, iw0, ic0, x0_data};
     source.scale = step0;
-    source.addr = static_cast<int64_t>(pb.alloc_act_ddr(nbytes(inp)));
+    source.addr = -1;
 
     std::map<std::string, DetTensor*> tensors;
     tensors[inp] = &source;
-
-    uint64_t out_total = 0;
-    for (const auto& name : outputs) out_total += nbytes(name);
-    uint64_t out_start = pb.alloc_act_ddr(out_total);
-    std::map<std::string, int64_t> out_addresses;
-    for (const auto& name : outputs) {
-        out_addresses[name] = static_cast<int64_t>(out_start);
-        out_start += nbytes(name);
-    }
-    auto alloc_ddr = [&](const std::string& name) -> int64_t {
-        auto it = out_addresses.find(name);
-        if (it != out_addresses.end()) return it->second;
-        return static_cast<int64_t>(pb.alloc_act_ddr(nbytes(name)));
-    };
 
     std::map<std::string, std::vector<size_t>> raw_consumers;
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -1108,7 +1319,8 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             DetOp dop;
             dop.kind = "Conv";
             dop.conv = prepare_conv_spec(static_cast<int>(ops.size()), node.inputs[0], name,
-                                         t_in, -1, fw, has_act, act_kind, act_alpha);
+                                         t_in, -1, fw, has_act, act_kind, act_alpha,
+                                         WGT_HALF_SIZE - kLutBytes);
             if (dop.conv.out_shape != shape_hwc(name)) {
                 throw CompilerError("ANF_E_SHAPE_MISMATCH", "Shape mismatch at " + name);
             }
@@ -1268,6 +1480,101 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         }
     }
 
+    // Pass 2.5 (M2): Freeze original quantization reference, plan equivalent rescale fusion
+    // (Conv / ConvTranspose unary composition, Add dual-scale compute_scale + output_scale + post-LUT,
+    // pre-Resize LUT / hoist) and identify M4 intermediate DDR bypass candidates.
+    std::vector<QuantNodeDesc> qnodes;
+    qnodes.reserve(ops.size());
+    for (size_t idx = 0; idx < ops.size(); ++idx) {
+        const auto& op = ops[idx];
+        QuantNodeDesc nd;
+        nd.idx = static_cast<int>(idx);
+        nd.kind = op.kind;
+        if (op.kind == "Conv") {
+            nd.idx = op.conv.idx;
+            nd.out_name = op.conv.out_name;
+            nd.inputs = {op.conv.in_name};
+            nd.h = op.conv.out_tensor.data.h;
+            nd.w = op.conv.out_tensor.data.w;
+            nd.c = op.conv.out_tensor.data.c;
+            nd.in_h = op.conv.in_shape[0];
+            nd.in_w = op.conv.in_shape[1];
+            nd.in_c = op.conv.in_shape[2];
+            nd.conv_block = op.conv.block;
+            nd.conv_relu = op.conv.relu;
+            nd.conv_use_lut = op.conv.use_lut;
+            nd.conv_lut = op.conv.lut;
+            nd.orig_scale = op.conv.out_tensor.scale;
+            nd.orig_pad_value = op.conv.out_tensor.pad_value;
+        } else if (op.kind == "Concat") {
+            nd.out_name = op.out_name;
+            nd.inputs = op.inputs;
+            nd.h = op.out_tensor.data.h;
+            nd.w = op.out_tensor.data.w;
+            nd.c = op.out_tensor.data.c;
+            nd.orig_scale = op.out_tensor.scale;
+            nd.orig_pad_value = op.out_tensor.pad_value;
+        } else if (op.kind == "Add") {
+            nd.out_name = op.out_name;
+            nd.inputs = {op.in0, op.in1};
+            nd.h = op.out_tensor.data.h;
+            nd.w = op.out_tensor.data.w;
+            nd.c = op.out_tensor.data.c;
+            nd.in_h = nd.h; nd.in_w = nd.w; nd.in_c = nd.c;
+            nd.orig_scale = op.out_tensor.scale;
+            nd.orig_pad_value = op.out_tensor.pad_value;
+        } else if (op.kind == "Resize") {
+            nd.out_name = op.out_name;
+            nd.inputs = {op.in0};
+            nd.h = op.out_tensor.data.h;
+            nd.w = op.out_tensor.data.w;
+            nd.c = op.out_tensor.data.c;
+            const auto& tin = *tensors.at(op.in0);
+            nd.in_h = tin.data.h; nd.in_w = tin.data.w; nd.in_c = tin.data.c;
+            nd.orig_scale = op.out_tensor.scale;
+            nd.orig_pad_value = op.out_tensor.pad_value;
+            nd.resize_sy = op.sy;
+            nd.resize_sx = op.sx;
+        } else if (op.kind == "MaxPool") {
+            nd.out_name = op.out_name;
+            nd.inputs = {op.in0};
+            nd.h = op.out_tensor.data.h;
+            nd.w = op.out_tensor.data.w;
+            nd.c = op.out_tensor.data.c;
+            const auto& tin = *tensors.at(op.in0);
+            nd.in_h = tin.data.h; nd.in_w = tin.data.w; nd.in_c = tin.data.c;
+            nd.orig_scale = op.out_tensor.scale;
+            nd.orig_pad_value = op.out_tensor.pad_value;
+        } else if (op.kind == "Split") {
+            nd.inputs = {op.in0};
+            for (const auto& so : op.split_outs) {
+                nd.split_outs.push_back({so.key, so.out_t.data.h, so.out_t.data.w, so.out_t.data.c,
+                                         so.out_t.scale, so.out_t.pad_value});
+            }
+        }
+        qnodes.push_back(std::move(nd));
+    }
+
+    std::map<std::string, double> graph_in_scales = {{inp, source.scale}};
+    std::map<std::string, int8_t> graph_in_pads = {{inp, source.pad_value}};
+    auto qf_plan = plan_quant_fusion(qnodes, graph_in_scales, graph_in_pads, output_set,
+                                     opts.opt_quant_fusion, ACT_BANK_SIZE);
+
+    // Guard: graph outputs must never alter their frozen output scale
+    for (const auto& out_k : outputs) {
+        if (qf_plan.get_emitted_scale(out_k, tensors.at(out_k)->scale) != tensors.at(out_k)->scale) {
+            throw CompilerError("ANF_E_QUANT_FUSION_OUT",
+                                "Quant fusion illegally modified graph output scale: " + out_k);
+        }
+    }
+
+    // Apply execution-only Conv/ConvTranspose LUT overrides (keeping frozen reference tensors untouched!)
+    for (const auto& kv : qf_plan.conv_overrides) {
+        auto& sp = ops[static_cast<size_t>(kv.first)].conv;
+        sp.use_lut = kv.second.use_lut;
+        sp.lut = kv.second.lut;
+    }
+
     std::map<std::string, bool> clean_tail;
     if (!opts.opt_clear_tail) {
         for (const auto& kv : tensors) clean_tail[kv.first] = true;
@@ -1286,15 +1593,244 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         }
     }
 
+    // Pass 2.8 (M4): Pre-plan on-chip InlineResize and InlineConv1x1 branches for Concat / FusedConcatHeads
+    std::map<std::string, size_t> producer_op_idx;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (ops[i].kind == "Conv") producer_op_idx[ops[i].conv.out_name] = i;
+        else if (ops[i].kind == "Split") {
+            for (const auto& so : ops[i].split_outs) producer_op_idx[so.key] = i;
+        } else {
+            producer_op_idx[ops[i].out_name] = i;
+        }
+    }
+
+    // Identify 1x1 Conv ops already claimed as heads of an upstream FusedConcatHeads
+    // (their upstream Concat output is never materialized in DDR).
+    std::set<size_t> fused_concat_head_ops;
+    if (opts.opt_concat_fuse) {
+        for (size_t c_idx = 0; c_idx < ops.size(); ++c_idx) {
+            const auto& cop = ops[c_idx];
+            if (cop.kind != "Concat" || output_set.count(cop.out_name)) continue;
+            auto cit = op_consumers.find(cop.out_name);
+            if (cit == op_consumers.end() || cit->second.empty()) continue;
+            bool all_1x1 = true;
+            for (size_t u : cit->second) {
+                const auto& uop = ops[u];
+                if (!(uop.kind == "Conv" && uop.conv.block == 1 &&
+                      uop.conv.kh == 1 && uop.conv.kw == 1 &&
+                      uop.conv.sh == 1 && uop.conv.sw == 1 &&
+                      uop.conv.pads == std::array<int, 4>{0, 0, 0, 0})) {
+                    all_1x1 = false;
+                    break;
+                }
+            }
+            if (all_1x1) {
+                for (size_t u : cit->second) fused_concat_head_ops.insert(u);
+            }
+        }
+    }
+
+    const QuantFusionPlan qf_base = qf_plan;
+
+    struct CandidateEval {
+        std::string name;
+        bool onchip_chain = false;
+        LutPrefetchMode prefetch_mode = LutPrefetchMode::Off;
+        std::unique_ptr<ProgramBuilder> pb;
+        JsonValue sched_summary;
+        JsonValue in_meta;
+        JsonValue out_metas;
+        uint64_t intermediate_saved_bytes = 0;
+    };
+
+    auto run_candidate = [&](const std::string& cand_name,
+                             bool cand_onchip_chain,
+                             LutPrefetchMode cand_pf,
+                             const EventCallback& cand_cb) -> CandidateEval {
+        auto pb_ptr = std::make_unique<ProgramBuilder>(
+            opts.dual_bank, required_staging_slots(cand_pf), cand_pf);
+        ProgramBuilder& pb = *pb_ptr;
+
+        // Reset per-candidate tensor DDR addresses & K-aware single_chunk eligibility
+        for (auto& kv : tensors) kv.second->addr = -1;
+        source.addr = static_cast<int64_t>(pb.alloc_act_ddr(nbytes(inp)));
+
+        uint64_t out_total = 0;
+        for (const auto& name : outputs) out_total += nbytes(name);
+        uint64_t out_start = pb.alloc_act_ddr(out_total);
+        std::map<std::string, int64_t> out_addresses;
+        for (const auto& name : outputs) {
+            out_addresses[name] = static_cast<int64_t>(out_start);
+            out_start += nbytes(name);
+        }
+        auto alloc_ddr = [&](const std::string& name) -> int64_t {
+            auto it = out_addresses.find(name);
+            if (it != out_addresses.end()) return it->second;
+            return static_cast<int64_t>(pb.alloc_act_ddr(nbytes(name)));
+        };
+
+        int ping_usable = pb.wgt_half_usable(0);
+        for (auto& op : ops) {
+            if (op.kind == "Conv") {
+                op.conv.single_chunk = (!op.conv.wgt_packed.empty() &&
+                                        op.conv.total_wgt_bytes <= (ping_usable - 1024));
+            }
+        }
+
+        qf_plan = qf_base;
+
+    OnChipMemoryPlan onchip_plan;
+    onchip_plan.enabled = cand_onchip_chain;
+    std::map<size_t, ConcatChainPlan> concat_chain_plans;
+    std::set<size_t> reserved_inline_ops;
+
+    for (size_t c_idx = 0; c_idx < ops.size(); ++c_idx) {
+        const auto& cop = ops[c_idx];
+        if (cop.kind != "Concat") continue;
+
+        ConcatChainPlan cplan;
+        cplan.concat_op_idx = c_idx;
+        cplan.concat_out_name = cop.out_name;
+        cplan.sy_lcm = 1;
+
+        // Check whether this Concat will become FusedConcatHeads and compute its head WGT budget
+        int head_wgt_bytes = 0;
+        bool head_wgt_ok = opts.opt_wgt_cache;
+        if (opts.opt_concat_fuse && !output_set.count(cop.out_name)) {
+            auto cit = op_consumers.find(cop.out_name);
+            if (cit != op_consumers.end() && !cit->second.empty()) {
+                bool all_1x1 = true;
+                for (size_t u : cit->second) {
+                    const auto& uop = ops[u];
+                    if (!(uop.kind == "Conv" && uop.conv.block == 1 &&
+                          uop.conv.kh == 1 && uop.conv.kw == 1 &&
+                          uop.conv.sh == 1 && uop.conv.sw == 1 &&
+                          uop.conv.pads == std::array<int, 4>{0, 0, 0, 0})) {
+                        all_1x1 = false;
+                        break;
+                    }
+                }
+                if (all_1x1 && head_wgt_ok) {
+                    for (size_t u : cit->second) {
+                        if (!ops[u].conv.single_chunk) { head_wgt_ok = false; break; }
+                        head_wgt_bytes += align32(static_cast<int>(ops[u].conv.wgt_packed.size()));
+                    }
+                }
+            }
+        }
+        int inline_wgt_bytes = 0;
+        int c_sram_row = cop.out_tensor.sram_row();
+
+        for (const auto& b_name : cop.inputs) {
+            const DetTensor* bt = tensors.at(b_name);
+            ConcatBranchPlan bp;
+            bp.kind = ConcatBranchSource::DirectDdr;
+            bp.branch_tensor_name = b_name;
+            bp.ddr_source_name = b_name;
+            bp.emitted_scale = qf_plan.get_emitted_scale(b_name, bt->scale);
+
+            if (cand_onchip_chain && !output_set.count(b_name)) {
+                auto cit = op_consumers.find(b_name);
+                auto pit = producer_op_idx.find(b_name);
+                if (cit != op_consumers.end() && cit->second.size() == 1 && cit->second[0] == c_idx &&
+                    pit != producer_op_idx.end() && !reserved_inline_ops.count(pit->second)) {
+                    size_t p_idx = pit->second;
+                    const auto& pop = ops[p_idx];
+
+                    // Pattern 2: InlineResize directly into Concat via OP_G_RESIZE_NEAREST dst_cb_off
+                    if (pop.kind == "Resize" && pop.sy >= 1 && pop.sx >= 1 &&
+                        (cop.out_tensor.data.h % pop.sy == 0) &&
+                        (cop.out_tensor.data.w % pop.sx == 0) &&
+                        (bt->data.c % 16 == 0)) {
+                        const DetTensor* src_t = tensors.at(pop.in0);
+                        int new_lcm = lcm_int(cplan.sy_lcm, pop.sy);
+                        if (new_lcm * c_sram_row + (new_lcm / pop.sy) * src_t->sram_row() <= ACT_BANK_SIZE) {
+                            bp.kind = ConcatBranchSource::InlineResize;
+                            bp.ddr_source_name = pop.in0;
+                            bp.producer_op_idx = p_idx;
+                            bp.resize_sy = pop.sy;
+                            bp.resize_sx = pop.sx;
+                            auto roit = qf_plan.resize_overrides.find(static_cast<int>(p_idx));
+                            if (roit != qf_plan.resize_overrides.end() && roit->second.apply_pre_lut) {
+                                bp.resize_apply_pre_lut = true;
+                                bp.resize_pre_lut = roit->second.lut;
+                                bp.emitted_scale = roit->second.emitted_scale;
+                            } else {
+                                bp.emitted_scale = qf_plan.get_emitted_scale(pop.in0, src_t->scale);
+                            }
+                            uint64_t saved = static_cast<uint64_t>(bt->total_bytes());
+                            bp.bytes_wr_saved = saved;
+                            bp.bytes_rd_saved = saved;
+                            cplan.sy_lcm = new_lcm;
+                            cplan.inline_resize_op_idxs.push_back(p_idx);
+                            cplan.bytes_wr_saved += saved;
+                            cplan.bytes_rd_saved += saved;
+                            reserved_inline_ops.insert(p_idx);
+                            onchip_plan.record_bypass("inline_resize_concat", b_name,
+                                                      static_cast<int>(p_idx), static_cast<int>(c_idx),
+                                                      saved, saved);
+                        }
+                    } else if (pop.kind == "Conv" && !fused_concat_head_ops.count(p_idx) &&
+                               pop.conv.block == 1 &&
+                               pop.conv.kh == 1 && pop.conv.kw == 1 &&
+                               pop.conv.sh == 1 && pop.conv.sw == 1 &&
+                               pop.conv.pads == std::array<int, 4>{0, 0, 0, 0} &&
+                               pop.conv.single_chunk &&
+                               (pop.conv.conv_co % 16 == 0) &&
+                               bp.emitted_scale == cop.out_tensor.scale) {
+                        // Pattern 3: Inline single-chunk 1x1 Conv directly into cat via dst_c_blks!
+                        // Ensure we don't break an existing multi-layer ConvChain (only inline when
+                        // Conv's input is NOT a single-consumer Conv that would strip-fuse with it).
+                        bool breaks_conv_chain = false;
+                        auto in_pit = producer_op_idx.find(pop.conv.in_name);
+                        auto in_cit = op_consumers.find(pop.conv.in_name);
+                        if (opts.opt_strip_fuse && in_pit != producer_op_idx.end() &&
+                            ops[in_pit->second].kind == "Conv" &&
+                            in_cit != op_consumers.end() && in_cit->second.size() == 1 &&
+                            !output_set.count(pop.conv.in_name)) {
+                            breaks_conv_chain = true;
+                        }
+                        const DetTensor* src_t = tensors.at(pop.conv.in_name);
+                        int w_sz = align32(static_cast<int>(pop.conv.wgt_packed.size()));
+                        bool wgt_fits = (!opts.opt_wgt_cache) ||
+                                        (head_wgt_ok && head_wgt_bytes + inline_wgt_bytes + w_sz <= pb.wgt_half_usable(0));
+                        bool sram_fits = (cplan.sy_lcm * (c_sram_row + src_t->sram_row()) <= ACT_BANK_SIZE);
+                        if (!breaks_conv_chain && wgt_fits && sram_fits) {
+                            bp.kind = ConcatBranchSource::InlineConv1x1;
+                            bp.ddr_source_name = pop.conv.in_name;
+                            bp.producer_op_idx = p_idx;
+                            uint64_t saved = static_cast<uint64_t>(bt->total_bytes());
+                            bp.bytes_wr_saved = saved;
+                            bp.bytes_rd_saved = saved;
+                            inline_wgt_bytes += w_sz;
+                            cplan.inline_conv_op_idxs.push_back(p_idx);
+                            cplan.bytes_wr_saved += saved;
+                            cplan.bytes_rd_saved += saved;
+                            reserved_inline_ops.insert(p_idx);
+                            onchip_plan.record_bypass("inline_conv1x1_concat", b_name,
+                                                      pop.conv.idx, static_cast<int>(c_idx),
+                                                      saved, saved);
+                        }
+                    }
+                }
+            }
+            cplan.branches.push_back(std::move(bp));
+        }
+        concat_chain_plans[c_idx] = std::move(cplan);
+    }
+
     // Pass 3: Execution groups
     struct ExecGroup {
         std::string gtype;  // FusedConcatHeads, ConvChain, Concat, MaxPool, Add, Resize, Split
         size_t op_idx = 0;
         std::vector<size_t> chain_idxs;
         std::vector<size_t> head_idxs;
+        bool has_tail_add = false;
+        size_t tail_add_op_idx = 0;
+        std::string tail_add_skip_name;
     };
     std::vector<ExecGroup> exec_groups;
-    std::set<size_t> consumed_ops;
+    std::set<size_t> consumed_ops = reserved_inline_ops;
 
     for (size_t idx = 0; idx < ops.size(); ++idx) {
         if (consumed_ops.count(idx)) continue;
@@ -1305,7 +1841,8 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
                 bool all_1x1 = true;
                 for (size_t u : cit->second) {
                     const auto& uop = ops[u];
-                    if (!(uop.kind == "Conv" && uop.conv.block == 1 &&
+                    if (consumed_ops.count(u) ||
+                        !(uop.kind == "Conv" && uop.conv.block == 1 &&
                           uop.conv.kh == 1 && uop.conv.kw == 1 &&
                           uop.conv.sh == 1 && uop.conv.sw == 1 &&
                           uop.conv.pads == std::array<int, 4>{0, 0, 0, 0})) {
@@ -1356,7 +1893,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
                             if (!s->single_chunk) { ok_w = false; break; }
                             tot_wb += align32(static_cast<int>(s->wgt_packed.size()));
                         }
-                        if (!ok_w || tot_wb > WGT_PING_USABLE) break;
+                        if (!ok_w || tot_wb > pb.wgt_half_usable(0)) break;
                     }
                     auto plan_a = plan_chain_strips(cand, ACT_BANK_SIZE, false);
                     auto plan_b = opts.dual_bank ? plan_chain_strips(cand, ACT_BANK_SIZE, true) : PlanResult{};
@@ -1370,7 +1907,47 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
                 }
             }
             size_t last_idx = g.chain_idxs.back();
-            ops[last_idx].conv.out_tensor.addr = alloc_ddr(ops[last_idx].conv.out_name);
+            // Pattern 1 (M4): Fuse single-consumer TailAdd onto the end of ConvChain (eliminates Conv ST + Add LD!)
+            if (cand_onchip_chain && ops[last_idx].conv.block == 1 &&
+                !output_set.count(ops[last_idx].conv.out_name)) {
+                auto cit = op_consumers.find(ops[last_idx].conv.out_name);
+                if (cit != op_consumers.end() && cit->second.size() == 1) {
+                    size_t add_idx = cit->second[0];
+                    if (!consumed_ops.count(add_idx) && ops[add_idx].kind == "Add") {
+                        const auto& add_op = ops[add_idx];
+                        bool conv_is_in0 = (add_op.in0 == ops[last_idx].conv.out_name);
+                        std::string skip_name = conv_is_in0 ? add_op.in1 : add_op.in0;
+                        // Ensure skip tensor is already materialized in DDR strictly before this chain starts
+                        bool skip_ready = (skip_name == inp);
+                        if (!skip_ready && producer_op_idx.count(skip_name)) {
+                            size_t sp_idx = producer_op_idx.at(skip_name);
+                            if (sp_idx < g.chain_idxs.front() && !reserved_inline_ops.count(sp_idx)) {
+                                skip_ready = true;
+                            }
+                        }
+                        if (skip_ready) {
+                            std::vector<const ConvSpec*> cand;
+                            for (size_t ci : g.chain_idxs) cand.push_back(&ops[ci].conv);
+                            auto pa = plan_chain_strips(cand, ACT_BANK_SIZE, false, false, true);
+                            auto pb_pl = opts.dual_bank ? plan_chain_strips(cand, ACT_BANK_SIZE, true, false, true) : PlanResult{};
+                            if (pa.valid || pb_pl.valid) {
+                                g.has_tail_add = true;
+                                g.tail_add_op_idx = add_idx;
+                                g.tail_add_skip_name = skip_name;
+                                consumed_ops.insert(add_idx);
+                                ops[add_idx].out_tensor.addr = alloc_ddr(add_op.out_name);
+                                uint64_t saved = static_cast<uint64_t>(ops[last_idx].conv.out_tensor.total_bytes());
+                                onchip_plan.record_bypass("tail_add", ops[last_idx].conv.out_name,
+                                                          ops[last_idx].conv.idx, static_cast<int>(add_idx),
+                                                          saved, saved);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!g.has_tail_add) {
+                ops[last_idx].conv.out_tensor.addr = alloc_ddr(ops[last_idx].conv.out_name);
+            }
             exec_groups.push_back(std::move(g));
             continue;
         }
@@ -1389,18 +1966,30 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     auto group_wgt_items = [&](const ExecGroup& grp) -> std::vector<WeightBundleItem> {
         std::vector<WeightBundleItem> items;
         if (!opts.opt_wgt_cache) return items;
-        const std::vector<size_t>* list = nullptr;
-        if (grp.gtype == "ConvChain") list = &grp.chain_idxs;
-        else if (grp.gtype == "FusedConcatHeads") list = &grp.head_idxs;
-        if (!list) return items;
+        std::vector<size_t> list;
+        if (grp.gtype == "ConvChain") {
+            list = grp.chain_idxs;
+        } else if (grp.gtype == "FusedConcatHeads") {
+            list = grp.head_idxs;
+            auto it = concat_chain_plans.find(grp.op_idx);
+            if (it != concat_chain_plans.end()) {
+                for (size_t ci : it->second.inline_conv_op_idxs) list.push_back(ci);
+            }
+        } else if (grp.gtype == "Concat") {
+            auto it = concat_chain_plans.find(grp.op_idx);
+            if (it != concat_chain_plans.end()) {
+                list = it->second.inline_conv_op_idxs;
+            }
+        }
+        if (list.empty()) return items;
         int tot = 0;
-        for (size_t i : *list) {
+        for (size_t i : list) {
             const auto& sp = ops[i].conv;
             if (!sp.single_chunk) return {};
             tot += align32(static_cast<int>(sp.wgt_packed.size()));
         }
-        if (tot > WGT_PING_USABLE) return {};
-        for (size_t i : *list) {
+        if (tot > pb.wgt_half_usable(0)) return {};
+        for (size_t i : list) {
             const auto& sp = ops[i].conv;
             items.push_back({"L" + std::to_string(sp.idx), sp.wgt_packed, sp.wgt_only_bytes, sp.wgt_nb});
         }
@@ -1408,7 +1997,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     };
 
     // Pass 4: Emit instructions
-    emit_progress(on_event, "schedule", 68, "log.stage.schedule");
+    emit_progress(cand_cb, "schedule", 68, "log.stage.schedule");
     JsonValue sched_summary = JsonValue::array();
 
     for (size_t gi = 0; gi < exec_groups.size(); ++gi) {
@@ -1428,8 +2017,23 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             const auto* w_ptr = w_items.empty() ? nullptr : &w_items;
             bool need_tail = clean_tail[chain.back()->out_name];
 
-            auto plan_a = plan_chain_strips(chain, ACT_BANK_SIZE, false);
-            auto plan_b = opts.dual_bank ? plan_chain_strips(chain, ACT_BANK_SIZE, true) : PlanResult{};
+            TailAddRuntime ta_rt;
+            const TailAddRuntime* ta_ptr = nullptr;
+            if (grp.has_tail_add) {
+                const auto& add_op = ops[grp.tail_add_op_idx];
+                auto& asp = qf_plan.add_specs.at(static_cast<int>(grp.tail_add_op_idx));
+                bool conv_is_in0 = (add_op.in0 == chain.back()->out_name);
+                ta_rt.skip_tensor = tensors.at(grp.tail_add_skip_name);
+                ta_rt.out_tensor = &add_op.out_tensor;
+                ta_rt.add_spec = &asp;
+                ta_rt.emitted_scale_conv = conv_is_in0 ? asp.emitted_scale_a : asp.emitted_scale_b;
+                ta_rt.emitted_scale_skip = conv_is_in0 ? asp.emitted_scale_b : asp.emitted_scale_a;
+                ta_rt.opt_quant_fusion = opts.opt_quant_fusion;
+                ta_ptr = &ta_rt;
+            }
+
+            auto plan_a = plan_chain_strips(chain, ACT_BANK_SIZE, false, false, grp.has_tail_add);
+            auto plan_b = opts.dual_bank ? plan_chain_strips(chain, ACT_BANK_SIZE, true, false, grp.has_tail_add) : PlanResult{};
             if (plan_a.valid && chain.size() > 1 && plan_a.halo_overhead > opts.max_halo_overhead && plan_b.valid) {
                 plan_a.valid = false;
             }
@@ -1437,14 +2041,15 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             if (opts.dual_bank) {
                 if (!plan_a.valid && plan_b.valid) use_mode_b = true;
                 else if (plan_a.valid && plan_b.valid) {
-                    double ca = estimate_chain_cycles(chain, plan_a.strips, true, false);
-                    double cb = estimate_chain_cycles(chain, plan_b.strips, true, true);
+                    bool ta_lut = (ta_ptr != nullptr && ta_ptr->add_spec->use_post_lut);
+                    double ca = estimate_chain_cycles(chain, plan_a.strips, true, false, grp.has_tail_add, ta_lut);
+                    double cb = estimate_chain_cycles(chain, plan_b.strips, true, true, grp.has_tail_add, ta_lut);
                     use_mode_b = (cb < ca);
                 }
             }
 
             PlanResult stem;
-            if (opts.dual_bank && opts.opt_wgt_cache && !w_items.empty() &&
+            if (!grp.has_tail_add && opts.dual_bank && opts.opt_wgt_cache && !w_items.empty() &&
                 chain.size() == 3 &&
                 chain[0]->idx == 0 && chain[1]->idx == 1 && chain[2]->idx == 2 &&
                 chain[0]->sw == 1 && chain[1]->sw == 2 && chain[2]->sw == 1 &&
@@ -1460,25 +2065,29 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
                 sched_mode = stem.drain ? "Drain-ST" : "Overlap-ST";
                 r_step = stem.r_step; n_strips = static_cast<int>(stem.strips.size()); halo_ov = stem.halo_overhead;
             } else if (use_mode_b) {
-                emit_chain_mode_b(pb, chain, x_in, plan_b.strips, w_ptr, need_tail, opts.opt_wgt_cache, nxt_ptr);
-                sched_mode = "ModeB_CrossBank_TDP";
+                emit_chain_mode_b(pb, chain, x_in, plan_b.strips, w_ptr, need_tail, opts.opt_wgt_cache, nxt_ptr, ta_ptr);
+                sched_mode = grp.has_tail_add ? "ModeB_CrossBank_TailAdd" : "ModeB_CrossBank_TDP";
                 r_step = plan_b.r_step; n_strips = static_cast<int>(plan_b.strips.size()); halo_ov = plan_b.halo_overhead;
             } else {
                 if (!plan_a.valid) {
                     throw CompilerError("ANF_E_ACT_OVERFLOW", "Cannot fit chain ending at " + chain.back()->out_name);
                 }
                 emit_chain_single_or_mode_a(pb, chain, x_in, plan_a.strips, w_ptr, need_tail,
-                                            opts.dual_bank, opts.opt_wgt_cache, nxt_ptr);
-                sched_mode = (opts.dual_bank && plan_a.strips.size() > 1) ? "ModeA_PingPong" : "SingleBank";
+                                            opts.dual_bank, opts.opt_wgt_cache, nxt_ptr, ta_ptr);
+                if (grp.has_tail_add) {
+                    sched_mode = (opts.dual_bank && plan_a.strips.size() > 1) ? "ModeA_PingPong_TailAdd" : "SingleBank_TailAdd";
+                } else {
+                    sched_mode = (opts.dual_bank && plan_a.strips.size() > 1) ? "ModeA_PingPong" : "SingleBank";
+                }
                 r_step = plan_a.r_step; n_strips = static_cast<int>(plan_a.strips.size()); halo_ov = plan_a.halo_overhead;
             }
 
             JsonValue entry = JsonValue::object();
-            entry.set("type", "ConvChain");
+            entry.set("type", grp.has_tail_add ? "ConvChain_TailAdd" : "ConvChain");
             JsonValue lay = JsonValue::array();
             for (const auto* s : chain) lay.push_back(s->idx);
             entry.set("layers", lay);
-            entry.set("out", chain.back()->out_name);
+            entry.set("out", grp.has_tail_add ? ops[grp.tail_add_op_idx].out_name : chain.back()->out_name);
             entry.set("mode", sched_mode);
             entry.set("strips", n_strips);
             entry.set("r_step", r_step);
@@ -1486,12 +2095,11 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             sched_summary.push_back(entry);
         } else if (grp.gtype == "FusedConcatHeads") {
             const auto& op = ops[grp.op_idx];
-            std::vector<const DetTensor*> b_tensors;
-            for (const auto& k : op.inputs) b_tensors.push_back(tensors.at(k));
+            const auto& cplan = concat_chain_plans.at(grp.op_idx);
             std::vector<const ConvSpec*> heads;
             for (size_t hi : grp.head_idxs) heads.push_back(&ops[hi].conv);
-            int step = emit_fused_concat_heads(pb, b_tensors, op.out_tensor, heads,
-                                               opts.dual_bank, opts.opt_wgt_cache, nxt_ptr);
+            int step = emit_fused_concat_heads(pb, ops, tensors, cplan, op.out_tensor, heads,
+                                               opts.dual_bank, opts.opt_wgt_cache, opts.opt_quant_fusion, nxt_ptr);
             JsonValue entry = JsonValue::object();
             entry.set("type", "FusedConcatHeads");
             JsonValue hnames = JsonValue::array();
@@ -1499,32 +2107,97 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             entry.set("out", hnames);
             entry.set("mode", step ? "TwoPhase" : (opts.dual_bank ? "DualBank" : "SingleBank"));
             entry.set("r_step", step);
+            entry.set("inline_resizes", cplan.inline_resize_op_idxs.size());
+            entry.set("inline_convs", cplan.inline_conv_op_idxs.size());
             sched_summary.push_back(entry);
         } else if (grp.gtype == "Concat") {
             const auto& op = ops[grp.op_idx];
-            std::vector<const DetTensor*> xs;
-            int max_r = 0;
-            for (const auto& k : op.inputs) {
-                const auto* t = tensors.at(k);
-                xs.push_back(t);
-                max_r = std::max(max_r, t->sram_row());
-            }
+            const auto& cplan = concat_chain_plans.at(grp.op_idx);
             const auto& out_t = op.out_tensor;
             int ch = out_t.data.h, cw = out_t.data.w, cc = out_t.data.c;
             bool need_tail = clean_tail[op.out_name];
-            int rows_step = ACT_BANK_SIZE / (out_t.sram_row() + max_r);
-            for (int first = 0; first < ch; first += rows_step) {
+            int sy_lcm = std::max(1, cplan.sy_lcm);
+
+            auto w_items = group_wgt_items(grp);
+            bool has_inline_wgt = opts.opt_wgt_cache && !w_items.empty();
+            std::map<std::string, CachedWeightLoc> wgt_map;
+
+            int rows_step = 0;
+            for (int cand = (ch / sy_lcm) * sy_lcm; cand >= sy_lcm; cand -= sy_lcm) {
+                int max_b = 0;
+                for (const auto& b : cplan.branches) {
+                    const DetTensor* src_t = tensors.at(b.ddr_source_name);
+                    int sb = (b.kind == ConcatBranchSource::InlineResize)
+                                 ? ((cand / b.resize_sy) * src_t->sram_row())
+                                 : (cand * src_t->sram_row());
+                    max_b = std::max(max_b, sb);
+                }
+                if (cand * out_t.sram_row() + max_b <= ACT_BANK_SIZE) {
+                    rows_step = cand;
+                    break;
+                }
+            }
+            if (rows_step < 1) throw CompilerError("ANF_E_ACT_OVERFLOW", "Cannot fit Concat strip into ACT URAM");
+
+            int c_strip = 0;
+            for (int first = 0; first < ch; first += rows_step, ++c_strip) {
+                pb.current_layer_idx = static_cast<int>(grp.op_idx);
+                pb.current_strip_idx = c_strip;
                 int rows = std::min(rows_step, ch - first);
+                if (has_inline_wgt) {
+                    wgt_map = pb.stage_weight_bundle(w_items).second;
+                }
                 int cb_off = 0;
                 int out_sram_sz = rows * out_t.sram_row();
                 if (need_tail) pb.clear_tail(ACT_BANK0_BASE, rows, cw, cc);
-                for (const auto* t : xs) {
-                    pb.load_act(t->addr + static_cast<int64_t>(first) * t->row(),
-                                ACT_BANK0_BASE + out_sram_sz, rows, cw, t->data.c);
-                    emit_rescale(pb, *t, ACT_BANK0_BASE + out_sram_sz, rows, cw, t->data.c, out_t.scale);
-                    pb.emit_repack(isa::OP_G_CONCAT, ACT_BANK0_BASE + out_sram_sz, ACT_BANK0_BASE,
-                                   rows, cw, t->data.c, -1, cc, 0, cb_off);
-                    cb_off += t->data.c / 16;
+                for (const auto& b : cplan.branches) {
+                    const DetTensor* src_t = tensors.at(b.ddr_source_name);
+                    int out_c = tensors.at(b.branch_tensor_name)->data.c;
+                    if (b.kind == ConcatBranchSource::DirectDdr) {
+                        pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                                    ACT_BANK0_BASE + out_sram_sz, rows, cw, out_c);
+                        emit_rescale(pb, b.emitted_scale, ACT_BANK0_BASE + out_sram_sz, rows, cw, out_c,
+                                     out_t.scale, opts.opt_quant_fusion);
+                        pb.emit_repack(isa::OP_G_CONCAT, ACT_BANK0_BASE + out_sram_sz, ACT_BANK0_BASE,
+                                       rows, cw, out_c, -1, cc, 0, cb_off);
+                    } else if (b.kind == ConcatBranchSource::InlineResize) {
+                        int in_first = first / b.resize_sy;
+                        int in_rows = rows / b.resize_sy;
+                        pb.current_layer_idx = static_cast<int>(b.producer_op_idx);
+                        pb.load_act(src_t->addr + static_cast<int64_t>(in_first) * src_t->row(),
+                                    ACT_BANK0_BASE + out_sram_sz, in_rows, src_t->data.w, src_t->data.c);
+                        if (b.resize_apply_pre_lut) {
+                            LutId lid = pb.register_lut(b.resize_pre_lut);
+                            pb.emit_vector(isa::OP_G_ACT_LUT, ACT_BANK0_BASE + out_sram_sz,
+                                           ACT_BANK0_BASE + out_sram_sz, in_rows, src_t->data.w, src_t->data.c,
+                                           -1, false, 0, false, false, lid);
+                        } else if (b.emitted_scale != out_t.scale) {
+                            emit_rescale(pb, b.emitted_scale, ACT_BANK0_BASE + out_sram_sz,
+                                         in_rows, src_t->data.w, src_t->data.c, out_t.scale, opts.opt_quant_fusion);
+                        }
+                        pb.emit_repack(isa::OP_G_RESIZE_NEAREST, ACT_BANK0_BASE + out_sram_sz, ACT_BANK0_BASE,
+                                       in_rows, src_t->data.w, src_t->data.c,
+                                       -1, cc, 0, cb_off, b.resize_sy, b.resize_sx);
+                    } else {
+                        const auto& isp = ops[b.producer_op_idx].conv;
+                        pb.current_layer_idx = isp.idx;
+                        LutId lid = isp.use_lut ? pb.register_lut(isp.lut) : kNoLut;
+                        pb.load_act(src_t->addr + static_cast<int64_t>(first) * src_t->row(),
+                                    ACT_BANK0_BASE + out_sram_sz, rows, src_t->data.w, src_t->data.c);
+                        if (has_inline_wgt) {
+                            auto loc = wgt_map.at("L" + std::to_string(isp.idx));
+                            pb.emit_conv_resident(ACT_BANK0_BASE + out_sram_sz, rows, src_t->data.w, src_t->data.c,
+                                                  ACT_BANK0_BASE + 64 * cb_off, rows, isp.conv_w, isp.conv_co,
+                                                  loc.w_sram, loc.b_sram, loc.nb, 1, 1, 1, 1, 0, 0,
+                                                  isp.shift, isp.relu, isp.use_lut, cc / 16, lid);
+                        } else {
+                            pb.emit_conv_chunked(ACT_BANK0_BASE + out_sram_sz, rows, src_t->data.w, src_t->data.c,
+                                                 ACT_BANK0_BASE + 64 * cb_off, rows, isp.conv_w, isp.conv_co,
+                                                 isp.qw, nullptr, 1, 1, 1, 1, 0, 0, 1, isp.shift,
+                                                 true, isp.relu, cc / 16, -1, &isp.bias, &isp.scales, isp.use_lut, lid);
+                        }
+                    }
+                    cb_off += out_c / 16;
                 }
                 pb.store_act(out_t.addr + static_cast<int64_t>(first) * out_t.row(), ACT_BANK0_BASE, rows, cw, cc);
             }
@@ -1563,20 +2236,35 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             int sx = is_add ? 1 : op.sx;
             int row_cost = t_in.sram_row() + out_t.sram_row() * sy + (is_add ? t_in.sram_row() : 0);
             int rows_step = ACT_BANK_SIZE / row_cost;
-            for (int first = 0; first < ih; first += rows_step) {
+            int a_strip = 0;
+            for (int first = 0; first < ih; first += rows_step, ++a_strip) {
+                pb.current_layer_idx = grp.op_idx;
+                pb.current_strip_idx = a_strip;
                 int rows = std::min(rows_step, ih - first);
                 int in_span = rows * t_in.sram_row();
                 pb.load_act(t_in.addr + static_cast<int64_t>(first) * t_in.row(), ACT_BANK0_BASE, rows, iw, ic);
                 int dst = ACT_BANK0_BASE + in_span;
                 if (is_add) {
+                    auto& asp = qf_plan.add_specs.at(static_cast<int>(grp.op_idx));
                     pb.load_act(t_y->addr + static_cast<int64_t>(first) * t_y->row(),
                                 ACT_BANK0_BASE + in_span, rows, iw, ic);
-                    emit_rescale(pb, t_in, ACT_BANK0_BASE, rows, iw, ic, out_t.scale);
-                    emit_rescale(pb, *t_y, ACT_BANK0_BASE + in_span, rows, iw, ic, out_t.scale);
+                    emit_rescale(pb, asp.emitted_scale_a, ACT_BANK0_BASE, rows, iw, ic,
+                                 asp.compute_scale, opts.opt_quant_fusion);
+                    emit_rescale(pb, asp.emitted_scale_b, ACT_BANK0_BASE + in_span, rows, iw, ic,
+                                 asp.compute_scale, opts.opt_quant_fusion);
                     dst = ACT_BANK0_BASE + 2 * in_span;
+                    LutId post_lid = asp.use_post_lut ? pb.register_lut(asp.post_lut) : kNoLut;
+                    if (asp.use_post_lut) asp.post_lut_id = post_lid;
                     pb.emit_vector(isa::OP_G_EW_ADD, ACT_BANK0_BASE, dst, rows, iw, ic,
-                                   ACT_BANK0_BASE + in_span);
+                                   ACT_BANK0_BASE + in_span, false, 0,
+                                   asp.has_relu, asp.use_post_lut, post_lid);
                 } else {
+                    auto rit = qf_plan.resize_overrides.find(static_cast<int>(grp.op_idx));
+                    if (rit != qf_plan.resize_overrides.end() && rit->second.apply_pre_lut) {
+                        LutId pre_lid = pb.register_lut(rit->second.lut);
+                        pb.emit_vector(isa::OP_G_ACT_LUT, ACT_BANK0_BASE, ACT_BANK0_BASE, rows, iw, ic,
+                                       -1, false, 0, false, false, pre_lid);
+                    }
                     pb.emit_repack(isa::OP_G_RESIZE_NEAREST, ACT_BANK0_BASE, dst, rows, iw, ic,
                                    -1, -1, 0, 0, sy, sx);
                 }
@@ -1604,17 +2292,45 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         }
     }
 
-    emit_progress(on_event, "emit", 86, "log.stage.emit");
-    JsonValue out_metas = JsonValue::array();
+        // Populate M2 + M4 schedule_report fields after post_lut_id registration completes
+        pb.rescale_words_removed = qf_plan.rescale_words_removed;
+        pb.intermediate_rd_saved_bytes = onchip_plan.intermediate_rd_saved_bytes;
+        pb.intermediate_wr_saved_bytes = onchip_plan.intermediate_wr_saved_bytes;
+        pb.add_scales_report = qf_plan.add_scales_to_json();
+        pb.quant_fusion_report = qf_plan.fusion_summary_to_json();
+        pb.onchip_chain_report = onchip_plan.to_json();
+        pb.ddr_bypass_report = qf_plan.ddr_bypass_to_json();
+        pb.ddr_bypass_total_roundtrip_bytes = qf_plan.ddr_bypass_total_roundtrip_bytes;
+
+        // Finalize, verify, and run full 4-queue RTL-calibrated cycle simulation in memory
+        (void)pb.finalize_in_memory(32);
+
+        JsonValue cand_out_metas = JsonValue::array();
+        for (const auto& k : outputs) {
+            cand_out_metas.push_back(tensors.at(k)->meta(k));
+        }
+
+        CandidateEval ev;
+        ev.name = cand_name;
+        ev.onchip_chain = cand_onchip_chain;
+        ev.prefetch_mode = cand_pf;
+        ev.pb = std::move(pb_ptr);
+        ev.sched_summary = std::move(sched_summary);
+        ev.in_meta = source.meta(inp);
+        ev.out_metas = std::move(cand_out_metas);
+        ev.intermediate_saved_bytes = onchip_plan.intermediate_rd_saved_bytes +
+                                      onchip_plan.intermediate_wr_saved_bytes;
+        return ev;
+    };
+
+    // Prepare frozen golden and sample buffers once (invariant across all schedule candidates)
     std::vector<int8_t> gold;
     std::vector<NpzEntry> head_entries;
     for (const auto& k : outputs) {
         const auto& t = *tensors.at(k);
-        out_metas.push_back(t.meta(k));
         auto phys = pad_nhwc_c16(t.data, t.pad_value);
         gold.insert(gold.end(), phys.begin(), phys.end());
 
-        // Transpose [H, W, C] -> [1, C, H, W] for golden_heads.npz
         std::vector<uint8_t> nchw(t.data.data.size());
         for (int c = 0; c < t.data.c; ++c) {
             for (int y = 0; y < t.data.h; ++y) {
@@ -1626,24 +2342,152 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         }
         head_entries.push_back({k, "|i1", {1, t.data.c, t.data.h, t.data.w}, std::move(nchw)});
     }
-
     auto x0_p16 = pad_nhwc_c16(source.data, 0);
+
+    CandidateEval winner;
+    JsonValue joint_search_j = JsonValue::object();
+    JsonValue lut_auto_j = JsonValue::object();
+
+    if (opts.opt_lut_prefetch != "auto") {
+        auto mode = parse_lut_prefetch_mode(opts.opt_lut_prefetch);
+        std::string cname = std::string(opts.opt_onchip_chain ? "onchip_" : "baseline_") +
+                            lut_prefetch_mode_name(mode);
+        winner = run_candidate(cname, opts.opt_onchip_chain, mode, on_event);
+    } else {
+        // M3/M4 Joint Candidate Search in memory (single ONNX parse & quantization pass):
+        // Evaluates validated (onchip_chain x lut_prefetch) candidates with full 4-queue DAE
+        // simulation, preserving simplicity hysteresis (>=0.2% ROI gate for extra prefetch)
+        // and strict non-regression vs baseline (B2/B3a/B3b).
+        auto search_t0 = std::chrono::steady_clock::now();
+        const std::array<LutPrefetchMode, 3> pf_modes = {
+            LutPrefetchMode::Off, LutPrefetchMode::K1Early, LutPrefetchMode::K2PingPong
+        };
+        std::vector<bool> chain_opts;
+        chain_opts.push_back(false);
+        if (opts.opt_onchip_chain) chain_opts.push_back(true);
+
+        std::vector<CandidateEval> evals;
+        evals.reserve(chain_opts.size() * pf_modes.size());
+        for (size_t ci = 0; ci < chain_opts.size(); ++ci) {
+            for (size_t pi = 0; pi < pf_modes.size(); ++pi) {
+                std::string cname = std::string(chain_opts[ci] ? "onchip_" : "baseline_") +
+                                    lut_prefetch_mode_name(pf_modes[pi]);
+                evals.push_back(run_candidate(cname, chain_opts[ci], pf_modes[pi],
+                                              (ci == 0 && pi == 0) ? on_event : nullptr));
+            }
+        }
+
+        // Stage 1: Within each onchip_chain group, apply >=0.2% ROI gate (off -> k1 -> k2)
+        auto pick_group_best = [&](size_t base_idx) -> size_t {
+            size_t b = base_idx;
+            for (size_t k = 1; k < 3; ++k) {
+                uint64_t cur_ov = evals[base_idx + k].pb->finalized.sim.overlap_cycles;
+                uint64_t best_ov = evals[b].pb->finalized.sim.overlap_cycles;
+                if (cur_ov * 1000ULL < best_ov * 998ULL) {
+                    b = base_idx + k;
+                }
+            }
+            return b;
+        };
+
+        size_t best_idx = pick_group_best(0);
+        if (chain_opts.size() == 2) {
+            size_t best_chain = pick_group_best(3);
+            const auto& f_base = evals[best_idx].pb->finalized;
+            const auto& f_chain = evals[best_chain].pb->finalized;
+            bool chain_wins = false;
+            if (f_chain.sim.overlap_cycles < f_base.sim.overlap_cycles) {
+                chain_wins = true;
+            } else if (f_chain.sim.overlap_cycles == f_base.sim.overlap_cycles) {
+                if (f_chain.ddr_total_bytes < f_base.ddr_total_bytes) {
+                    chain_wins = true;
+                } else if (f_chain.ddr_total_bytes == f_base.ddr_total_bytes &&
+                           f_chain.num_instructions < f_base.num_instructions) {
+                    chain_wins = true;
+                }
+            }
+            if (chain_wins) best_idx = best_chain;
+        }
+
+        double search_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - search_t0).count();
+
+        JsonValue cand_arr = JsonValue::array();
+        JsonValue pf_arr = JsonValue::array();
+        size_t win_group_base = (evals[best_idx].onchip_chain && chain_opts.size() == 2) ? 3 : 0;
+        for (size_t i = 0; i < evals.size(); ++i) {
+            const auto& ev = evals[i];
+            const auto& fin = ev.pb->finalized;
+            double ov_ms = static_cast<double>(fin.sim.overlap_cycles) / (opts.freq_mhz * 1000.0);
+            JsonValue cj = JsonValue::object();
+            cj.set("name", ev.name);
+            cj.set("onchip_chain", ev.onchip_chain);
+            cj.set("lut_prefetch", lut_prefetch_mode_name(ev.prefetch_mode));
+            cj.set("overlap_cycles", fin.sim.overlap_cycles);
+            cj.set("overlap_ms", ov_ms);
+            cj.set("serial_cycles", fin.sim.serial_cycles);
+            cj.set("dma_exposed_cycles", fin.sim.dma_exposed_cycles);
+            cj.set("ddr_total_bytes", fin.ddr_total_bytes);
+            cj.set("num_instructions", fin.num_instructions);
+            cj.set("wgt_chunks", ev.pb->wgt_chunks_emitted);
+            cj.set("lut_loads", ev.pb->last_lut_report.lut_loads);
+            cj.set("lut_wait_cycles_est", fin.sim.lut_wait_cycles_est);
+            cj.set("lut_wait_fallback_count", fin.sim.lut_wait_fallback_count);
+            cj.set("intermediate_saved_bytes", ev.intermediate_saved_bytes);
+            cand_arr.push_back(cj);
+            if (i >= win_group_base && i < win_group_base + 3) {
+                JsonValue pj = JsonValue::object();
+                pj.set("mode", lut_prefetch_mode_name(ev.prefetch_mode));
+                pj.set("overlap_cycles", fin.sim.overlap_cycles);
+                pj.set("overlap_ms", ov_ms);
+                pj.set("wgt_chunks", ev.pb->wgt_chunks_emitted);
+                pj.set("lut_wait_cycles_est", fin.sim.lut_wait_cycles_est);
+                pj.set("lut_wait_fallback_count", fin.sim.lut_wait_fallback_count);
+                pf_arr.push_back(std::move(pj));
+            }
+        }
+
+        joint_search_j.set("enabled", true);
+        joint_search_j.set("candidates_evaluated", evals.size());
+        joint_search_j.set("search_time_ms", search_ms);
+        joint_search_j.set("selected", evals[best_idx].name);
+        joint_search_j.set("selected_onchip_chain", evals[best_idx].onchip_chain);
+        joint_search_j.set("selected_lut_prefetch", lut_prefetch_mode_name(evals[best_idx].prefetch_mode));
+        joint_search_j.set("candidates", std::move(cand_arr));
+
+        lut_auto_j.set("selected", lut_prefetch_mode_name(evals[best_idx].prefetch_mode));
+        lut_auto_j.set("candidates", std::move(pf_arr));
+
+        winner = std::move(evals[best_idx]);
+        winner.pb->joint_search_report = joint_search_j;
+    }
+
+    emit_progress(on_event, "emit", 86, "log.stage.emit");
     JsonValue opts_j = JsonValue::object();
     opts_j.set("dual_bank", opts.dual_bank);
     opts_j.set("opt_clear_tail", opts.opt_clear_tail);
     opts_j.set("opt_concat_fuse", opts.opt_concat_fuse);
     opts_j.set("opt_strip_fuse", opts.opt_strip_fuse);
     opts_j.set("opt_wgt_cache", opts.opt_wgt_cache);
+    opts_j.set("opt_quant_fusion", opts.opt_quant_fusion);
+    opts_j.set("opt_onchip_chain", winner.onchip_chain);
+    opts_j.set("opt_lut_prefetch", lut_prefetch_mode_name(winner.prefetch_mode));
     opts_j.set("max_halo_overhead", opts.max_halo_overhead);
 
     JsonValue extra = JsonValue::object();
     extra.set("calibration", cal_mode);
     extra.set("golden_layout", "outputs_in_manifest_order_nhwc16");
     extra.set("compile_opts", opts_j);
-    extra.set("schedule", sched_summary);
+    extra.set("schedule", winner.sched_summary);
+    if (!joint_search_j.as_object().empty()) {
+        extra.set("joint_search", joint_search_j);
+    }
+    if (!lut_auto_j.as_object().empty()) {
+        extra.set("lut_prefetch_auto", lut_auto_j);
+    }
 
-    auto manifest = pb.save_bundle(
-        opts.out_dir, source.meta(inp), out_metas,
+    auto manifest = winner.pb->save_bundle(
+        opts.out_dir, winner.in_meta, winner.out_metas,
         x0_p16, {1, ih0, iw0, align16(ic0)}, gold, extra);
 
     namespace fs = std::filesystem;

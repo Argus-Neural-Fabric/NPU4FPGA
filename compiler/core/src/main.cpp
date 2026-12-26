@@ -65,6 +65,8 @@ void print_usage() {
         "      --sample <input.npy>        Optional float32 NCHW sample\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
+        "      --no-quant-fusion | --no-onchip-chain\n"
+        "      --lut-prefetch off|k1|k2|auto Default: off\n"
         "      --max-halo-overhead <float> Default: 0.18\n"
         "      --freq <mhz>                Default: 250.0\n"
         "      --param <key>=<value>       Generic schema-driven parameter (repeatable)\n"
@@ -93,6 +95,9 @@ void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     else if (key == "opt_concat_fuse") opts.opt_concat_fuse = parse_bool_str(val);
     else if (key == "opt_strip_fuse") opts.opt_strip_fuse = parse_bool_str(val);
     else if (key == "opt_wgt_cache") opts.opt_wgt_cache = parse_bool_str(val);
+    else if (key == "opt_quant_fusion") opts.opt_quant_fusion = parse_bool_str(val);
+    else if (key == "opt_onchip_chain") opts.opt_onchip_chain = parse_bool_str(val);
+    else if (key == "opt_lut_prefetch" || key == "lut_prefetch") opts.opt_lut_prefetch = val;
     else if (key == "max_halo_overhead") opts.max_halo_overhead = std::stod(val);
     else if (key == "freq_mhz") opts.freq_mhz = std::stod(val);
     else if (key == "verify") opts.verify_after_compile = parse_bool_str(val);
@@ -147,6 +152,9 @@ int main(int argc, char** argv) {
                 else if (a == "--no-concat-fuse") opts.opt_concat_fuse = false;
                 else if (a == "--no-strip-fuse") opts.opt_strip_fuse = false;
                 else if (a == "--no-wgt-cache") opts.opt_wgt_cache = false;
+                else if (a == "--no-quant-fusion") opts.opt_quant_fusion = false;
+                else if (a == "--no-onchip-chain") opts.opt_onchip_chain = false;
+                else if (a == "--lut-prefetch") opts.opt_lut_prefetch = require_val(argc, argv, i);
                 else if (a == "--max-halo-overhead") opts.max_halo_overhead = std::stod(require_val(argc, argv, i));
                 else if (a == "--freq") opts.freq_mhz = std::stod(require_val(argc, argv, i));
                 else if (a == "--param") apply_generic_param(opts, require_val(argc, argv, i));

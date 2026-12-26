@@ -21,6 +21,9 @@ struct CompileOptions {
     bool opt_concat_fuse = true;
     bool opt_strip_fuse = true;
     bool opt_wgt_cache = true;
+    bool opt_quant_fusion = true;
+    bool opt_onchip_chain = true;
+    std::string opt_lut_prefetch = "off";  // "off" (B2), "k1" (B3a), "k2" (B3b), "auto"
     double max_halo_overhead = 0.18;
     double freq_mhz = 250.0;
     bool verify_after_compile = false;
