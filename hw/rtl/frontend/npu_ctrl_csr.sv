@@ -1,5 +1,14 @@
 // One outstanding read and write. AW and W may arrive in either order.
-module npu_ctrl_csr (
+module npu_ctrl_csr
+    import anf_version_pkg::*;
+#(
+    parameter int BUILD_GIT_HI   = 0,
+    parameter int BUILD_GIT_LO   = 0,
+    parameter int BUILD_FREQ_MHZ = 250,
+    parameter int BUILD_BOARD_ID = 1,
+    parameter int BUILD_DUAL_HP  = 1,
+    parameter int BUILD_USE_MMCM = 0
+)(
     input logic clk, rst_n,
     input logic [31:0] s_axil_awaddr, s_axil_wdata, s_axil_araddr,
     input logic [3:0] s_axil_wstrb,
@@ -13,6 +22,19 @@ module npu_ctrl_csr (
     output logic [39:0] reg_ddr_base,
     output logic [31:0] stream_off, count, ddr_limit
 );
+    // Compile-time read-only hardware fingerprint CSRs (zero timing impact)
+    localparam logic [31:0] REG_ABI_CAPS_VAL =
+        ANF_BASE_ABI_CAPS |
+        ((BUILD_DUAL_HP  != 0) ? ANF_CAP_DUAL_HP  : 32'd0) |
+        ((BUILD_USE_MMCM != 0) ? ANF_CAP_MMCM_CLK : 32'd0);
+    localparam logic [31:0] REG_BUILD_GIT_VAL = {16'(BUILD_GIT_HI), 16'(BUILD_GIT_LO)};
+    localparam logic [31:0] REG_BUILD_META_VAL = {
+        16'(BUILD_FREQ_MHZ),
+        8'(BUILD_BOARD_ID),
+        6'd0,
+        (BUILD_USE_MMCM != 0) ? 1'b1 : 1'b0,
+        (BUILD_DUAL_HP  != 0) ? 1'b1 : 1'b0
+    };
     logic have_addr, have_data;
     logic [7:0] offset;
     logic [31:0] payload, mask;
@@ -76,9 +98,13 @@ module npu_ctrl_csr (
                     8'h10: s_axil_rdata <= count;
                     8'h14: s_axil_rdata <= stream_off;
                     8'h18: s_axil_rdata <= {31'b0,overlap};
-                    8'h1c: s_axil_rdata <= 32'h414e4631;
+                    8'h1c: s_axil_rdata <= ANF_HW_SIGNATURE;
                     8'h20: s_axil_rdata <= ddr_limit;
-                    8'h24: s_axil_rdata <= 32'h00010000;
+                    8'h24: s_axil_rdata <= ANF_HW_VERSION;
+                    8'h28: s_axil_rdata <= REG_ABI_CAPS_VAL;
+                    8'h2c: s_axil_rdata <= ANF_ISA_COMPAT;
+                    8'h30: s_axil_rdata <= REG_BUILD_GIT_VAL;
+                    8'h34: s_axil_rdata <= REG_BUILD_META_VAL;
                     default: s_axil_rdata <= s_axil_araddr[7:6] == 1 ? perf[s_axil_araddr[5:2]] : 0;
                 endcase
             end

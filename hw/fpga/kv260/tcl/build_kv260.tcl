@@ -23,6 +23,67 @@ set build_dir  [file normalize [file join $root_dir build kv260]]
 set proj_dir   [file join $build_dir "project_${hp_tag}_${freq_mhz}mhz${attempt}"]
 set out_dir    [file join $build_dir "export${attempt}"]
 file mkdir $out_dir
+
+# Read version & capability contract from Single Source of Truth (compat.json)
+set compat_path [file join $root_dir compat.json]
+if {![file isfile $compat_path]} {
+    error "ERROR: Missing compat.json at $compat_path (required for hardware fingerprint injection)"
+}
+set cfh [open $compat_path r]
+set compat_raw [read $cfh]
+close $cfh
+
+if {![regexp {"hw_abi"\s*:\s*\{[^}]*"current"\s*:\s*"([0-9]+)\.([0-9]+)\.([0-9]+)"} $compat_raw _ hw_maj hw_min hw_pat]} {
+    error "ERROR: Cannot parse contracts.hw_abi.current from compat.json"
+}
+if {![regexp {"isa"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"[^}]*"major"\s*:\s*([0-9]+)[^}]*"minor"\s*:\s*([0-9]+)[^}]*"min_sw_minor"\s*:\s*([0-9]+)} $compat_raw _ isa_name isa_maj isa_min isa_min_sw]} {
+    error "ERROR: Cannot parse contracts.isa from compat.json"
+}
+if {![regexp {"hw_capabilities"\s*:\s*\{([^}]*)\}} $compat_raw _ cap_block]} {
+    error "ERROR: Cannot parse hw_capabilities from compat.json"
+}
+array set cap_bits {}
+foreach {_ cname cbit} [regexp -all -inline {"([A-Za-z0-9_]+)"\s*:\s*([0-9]+)} $cap_block] {
+    set cap_bits($cname) $cbit
+}
+
+# Capture Git short SHA (8 hex chars) and dirty flag for hardware fingerprint
+set git_sha "00000000"
+set git_dirty 0
+if {![catch {exec git -C $root_dir rev-parse --short=8 HEAD} gsha_out]} {
+    set gsha_trim [string trim $gsha_out]
+    if {[regexp {^[0-9a-fA-F]+$} $gsha_trim]} {
+        set git_sha [string tolower [format "%08s" $gsha_trim]]
+        set git_sha [string map {" " "0"} $git_sha]
+    }
+}
+if {![catch {exec git -C $root_dir status --porcelain} gstat_out]} {
+    if {[string length [string trim $gstat_out]] > 0} { set git_dirty 1 }
+}
+scan [string range $git_sha 0 3] %x git_hi
+scan [string range $git_sha 4 7] %x git_lo
+set board_id 1
+set use_mmcm [expr {$freq_mhz != 100 && $freq_mhz != 125 && $freq_mhz != 200 && $freq_mhz != 250 ? 1 : 0}]
+set hw_ver_u32 [expr {($hw_maj << 16) | ($hw_min << 8) | $hw_pat}]
+set isa_compat_u32 [expr {($isa_maj << 16) | ($isa_min << 8) | $isa_min_sw}]
+set build_meta_u32 [expr {($freq_mhz << 16) | ($board_id << 8) | ($use_mmcm ? 2 : 0) | ($dual_hp ? 1 : 0)}]
+set abi_caps_u32 0
+set active_caps {}
+foreach cname {CAPS_VALID DUAL_ACT_BANK DYN_LUT_8PAGE TIMING_300MHZ_ARCH} {
+    if {[info exists cap_bits($cname)]} {
+        set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits($cname))}]
+        lappend active_caps $cname
+    }
+}
+if {$dual_hp && [info exists cap_bits(DUAL_HP)]} {
+    set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits(DUAL_HP))}]
+    lappend active_caps "DUAL_HP"
+}
+if {$use_mmcm && [info exists cap_bits(MMCM_CLK)]} {
+    set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits(MMCM_CLK))}]
+    lappend active_caps "MMCM_CLK"
+}
+puts "=== HW Fingerprint: ABI=${hw_maj}.${hw_min}.${hw_pat} ISA=${isa_name} GIT=${git_sha} (dirty=${git_dirty}) CAPS=[format 0x%08x $abi_caps_u32] META=[format 0x%08x $build_meta_u32] ==="
 cd $build_dir
 
 create_project -force anf_kv260 $proj_dir -part xck26-sfvc784-2LV-c
@@ -41,7 +102,6 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e:3.5 zynq_ultra_ps_e_
 apply_bd_automation -rule xilinx.com:bd_rule:zynq_ultra_ps_e \
     -config {apply_board_preset "1"} [get_bd_cells zynq_ultra_ps_e_0]
 
-set use_mmcm [expr {$freq_mhz != 100 && $freq_mhz != 125 && $freq_mhz != 200 && $freq_mhz != 250}]
 set ps_freq  [expr {$use_mmcm ? 100 : $freq_mhz}]
 set ps_cfg [list \
     CONFIG.PSU__USE__M_AXI_GP0 {1} \
@@ -58,6 +118,14 @@ if { $dual_hp } {
 set_property -dict $ps_cfg [get_bd_cells zynq_ultra_ps_e_0]
 
 create_bd_cell -type module -reference anf_npu_wrapper npu_0
+set_property -dict [list \
+    CONFIG.BUILD_GIT_HI   $git_hi \
+    CONFIG.BUILD_GIT_LO   $git_lo \
+    CONFIG.BUILD_FREQ_MHZ $freq_mhz \
+    CONFIG.BUILD_BOARD_ID $board_id \
+    CONFIG.BUILD_DUAL_HP  $dual_hp \
+    CONFIG.BUILD_USE_MMCM $use_mmcm \
+] [get_bd_cells npu_0]
 
 create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps8_0
 if { $use_mmcm } {
@@ -187,6 +255,46 @@ report_drc -file "${out_dir}/drc_${tag}.rpt"
 
 file copy -force "${proj_dir}/anf_kv260.runs/impl_1/anf_kv260_bd_wrapper.bit" "${out_dir}/anf_npu_${tag}.bit"
 file copy -force "${proj_dir}/anf_kv260.gen/sources_1/bd/anf_kv260_bd/hw_handoff/anf_kv260_bd.hwh" "${out_dir}/anf_npu_${tag}.hwh"
+
+# Compute SHA-256 checksums and export companion hardware fingerprint manifest
+set bit_sha ""
+set hwh_sha ""
+catch { set bit_sha [lindex [exec sha256sum "${out_dir}/anf_npu_${tag}.bit"] 0] }
+catch { set hwh_sha [lindex [exec sha256sum "${out_dir}/anf_npu_${tag}.hwh"] 0] }
+set vivado_ver [version -short]
+set caps_json_items {}
+foreach c $active_caps { lappend caps_json_items "\"$c\"" }
+set caps_json [join $caps_json_items ", "]
+set hm_path "${out_dir}/anf_npu_${tag}.hw_manifest.json"
+set hmf [open $hm_path w]
+puts $hmf "\{"
+puts $hmf "  \"manifest_schema\": 1,"
+puts $hmf "  \"hw_version\": \"${hw_maj}.${hw_min}.${hw_pat}\","
+puts $hmf "  \"hw_version_hex\": \"[format 0x%08x $hw_ver_u32]\","
+puts $hmf "  \"signature_hex\": \"0x414e4631\","
+puts $hmf "  \"abi_caps_hex\": \"[format 0x%08x $abi_caps_u32]\","
+puts $hmf "  \"capabilities\": \[${caps_json}\],"
+puts $hmf "  \"isa\": \"${isa_name}\","
+puts $hmf "  \"isa_major\": ${isa_maj},"
+puts $hmf "  \"isa_minor\": ${isa_min},"
+puts $hmf "  \"isa_min_sw_minor\": ${isa_min_sw},"
+puts $hmf "  \"isa_compat_hex\": \"[format 0x%08x $isa_compat_u32]\","
+puts $hmf "  \"git_sha\": \"${git_sha}\","
+puts $hmf "  \"git_dirty\": [expr {$git_dirty ? "true" : "false"}],"
+puts $hmf "  \"build_meta_hex\": \"[format 0x%08x $build_meta_u32]\","
+puts $hmf "  \"board\": \"kv260\","
+puts $hmf "  \"board_id\": ${board_id},"
+puts $hmf "  \"target_freq_mhz\": ${freq_mhz},"
+puts $hmf "  \"dual_hp\": [expr {$dual_hp ? "true" : "false"}],"
+puts $hmf "  \"use_mmcm\": [expr {$use_mmcm ? "true" : "false"}],"
+puts $hmf "  \"vivado_version\": \"${vivado_ver}\","
+puts $hmf "  \"bitstream\": \"anf_npu_${tag}.bit\","
+puts $hmf "  \"bitstream_sha256\": \"${bit_sha}\","
+puts $hmf "  \"hwh\": \"anf_npu_${tag}.hwh\","
+puts $hmf "  \"hwh_sha256\": \"${hwh_sha}\""
+puts $hmf "\}"
+close $hmf
+puts "=== Exported hardware fingerprint manifest: ${hm_path} ==="
 
 puts "=== KV260 BUILD COMPLETE (${tag}) ==="
 exit

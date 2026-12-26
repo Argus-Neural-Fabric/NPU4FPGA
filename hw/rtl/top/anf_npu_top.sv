@@ -10,7 +10,13 @@ module anf_npu_top
     parameter int AXI_ID_W        = 4,
     parameter int SB_DEPTH        = 8192,
     parameter int WGT_DEPTH       = 16384,
-    parameter int MAX_OUTSTANDING = 8
+    parameter int MAX_OUTSTANDING = 8,
+    parameter int BUILD_GIT_HI    = 0,
+    parameter int BUILD_GIT_LO    = 0,
+    parameter int BUILD_FREQ_MHZ  = 250,
+    parameter int BUILD_BOARD_ID  = 1,
+    parameter int BUILD_DUAL_HP   = 1,
+    parameter int BUILD_USE_MMCM  = 0
 )(
     input  wire                     clk,
     input  wire                     rst_n,
@@ -152,7 +158,14 @@ module anf_npu_top
     wire  [31:0] status = {16'd0, cause, 4'd0, locked, (!busy && |cause), busy, completed};
     assign irq_done = completed || (!busy && |cause) || locked;
 
-    npu_ctrl_csr csr (.*);
+    npu_ctrl_csr #(
+        .BUILD_GIT_HI   (BUILD_GIT_HI),
+        .BUILD_GIT_LO   (BUILD_GIT_LO),
+        .BUILD_FREQ_MHZ (BUILD_FREQ_MHZ),
+        .BUILD_BOARD_ID (BUILD_BOARD_ID),
+        .BUILD_DUAL_HP  (BUILD_DUAL_HP),
+        .BUILD_USE_MMCM (BUILD_USE_MMCM)
+    ) csr (.*);
 
     // AXI-Lite writes complete before the next doorbell can be accepted.
     // Pipeline the address sums and the validity comparison to remove
