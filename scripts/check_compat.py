@@ -139,9 +139,19 @@ def check_build_tcl(root: Path, errors: list) -> None:
 
 def check_compiler(root: Path, compat: dict, strict_all: bool, errors: list, notes: list) -> None:
     cmake = root / "compiler/core/CMakeLists.txt"
+    ver_hpp = root / "compiler/core/include/anf/version.hpp"
     tgt = root / "compiler/core/src/target_kv260.cpp"
+    go_compat = root / "compiler/cli/internal/compat/compat.go"
+
     exp_core = compat["components"]["compiler_core"]["version"]
+    exp_cli = compat["components"]["compiler_cli"]["version"]
     exp_schema = int(compat["contracts"]["core_schema"]["current"])
+    exp_bschema = int(compat["contracts"]["bundle_schema"]["current"])
+    exp_isa_maj = int(compat["contracts"]["isa"]["major"])
+    exp_isa_min = int(compat["contracts"]["isa"]["minor"])
+    exp_hw_min = compat["contracts"]["hw_abi"]["runtime_min"]
+    exp_hw_max = compat["contracts"]["hw_abi"]["runtime_max"]
+    exp_hw_cur = compat["contracts"]["hw_abi"]["current"]
     pending = bool(compat["components"]["compiler_core"].get("enforced_in_phase3", False))
 
     def report(msg: str) -> None:
@@ -154,14 +164,70 @@ def check_compiler(root: Path, compat: dict, strict_all: bool, errors: list, not
         m = re.search(r"project\(anf_cc\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake.read_text(encoding="utf-8"))
         if not m or m.group(1) != exp_core:
             report(f"CMakeLists.txt: project VERSION={m.group(1) if m else None!r}, expected {exp_core!r}")
+    else:
+        fail(errors, f"Missing {cmake}")
+
+    if ver_hpp.is_file():
+        htxt = ver_hpp.read_text(encoding="utf-8")
+        str_checks = {
+            "kCoreVersion": exp_core,
+            "kHwAbiCurrent": exp_hw_cur,
+            "kHwAbiMin": exp_hw_min,
+            "kHwAbiMax": exp_hw_max,
+        }
+        for name, exp in str_checks.items():
+            m = re.search(rf'{name}\s*=\s*"([^"]+)"', htxt)
+            if not m or m.group(1) != exp:
+                report(f"version.hpp: {name}={m.group(1) if m else None!r}, expected {exp!r}")
+        int_checks = {
+            "kCoreSchemaVersion": exp_schema,
+            "kBundleSchemaVersion": exp_bschema,
+            "kIsaMajor": exp_isa_maj,
+            "kIsaMinor": exp_isa_min,
+        }
+        for name, exp in int_checks.items():
+            m = re.search(rf"{name}\s*=\s*(\d+);", htxt)
+            if not m or int(m.group(1)) != exp:
+                report(f"version.hpp: {name}={m.group(1) if m else None}, expected {exp}")
+    else:
+        report(f"Missing {ver_hpp}")
+
     if tgt.is_file():
         txt = tgt.read_text(encoding="utf-8")
-        m = re.search(r'doc\.set\("core_version",\s*"([^"]+)"\)', txt)
-        if not m or m.group(1) != exp_core:
-            report(f"target_kv260.cpp: core_version={m.group(1) if m else None!r}, expected {exp_core!r}")
-        m2 = re.search(r'doc\.set\("schema_version",\s*(\d+)\)', txt)
-        if not m2 or int(m2.group(1)) != exp_schema:
-            report(f"target_kv260.cpp: schema_version={m2.group(1) if m2 else None}, expected {exp_schema}")
+        if 'version::kCoreVersion' not in txt:
+            m = re.search(r'doc\.set\("core_version",\s*"([^"]+)"\)', txt)
+            if not m or m.group(1) != exp_core:
+                report(f"target_kv260.cpp: core_version={m.group(1) if m else None!r}, expected {exp_core!r}")
+        if 'version::kCoreSchemaVersion' not in txt:
+            m2 = re.search(r'doc\.set\("schema_version",\s*(\d+)\)', txt)
+            if not m2 or int(m2.group(1)) != exp_schema:
+                report(f"target_kv260.cpp: schema_version={m2.group(1) if m2 else None}, expected {exp_schema}")
+
+    if go_compat.is_file():
+        gtxt = go_compat.read_text(encoding="utf-8")
+        gstr = {
+            "FrontendVersion": exp_cli,
+            "HWAbiMin": exp_hw_min,
+            "HWAbiMax": exp_hw_max,
+        }
+        for name, exp in gstr.items():
+            m = re.search(rf'{name}\s*=\s*"([^"]+)"', gtxt)
+            if not m or m.group(1) != exp:
+                report(f"compat.go: {name}={m.group(1) if m else None!r}, expected {exp!r}")
+        gint = {
+            "CoreSchemaMin": int(compat["contracts"]["core_schema"]["min"]),
+            "CoreSchemaMax": int(compat["contracts"]["core_schema"]["max"]),
+            "BundleSchemaMin": int(compat["contracts"]["bundle_schema"]["min"]),
+            "BundleSchemaMax": int(compat["contracts"]["bundle_schema"]["max"]),
+            "ISAMajor": exp_isa_maj,
+            "ISAMinorMin": exp_isa_min,
+        }
+        for name, exp in gint.items():
+            m = re.search(rf"{name}\s*=\s*(\d+)", gtxt)
+            if not m or int(m.group(1)) != exp:
+                report(f"compat.go: {name}={m.group(1) if m else None}, expected {exp}")
+    else:
+        report(f"Missing {go_compat}")
 
 
 def main() -> int:
