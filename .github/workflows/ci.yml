@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -48,7 +48,7 @@ jobs:
           fi
 
           exec_errors=0
-          for path in scripts/check_compat.py verif/scripts/run_regression.sh verif/scripts/run_xsim.sh; do
+          for path in scripts/check_compat.py scripts/package_compiler.py verif/scripts/run_regression.sh verif/scripts/run_xsim.sh; do
             mode="$(git ls-files --stage -- "$path" | awk '{print $1}')"
             if [ "$mode" != "100755" ]; then
               echo "::error file=${path}::Expected git mode 100755, got '${mode:-missing}'"
@@ -133,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and verify anf-cc in manylinux2014_x86_64
         run: |
@@ -163,7 +163,7 @@ jobs:
           '
 
       - name: Upload anf-cc-linux-amd64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-linux-amd64
           path: compiler/core/build/anf-cc
@@ -175,7 +175,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and test anf-cc on arm64
         run: |
@@ -189,7 +189,7 @@ jobs:
           fi
 
       - name: Upload anf-cc-linux-arm64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-linux-arm64
           path: compiler/core/build/anf-cc
@@ -201,7 +201,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up MSYS2 UCRT64 toolchain
         id: msys2
@@ -257,7 +257,7 @@ jobs:
           }
 
       - name: Upload anf-cc-windows-amd64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-windows-amd64
           path: compiler/core/build/anf-cc.exe
@@ -269,10 +269,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.22"
           cache-dependency-path: compiler/cli/go.sum
@@ -287,45 +287,165 @@ jobs:
       - name: Cross-build Go CLI for three platforms
         run: bash compiler/cli/scripts/build.sh
 
-      - name: Upload anf-cli-linux-amd64
-        uses: actions/upload-artifact@v4
+      - name: Upload anf-cli-dist
+        uses: actions/upload-artifact@v7
         with:
-          name: anf-cli-linux-amd64
-          path: compiler/cli/dist/linux-amd64/anf
+          name: anf-cli-dist
+          path: compiler/cli/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  package-dry-run:
+    name: Package Dry-Run (3 platforms)
+    runs-on: ubuntu-latest
+    needs: [core-linux-x64, core-linux-arm64, core-windows-x64, cli-go]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: stage/artifacts
+
+      - name: Assemble three-platform archives and SHA256SUMS.txt
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="ci-${SHORT_SHA:0:7}"
+          python3 scripts/package_compiler.py \
+            --tag "$TAG" \
+            --artifacts-dir stage/artifacts \
+            --out-dir dist-packages
+          (cd dist-packages && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload anf-compiler-ci-packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: anf-compiler-ci-packages
+          path: dist-packages/*
           retention-days: 7
           if-no-files-found: error
 
   e2e-smoke:
-    name: E2E Smoke (linux-amd64)
-    runs-on: ubuntu-latest
-    needs: [core-linux-x64, cli-go]
+    name: E2E Smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    needs: [package-dry-run]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            os: ubuntu-latest
+            ext: tar.gz
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+          - platform: windows-amd64
+            os: windows-latest
+            ext: zip
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download linux-amd64 anf-cc
-        uses: actions/download-artifact@v4
+      - name: Download anf-compiler-ci-packages
+        uses: actions/download-artifact@v8
         with:
-          name: anf-cc-linux-amd64
-          path: smoke
+          name: anf-compiler-ci-packages
+          path: pkg
 
-      - name: Download linux-amd64 anf
-        uses: actions/download-artifact@v4
-        with:
-          name: anf-cli-linux-amd64
-          path: smoke
-
-      - name: Run CLI/Core handshake smoke checks
+      - name: Verify archive, extract, and run smoke checks (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          chmod 0755 smoke/anf smoke/anf-cc
+          (
+            cd pkg
+            grep "anf-compiler-.*-${PLATFORM}\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -
+          )
 
-          targets_out="$(./smoke/anf targets --core-bin ./smoke/anf-cc)"
+          archive="$(ls pkg/anf-compiler-*-"${PLATFORM}".tar.gz)"
+          mkdir -p unpacked
+          tar -xzf "$archive" -C unpacked
+          pkg_dir="$(find unpacked -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          echo "Inspecting $pkg_dir"
+
+          for f in anf anf-cc en-US.json zh-CN.json LICENSE NOTICE THIRD_PARTY_NOTICES compat.json; do
+            test -f "$pkg_dir/$f" || { echo "::error::Missing $f in archive"; exit 1; }
+          done
+          test -x "$pkg_dir/anf" || { echo "::error::anf missing executable bit (0755)"; exit 1; }
+          test -x "$pkg_dir/anf-cc" || { echo "::error::anf-cc missing executable bit (0755)"; exit 1; }
+
+          targets_out="$("$pkg_dir/anf" targets)"
           echo "$targets_out"
           echo "$targets_out" | grep -q '"kv260"'
 
-          if ./smoke/anf --help 2>&1 | grep -qw "version"; then
-            ./smoke/anf version --core-bin ./smoke/anf-cc
-          else
-            echo "anf version subcommand not yet present on this branch; skipped."
+          "$pkg_dir/anf" version
+          "$pkg_dir/anf" compat
+
+          set +e
+          "$pkg_dir/anf" web
+          web_rc=$?
+          set -e
+          echo "anf web exit code: $web_rc"
+          if [ "$web_rc" -ne 2 ]; then
+            echo "::error::Expected 'anf web' exit code 2, got $web_rc"
+            exit 1
           fi
+
+      - name: Verify archive, extract, and run smoke checks (Windows minimal PATH)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Get-ChildItem -Path "pkg" -Filter "anf-compiler-*-windows-amd64.zip" | Select-Object -First 1
+          if (-not $zip) { throw "Missing windows-amd64 archive in pkg/" }
+
+          $sumLine = Get-Content "pkg\SHA256SUMS.txt" | Where-Object { $_ -like "*$($zip.Name)" } | Select-Object -First 1
+          if (-not $sumLine) { throw "Missing checksum entry for $($zip.Name)" }
+          $expectedHash = ($sumLine -split '\s+')[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zip.FullName).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 mismatch for $($zip.Name): expected $expectedHash, got $actualHash"
+          }
+          Write-Host "Verified SHA-256: $actualHash"
+
+          Expand-Archive -Path $zip.FullName -DestinationPath "unpacked" -Force
+          $pkgDir = Get-ChildItem -Path "unpacked" -Directory | Select-Object -First 1
+          if (-not $pkgDir) { throw "Missing extracted root folder" }
+          Write-Host "Inspecting $($pkgDir.FullName)"
+
+          foreach ($f in @("anf.exe", "anf-cc.exe", "en-US.json", "zh-CN.json", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "compat.json")) {
+            $p = Join-Path $pkgDir.FullName $f
+            if (-not (Test-Path $p -PathType Leaf)) { throw "Missing $f in archive" }
+          }
+
+          $anf = Join-Path $pkgDir.FullName "anf.exe"
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+
+            $targetsOut = & $anf targets
+            if ($LASTEXITCODE -ne 0) { throw "anf.exe targets failed with exit code $LASTEXITCODE" }
+            $targetsText = ($targetsOut | Out-String)
+            Write-Host $targetsText
+            if ($targetsText -notmatch '"kv260"') { throw "Expected 'kv260' in targets output" }
+
+            & $anf version
+            if ($LASTEXITCODE -ne 0) { throw "anf.exe version failed with exit code $LASTEXITCODE" }
+
+            & $anf compat
+            if ($LASTEXITCODE -ne 0) { throw "anf.exe compat failed with exit code $LASTEXITCODE" }
+
+            & $anf web
+            $webRc = $LASTEXITCODE
+            Write-Host "anf.exe web exit code: $webRc"
+            if ($webRc -ne 2) { throw "Expected 'anf.exe web' exit code 2, got $webRc" }
+          } finally {
+            $env:PATH = $savedPath
+          }

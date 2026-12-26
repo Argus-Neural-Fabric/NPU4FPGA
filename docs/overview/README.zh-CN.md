@@ -175,6 +175,7 @@ sudo ./runtime/run.sh --bit hw/
 | [`runtime/`](../../runtime) | **ANF-Runner**：PYNQ 运行时、可选 AArch64 NEON 布局库、`run.sh` 与 `bench.py` |
 | [`compat.json`](../../compat.json) | 发布版本、ABI/ISA 兼容范围与硬件能力位的单一真源 |
 | [`scripts/check_compat.py`](../../scripts/check_compat.py) | 防漂移校验脚本，核对 `compat.json`、RTL、Tcl 与运行时的一致性 |
+| [`scripts/package_compiler.py`](../../scripts/package_compiler.py) | 共用的三平台编译器打包与 SHA-256 生成校验脚本 |
 | [`.github/workflows/`](../../.github/workflows) | GitHub Actions CI 与基于标签的三平台编译器自动发包工作流 |
 | [`docs/overview/`](.) | 中文仓库首页 README |
 | [`docs/compatibility/`](../compatibility/VERSIONING_AND_COMPATIBILITY.zh-CN.md) | 中英文版版本兼容性与硬件指纹规范 |

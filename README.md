@@ -174,6 +174,7 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | [`runtime/`](runtime) | ANF-Runner, optional AArch64 NEON helper, launcher and benchmark |
 | [`compat.json`](compat.json) | Single source of truth for release version, ABI/ISA ranges, and HW capability bits |
 | [`scripts/check_compat.py`](scripts/check_compat.py) | Anti-drift checker verifying parity across `compat.json`, RTL, Tcl, and runtime |
+| [`scripts/package_compiler.py`](scripts/package_compiler.py) | Shared three-platform compiler archive packager and SHA-256 generator |
 | [`.github/workflows/`](.github/workflows) | GitHub Actions CI and tag-triggered three-platform compiler release workflows |
 | [`docs/overview/`](docs/overview) | Chinese repository README |
 | [`docs/compatibility/`](docs/compatibility/VERSIONING_AND_COMPATIBILITY.md) | Bilingual version compatibility and hardware fingerprint specification |

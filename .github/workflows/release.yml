@@ -24,10 +24,10 @@ jobs:
       is_tag: ${{ steps.meta.outputs.is_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -80,7 +80,7 @@ jobs:
     needs: verify-release
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and verify anf-cc in manylinux2014_x86_64
         run: |
@@ -105,7 +105,7 @@ jobs:
           '
 
       - name: Upload anf-cc-linux-amd64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-linux-amd64
           path: compiler/core/build/anf-cc
@@ -118,7 +118,7 @@ jobs:
     needs: verify-release
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and verify anf-cc on arm64
         run: |
@@ -131,7 +131,7 @@ jobs:
           fi
 
       - name: Upload anf-cc-linux-arm64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-linux-arm64
           path: compiler/core/build/anf-cc
@@ -144,7 +144,7 @@ jobs:
     needs: verify-release
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up MSYS2 UCRT64 toolchain
         id: msys2
@@ -193,7 +193,7 @@ jobs:
           }
 
       - name: Upload anf-cc-windows-amd64
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cc-windows-amd64
           path: compiler/core/build/anf-cc.exe
@@ -206,10 +206,10 @@ jobs:
     needs: verify-release
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.22"
           cache-dependency-path: compiler/cli/go.sum
@@ -221,7 +221,7 @@ jobs:
           bash compiler/cli/scripts/build.sh
 
       - name: Upload anf-cli-dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-cli-dist
           path: compiler/cli/dist
@@ -239,10 +239,15 @@ jobs:
       - build-cli
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: stage/artifacts
 
@@ -250,73 +255,15 @@ jobs:
         env:
           TAG: ${{ needs.verify-release.outputs.tag }}
         run: |
-          python3 - <<'PY'
-          import os
-          import tarfile
-          import zipfile
-          from pathlib import Path
-
-          tag = os.environ["TAG"]
-          art = Path("stage/artifacts")
-          out_dir = Path("release-out")
-          out_dir.mkdir(parents=True, exist_ok=True)
-
-          common_files = [
-              ("en-US.json", Path("compiler/cli/locales/en-US.json")),
-              ("zh-CN.json", Path("compiler/cli/locales/zh-CN.json")),
-              ("LICENSE", Path("LICENSE")),
-              ("NOTICE", Path("NOTICE")),
-              ("THIRD_PARTY_NOTICES", Path("THIRD_PARTY_NOTICES")),
-              ("compat.json", Path("compat.json")),
-          ]
-
-          for _, src in common_files:
-              if not src.is_file():
-                  raise FileNotFoundError(f"Missing required release file: {src}")
-
-          def add_tar_file(tf: tarfile.TarFile, src: Path, arcname: str, mode: int) -> None:
-              info = tf.gettarinfo(str(src), arcname=arcname)
-              info.mode = mode
-              info.uid = 0
-              info.gid = 0
-              info.uname = ""
-              info.gname = ""
-              with src.open("rb") as fh:
-                  tf.addfile(info, fh)
-
-          for plat in ("linux-amd64", "linux-arm64"):
-              root_name = f"anf-compiler-{tag}-{plat}"
-              archive_path = out_dir / f"{root_name}.tar.gz"
-              anf_bin = art / "anf-cli-dist" / plat / "anf"
-              core_bin = art / f"anf-cc-{plat}" / "anf-cc"
-              with tarfile.open(archive_path, "w:gz") as tf:
-                  add_tar_file(tf, anf_bin, f"{root_name}/anf", 0o755)
-                  add_tar_file(tf, core_bin, f"{root_name}/anf-cc", 0o755)
-                  for name, src in common_files:
-                      add_tar_file(tf, src, f"{root_name}/{name}", 0o644)
-              print(f"Created {archive_path}")
-
-          win_root = f"anf-compiler-{tag}-windows-amd64"
-          win_zip = out_dir / f"{win_root}.zip"
-          win_anf = art / "anf-cli-dist" / "windows-amd64" / "anf.exe"
-          win_core = art / "anf-cc-windows-amd64" / "anf-cc.exe"
-          with zipfile.ZipFile(win_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              zf.write(win_anf, f"{win_root}/anf.exe")
-              zf.write(win_core, f"{win_root}/anf-cc.exe")
-              for name, src in common_files:
-                  zf.write(src, f"{win_root}/{name}")
-          print(f"Created {win_zip}")
-          PY
-
-          (
-            cd release-out
-            sha256sum anf-compiler-* > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
+          set -euo pipefail
+          python3 scripts/package_compiler.py \
+            --tag "$TAG" \
+            --artifacts-dir stage/artifacts \
+            --out-dir release-out
+          (cd release-out && sha256sum -c SHA256SUMS.txt)
 
       - name: Upload release archives artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: anf-compiler-release-${{ needs.verify-release.outputs.tag }}
           path: release-out/*
