@@ -1,5 +1,6 @@
 #include "anf/target_registry.hpp"
 #include "anf/diagnostics.hpp"
+#include "anf/version.hpp"
 
 namespace anf {
 
@@ -83,8 +84,14 @@ std::vector<std::shared_ptr<TargetBackend>> TargetRegistry::list() const {
 
 JsonValue TargetRegistry::schema_document() const {
     JsonValue doc = JsonValue::object();
-    doc.set("schema_version", 1);
-    doc.set("core_version", "1.0.0");
+    doc.set("schema_version", version::kCoreSchemaVersion);
+    doc.set("bundle_schema_version", version::kBundleSchemaVersion);
+    doc.set("core_version", version::kCoreVersion);
+    doc.set("isa", version::kIsaName);
+    doc.set("isa_major", version::kIsaMajor);
+    doc.set("isa_minor", version::kIsaMinor);
+    doc.set("min_hw_abi", version::kHwAbiMin);
+    doc.set("max_hw_abi", version::kHwAbiMax);
     JsonValue arr = JsonValue::array();
     for (const auto& b : backends_) arr.push_back(b->to_schema_json());
     doc.set("targets", arr);
@@ -96,10 +103,10 @@ namespace {
 class Kv260Backend : public TargetBackend {
 public:
     std::string id() const override { return "kv260"; }
-    std::string display_name() const override { return "AMD Kria KV260 (ANF-ISA v1, 250 MHz)"; }
-    std::string isa_name() const override { return "ANF-ISA-v1"; }
-    std::string min_hw_version() const override { return "1.0"; }
-    std::string arch_version() const override { return "1.0"; }
+    std::string display_name() const override { return "AMD Kria KV260 (ANF-ISA v1, up to 300 MHz)"; }
+    std::string isa_name() const override { return version::kIsaName; }
+    std::string min_hw_version() const override { return version::kHwAbiMin; }
+    std::string arch_version() const override { return "1.1"; }
     double default_freq_mhz() const override { return 250.0; }
     int lut_page_limit() const override { return 8; }
     int uram_total() const override { return 48; }

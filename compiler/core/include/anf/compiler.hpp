@@ -28,6 +28,7 @@ struct CompileOptions {
     double freq_mhz = 250.0;
     bool verify_after_compile = false;
     bool json_events = false;
+    bool ignore_compat = false;
     std::map<std::string, std::string> extra_params;  // generic key=value params for future TargetBackends
 };
 
