@@ -14,6 +14,9 @@
 
 </div>
 
+> [!TIP]
+> 🚀 **如果你对我们最新的工作感兴趣**，前沿功能开发与持续更新均在 **`next`** 分支进行——欢迎跳转仓库的开发分支 [**Argus-Neural-Fabric/NPU4FPGA at `next`**](https://github.com/Argus-Neural-Fabric/NPU4FPGA/tree/next) 查看最新进展。
+
 **NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前版本为 v1.0.0（预发布）**。
 
 > [!IMPORTANT]
