@@ -64,7 +64,7 @@ Both DDR4 bars represent the same memory. The four squares in each activation ba
 - **Board runtime** — ANF-Runner checks the ISA, hardware ABI and layout, loads the DDR image into contiguous CMA memory, and programs the stream offset and length over AXI4-Lite. The optional AArch64 NEON/OpenMP helper supports FP64 quantization and layout conversion. The runner also accepts prepacked INT8 NHWC16 and zero-copy CMA input.
 - **PL accelerator** — A 512-entry ring feeds four 16-entry queues for LD, ST, CONV and VEC. The systolic array and 64-lane epilogue handle convolution and GEMM. Eight resident 256-entry LUT pages, a 64-byte vector engine and the NHWC16 repack engine handle activation, pooling, elementwise operations, resizing, slicing, concatenation and DepthToSpace.
 - **Scheduling** — SERIAL issues instructions in order. OVERLAP checks dependencies, memory ranges and resource conflicts before issuing work concurrently. AXI faults trigger draining or a lock if a bus timeout prevents recovery.
-- **Storage** — Each 512 KiB activation bank supports four-pixel stride-2 reads in one cycle when read-only. Weight memory has two 256 KiB halves. ResNet-18 keeps intermediate activations on chip. VFE-S and VFE-M use URAM strips within convolution chains and exchange data through DDR between chains.
+- **Storage** — Each 512 KiB activation bank supports four-pixel stride-2 reads in one cycle when read-only. Weight memory has two 256 KiB halves. ResNet-18 keeps intermediate activations on chip. Larger detection models use URAM strips within convolution chains and exchange data through DDR between chains.
 
 <details>
 <summary>Compiler URAM address map</summary>
@@ -217,10 +217,10 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | --- | --- |
 | Vivado implementation | All 143,504 nets routed with zero DRC errors or critical warnings |
 | XSim UVM 1.2 | 24 built-in tests passed, plus five synthetic heads under both schedules |
-| KV260 | Dense and compact boxes matched within tolerance on ten frames each for VFE-S and VFE-M and one YOLOv5s CrowdHuman image |
+| KV260 | Dense and compact boxes matched within tolerance on a YOLOv5s CrowdHuman image |
 | Local software checks | CTest, Go tests, contract synchronization, runtime compatibility and postprocessing tests |
 
-Mean VFE-S inference including postprocessing fell from 86.89 to 25.79 ms. This excludes preprocessing and does not establish dataset accuracy. See [KV260 measurements](docs/verif/NMS-KV260.en.md).
+These board checks do not establish dataset accuracy. See [KV260 measurements](docs/verif/NMS-KV260.en.md).
 
 ## License
 

@@ -12,7 +12,6 @@
 #endif
 
 namespace {
-constexpr float pi = 3.14159265358979323846f;
 struct Point { float x,y; };
 Point operator-(Point a,Point b) {return {a.x-b.x,a.y-b.y};}
 float cross(Point a,Point b) {return a.x*b.y-a.y*b.x;}
@@ -82,7 +81,8 @@ float expectation(const int8_t* p,float scale) {
 // Layout is mirrored by compact.py. Grid is (origin_x, origin_y, step_x, step_y).
 struct Head {
     int32_t kind,mode,scores,pay,bytes,width,height,first_class;
-    float scale,reg,dir,stride,grid[4],anchors[6][5],dir_offset;
+    // Keep the original descriptor stride for existing ctypes clients.
+    float scale,reg,reserved,stride,grid[4],anchors[3][5],padding[16];
 };
 struct Record {
     const Head* h;
@@ -114,17 +114,28 @@ Row decode(const Record& r,float score,int cls) {
         box[0]=x+f[0]*h.grid[2]; box[1]=y+f[1]*h.grid[3]; box[2]=f[2];
         for(int j=0;j<3;j++) box[3+j]=std::exp(f[3+j]);
         box[6]=std::atan2(f[6],f[7]);
-    } else {
-        // Anchor template: z_center, dx, dy, dz, yaw.
-        const float* a=h.anchors[r.a];
-        float diagonal=std::hypot(a[1],a[2]);
-        box[0]=x+p[0]*h.reg*diagonal; box[1]=y+p[1]*h.reg*diagonal;
-        box[2]=a[0]+p[2]*h.reg*a[3];
-        for(int j=0;j<3;j++) box[3+j]=std::exp(p[3+j]*h.reg)*a[j+1];
-        float angle=a[4]+p[6]*h.reg-h.dir_offset;
-        box[6]=angle-std::floor(angle/pi)*pi+h.dir_offset+(r.scores[4]>r.scores[3]?pi:0.f);
     }
     return box;
+}
+
+int suppress_boxes(std::vector<Box>& boxes,float iou,int agnostic,int topk,int max_det,float* out) {
+    std::stable_sort(boxes.begin(),boxes.end(),[](const Box& a,const Box& b){return a.row[7]>b.row[7];});
+    if (boxes.size()>size_t(topk)) boxes.erase(boxes.begin()+topk,boxes.end());
+    std::vector<const Box*> kept;
+    for(const Box& a:boxes) {
+        bool suppress=false;
+        for(auto b:kept) {
+            if(!agnostic && a.row[8]!=b->row[8]) continue;
+            float area=intersection(a,*b);
+            if(area>iou*(a.row[3]*a.row[4]+b->row[3]*b->row[4]-area+1e-6f)) {suppress=true;break;}
+        }
+        if(!suppress) {
+            std::copy_n(a.row.begin(),9,out+9*kept.size());
+            kept.push_back(&a);
+            if(int(kept.size())==max_det) break;
+        }
+    }
+    return int(kept.size());
 }
 }  // namespace
 
@@ -141,12 +152,11 @@ extern "C" int anf_postprocess(const int8_t* buf,int size,const Head* heads,int 
         int id=(header>>27)&7, a=(header>>20)&7, y=header&1023, x=(header>>10)&1023;
         if (id>=nh || (header&0x07800000u)) return -2;
         auto& h=heads[id];
-        if (h.mode!=int(header>>30) || h.bytes>size-pos || x>=h.width || y>=h.height ||
-            a>=(h.kind==0?3:h.kind==3?6:1)) return -3;
+        if (h.kind<0 || h.kind>2 || h.mode!=int(header>>30) || h.bytes>size-pos || x>=h.width || y>=h.height ||
+            a>=(h.kind==0?3:1)) return -3;
         const int8_t* sc=p+(h.mode==1?16:4);
         const int8_t* reg=sc+(h.mode==1?((h.scores+15)/16)*16:h.scores);
         if (h.kind==0) {reg=p+4;sc=p+9;}
-        if (h.kind==3) reg=p+9;
         if (h.kind==2) heat[key(id,y,x)]=sc;
         records.push_back({&h,sc,reg,id,y,x,a});
         pos+=h.bytes;
@@ -174,21 +184,5 @@ extern "C" int anf_postprocess(const int8_t* buf,int size,const Head* heads,int 
             boxes.emplace_back(decode(r,prob,c));
         }
     }
-    std::stable_sort(boxes.begin(),boxes.end(),[](const Box& a,const Box& b){return a.row[7]>b.row[7];});
-    if (boxes.size()>size_t(topk)) boxes.erase(boxes.begin()+topk,boxes.end());
-    std::vector<const Box*> kept;
-    for(const Box& a:boxes) {
-        bool suppress=false;
-        for(auto b:kept) {
-            if(!agnostic && a.row[8]!=b->row[8]) continue;
-            float area=intersection(a,*b);
-            if(area>iou*(a.row[3]*a.row[4]+b->row[3]*b->row[4]-area+1e-6f)) {suppress=true;break;}
-        }
-        if(!suppress) {
-            std::copy_n(a.row.begin(),9,out+9*kept.size());
-            kept.push_back(&a);
-            if(int(kept.size())==max_det) break;
-        }
-    }
-    return int(kept.size());
+    return suppress_boxes(boxes,iou,agnostic,topk,max_det,out);
 } catch (...) {return -4;}

@@ -23,9 +23,9 @@ def record(mode, x, y, data, anchor=0):
 def decoder(kind, mode, n, p, size, config):
     meta = {"kind": kind, "mode": mode, "scores": n, "payload": p,
             "record_bytes": size,
-            "branches": [{"name": "test", "scale": .125, "shape": [1, n, 8, 8]}]}
+            "branches": [{"name": "p3", "scale": .125, "shape": [1, n, 8, 8]}]}
     manifest = {"compact": {"format": 1, "heads": [meta]}}
-    return CompactDecoder(manifest, {"test": config}, os.getenv("ANF_POSTPROC_LIBRARY"))
+    return CompactDecoder(manifest, {"p3": config}, os.getenv("ANF_POSTPROC_LIBRARY"))
 
 
 class CompactTests(unittest.TestCase):
@@ -52,14 +52,15 @@ class CompactTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fn(data[:-16], .5, .4)
 
-    def test_rotated_iou(self):
-        anchors = [[0, 4, 1, 1, 0], [0, 4, 1, 1, np.pi/2]]*3
-        fn = decoder("vfe", 2, 18, 4, 16, {"grid": [0, 0, 1, 1], "anchors": anchors})
-        data = np.concatenate([record(2, 1, 1, [12-i, -10, -10, 3, 1] + [0]*7, i)
-                               for i in range(3)])
-        # Two perpendicular 4x1 boxes have IoU 1/7. Third box duplicates the first.
-        self.assertEqual(len(fn(data, .5, .2)), 2)
-        self.assertEqual(len(fn(data, .5, .1)), 1)
+    def test_yolo_confidence_and_nms(self):
+        fn = decoder("yolov5", 0, 3, 6, 16, {"stride": 8, "anchors": [[10, 13]]*3})
+        data = np.concatenate([record(0, 1, 1, [0, 0, 0, 0, 20, score], i)
+                               for i, score in enumerate([20, 15, -20])])
+        self.assertEqual(len(fn(data, .35, 1.)), 2)
+        out = fn(data, .35, .45)
+        self.assertEqual(len(out), 1)
+        np.testing.assert_allclose(out[0, :5], [12, 12, 0, 10, 13])
+        self.assertEqual(len(fn(data, .95, .45)), 0)
 
     def test_legacy_bitstream_cannot_run_compact(self):
         runner = object.__new__(ANFGraphRunner)

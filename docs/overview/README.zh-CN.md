@@ -63,7 +63,7 @@ KV260 实测频率为 **299.997 MHz**。ResNet-18 计时 10 次，YOLOv5s CrowdH
 - **板端运行时（ANF-Runner）** — 将 DDR 镜像装入连续 CMA 内存，核验 `isa`、`min_hw_version` 与布局兼容性，通过 AXI4-Lite 写入指令流偏移和长度并读取结果。`runtime/layout_neon.c` 提供可选 AArch64 NEON/OpenMP FP64 量化与布局转换，同时支持 INT8 NHWC16 和零拷贝 CMA 输入。
 - **PL 加速器** — 512 条 256-bit 环形取指缓存向 LD、ST、CONV、VEC 四个深度 16 的队列供指令。**PP=4 × 16 × 16 WP486 双 MAC 脉动阵列**（512 颗 DSP48E2，1,024 INT8 MACs/cyc）搭配 64 路尾处理负责卷积和 GEMM；8 页常驻 256 项激活 LUT、64 字节并行向量引擎及 NHWC16 重排引擎负责激活、池化、逐元素运算、缩放、切分/拼接和 DepthToSpace。
 - **调度模式** — `SERIAL` 逐条顺序执行；`OVERLAP` 根据依赖、存储区域和资源冲突检查，允许 DMA、卷积、向量与重排命令并发。AXI 异常触发安全排空或不可恢复超时锁定。
-- **存储** — 1 MiB 双 Bank 4-SubBank TDP 激活 URAM（每 Bank 512 KiB，只读 Bank 支持 1 拍 4 像素 stride=2 取数）与 512 KiB 权重 URAM（两个 256 KiB 半区），合计 48 URAM288。ResNet-18 的中间激活驻留片上；VFE-S、VFE-M 在卷积链内使用 URAM 条带，链间通过 DDR 交换。
+- **存储** — 1 MiB 双 Bank 4-SubBank TDP 激活 URAM（每 Bank 512 KiB，只读 Bank 支持 1 拍 4 像素 stride=2 取数）与 512 KiB 权重 URAM（两个 256 KiB 半区），合计 48 URAM288。ResNet-18 的中间激活驻留片上；较大的检测模型在卷积链内使用 URAM 条带，链间通过 DDR 交换。
 
 <details>
 <summary>编译器侧 URAM 地址映射</summary>
@@ -218,10 +218,10 @@ KV260 整机实现（Vivado 2023.2，300 MHz，双 HP）。
 | --- | --- |
 | Vivado 实现 | 143,504 条网络全部布通，DRC 错误和严重警告均为 0 |
 | XSim UVM 1.2 | 内置 24 项通过，另有 5 个合成检测头 × 2 种调度通过 |
-| KV260 实板 | VFE-S、VFE-M 各 10 帧，YOLOv5s CrowdHuman 1 张图片。稠密和筛选路径的最终框在容差内一致 |
+| KV260 实板 | YOLOv5s CrowdHuman 1 张图片。稠密和筛选路径的最终框在容差内一致 |
 | 本地软件检查 | CTest、Go 测试、版本契约同步检查、运行时兼容性与后处理测试 |
 
-VFE-S 的推理及后处理均值从 86.89 ms 降至 25.79 ms。测试不含预处理，不能据此推断完整数据集精度。详见[KV260 验收记录](../verif/NMS-KV260.md)。
+以上实板检查不能据此推断完整数据集精度。详见[KV260 验收记录](../verif/NMS-KV260.md)。
 
 ## 许可证
 

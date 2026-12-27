@@ -9,33 +9,28 @@ import numpy as np
 class _Head(ct.Structure):
     _fields_ = [(k, ct.c_int32) for k in
                 ("kind", "mode", "scores", "pay", "bytes", "width", "height", "first_class")] + [
-        ("scale", ct.c_float), ("reg", ct.c_float), ("dir", ct.c_float),
+        ("scale", ct.c_float), ("reg", ct.c_float), ("reserved", ct.c_float),
         ("stride", ct.c_float), ("grid", ct.c_float * 4),
-        ("anchors", (ct.c_float * 5) * 6), ("dir_offset", ct.c_float)]
+        ("anchors", (ct.c_float * 5) * 3), ("padding", ct.c_float * 16)]
 
 
 def _descriptor(h, config):
     """Keep all size checks on the Python side of the native interface."""
     desc = _Head()
     kind = h["kind"]
-    desc.kind = ("yolov5", "dfl", "centerpoint", "vfe").index(kind)
+    desc.kind = ("yolov5", "dfl", "centerpoint").index(kind)
     branches = h["branches"]
     _, _, height, width = branches[0]["shape"]
     desc.height, desc.width = height, width
     desc.scale = branches[0]["scale"]
     desc.reg = branches[1]["scale"] if len(branches) > 1 else desc.scale
-    desc.dir = branches[2]["scale"] if len(branches) > 2 else desc.scale
     desc.first_class = config.get("first_class", 0)
-    desc.dir_offset = config.get("dir_offset", 0.)
     if not (0 < width <= 1024 and 0 < height <= 1024 and
-            all(math.isfinite(x) and x > 0 for x in (desc.scale, desc.reg, desc.dir))):
+            all(math.isfinite(x) and x > 0 for x in (desc.scale, desc.reg))):
         raise ValueError("Invalid head dimensions or scales")
     mode, n, p = h["mode"], h["scores"], h["payload"]
     count = 16
-    if kind == "vfe":
-        valid = (mode, n, p) == (2, 18, 4)
-        n = 3  # per anchor
-    elif kind == "yolov5":
+    if kind == "yolov5":
         valid = (mode, n, p) == (0, 3, 6)
         n = 1
     else:
@@ -46,7 +41,7 @@ def _descriptor(h, config):
     if not valid or count != h["record_bytes"]:
         raise ValueError("Invalid compact head layout")
     desc.mode, desc.scores, desc.pay, desc.bytes = mode, n, p, count
-    if kind in ("vfe", "centerpoint"):
+    if kind == "centerpoint":
         grid = np.asarray(config["grid"], dtype=np.float32)
         if grid.shape != (4,) or not np.isfinite(grid).all() or min(grid[2:]) <= 0:
             raise ValueError("Expected grid = [origin_x, origin_y, step_x, step_y]")
@@ -55,9 +50,9 @@ def _descriptor(h, config):
         desc.stride = config["stride"]
         if not math.isfinite(desc.stride) or desc.stride <= 0:
             raise ValueError("Invalid model stride")
-    if kind in ("yolov5", "vfe"):
+    if kind == "yolov5":
         anchors = np.asarray(config["anchors"], dtype=np.float32)
-        shape = (3, 2) if kind == "yolov5" else (6, 5)
+        shape = (3, 2)
         if anchors.shape != shape or not np.isfinite(anchors).all():
             raise ValueError(f"Expected {shape} anchor parameters")
         for i, row in enumerate(anchors):
