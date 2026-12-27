@@ -2,6 +2,12 @@
 
 [Back to README](../../README.md) · [中文](DEVELOPMENT.zh-CN.md)
 
+## Unreleased · Optional detection head filtering on KV260
+
+- The compiler reserves worst-case candidate storage and emits `ST_COMPACT` for supported exports. Dense output remains the default. The TUI separates classification and detection and marks missing output as pending.
+- The PL filters quantized scores. PS code decodes full-score records and performs NMS. Rebuild the overlay and check capability bit 6 before deploying a compact bundle.
+- [Board measurements and simulation coverage](../verif/NMS-KV260.en.md) include the new 300 MHz timing report. Earlier entries describe previous builds.
+
 ## NEXT (2026-12-27) — v1.1.0 Compatibility Contract, Dynamic LUT Paging, Three-Platform CI & 300 MHz Silicon Validation
 
 Development milestone on `next` completing the `v1.1.0` software-hardware compatibility contract, Belady 8-page dynamic LUT paging, Web UI removal (`BREAKING CHANGE`), cross-platform GitHub Actions CI & release automation (both Linux architectures pinned to `glibc 2.17`), and live **300 MHz** KV260 silicon verification across micro-ISA and real ONNX models (PR #10–#16).

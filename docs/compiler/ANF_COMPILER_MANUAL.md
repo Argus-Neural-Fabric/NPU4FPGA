@@ -13,7 +13,7 @@ ANF-Compiler uses a decoupled **zero-CGO two-process architecture**:
 | Component | Binary | Language & Dependencies | Responsibilities |
 | --- | --- | --- | --- |
 | **Compiler Core** | `anf-cc` / `anf-cc.exe` | C++17 (zero third-party libraries) | ONNX Protobuf parsing, static shape inference, full-graph operator compatibility preflight, IEEE-754 round-half-to-even (`rint_even`) quantization, WP486 `[-127, +127]` packing, fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduling, workload/DDR/URAM/4-Queue DAE latency analysis, and built-in VM verification |
-| **Unified Frontend** | `anf` / `anf.exe` | Pure Go (`CGO_ENABLED=0`) | Single standalone binary providing scriptable **CLI**, SSH-friendly interactive **TUI**, and embedded offline zero-CDN **Web UI**, with decoupled JSON multi-language catalogs (`zh-CN`, `en-US`, plus `--locales-dir` overrides) |
+| **Unified Frontend** | `anf` / `anf.exe` | Pure Go (`CGO_ENABLED=0`) | Single standalone binary providing scriptable **CLI**, SSH-friendly interactive **TUI**, with decoupled JSON multi-language catalogs (`zh-CN`, `en-US`, plus `--locales-dir` overrides) |
 
 The frontend discovers target backends, memory banks, supported operators, and tuning parameters dynamically from `anf-cc targets --json` and forwards compile options via generic `--param <id>=<value>` flags over a versioned JSON/NDJSON protocol. New hardware revisions can add backend parameters in C++ without modifying Go frontend code.
 
@@ -51,7 +51,7 @@ cd anf-compiler-v1.0.0-windows-amd64
 ```
 
 Package contents:
-- `anf` / `anf.exe` — Unified CLI / TUI / Web UI frontend
+- `anf` / `anf.exe` — Unified CLI / TUI frontend
 - `anf-cc` / `anf-cc.exe` — Native C++17 compiler core (auto-discovered next to `anf`, via `--core-bin`, `ANF_CORE_BIN`, `../core/build/`, or `PATH`)
 - `locales/zh-CN.json`, `locales/en-US.json` — External JSON language catalogs (also embedded inside `anf`)
 - `ANF_COMPILER_MANUAL.md`, `ANF_COMPILER_MANUAL.zh-CN.md` — Offline bilingual manuals
@@ -135,7 +135,7 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | `compat` | Analyze compatibility across frontend, core, optional `--bundle`, and `--hw-manifest` (`--ignore-compat`, `--json`) |
 | `targets` | Print JSON target schema, memory banks, supported ops, and parameter specs |
 | `inspect` | Parse ONNX graph and print shapes, opset, parameter count, suggested pipeline, and full-graph `compatibility` report |
-| `compile` | Run preflight compatibility check, compile ONNX to a v1.0.0 bundle, analyze metrics, and optionally verify on VM |
+| `compile` | Run preflight compatibility check, compile ONNX to a schema 1 bundle, analyze metrics, and optionally verify on VM |
 | `analyze` | Compute MACs, DDR read/write traffic, URAM/LUT peaks, and 4-Queue DAE latency for an existing bundle |
 | `verify` | Run built-in ANF-ISA v1 VM verification comparing physical NHWC16 outputs against `golden*` |
 
@@ -147,6 +147,8 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | `--out <dir>` | *(required)* | Output directory for the ANF deployment bundle |
 | `--target <id>` | `kv260` | Target hardware backend ID |
 | `--pipeline <mode>` | `auto` | `auto` \| `classification` \| `detection` |
+| `--compact-heads` | `false` | Filter supported detection heads during writeback |
+| `--nms-threshold <p>` | `0.10` | Shared pre-NMS confidence, 0 < p < 1. Requires `--compact-heads` |
 | `--sample <path>` | *(synthetic)* | Optional `float32` NCHW `.npy` calibration sample |
 | `--freq <MHz>` | `250.0` | Target PL clock frequency used for latency estimation |
 | `--single-bank` | `false` | Disable `ACT_BANK1` (restricts execution to single activation bank) |
@@ -191,17 +193,30 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **Responsive Hero Header:** On terminals with width ≥ 92 columns and height ≥ 28 rows, the left side displays the colored `ANF / Compiler` ASCII banner alongside a right-hand status card (target backend, core version, active language pill, and live compatibility status). Smaller terminals automatically collapse to a compact single-line header.
-- **Four Workbench Tabs:**
+- **Five Workbench Tabs:**
   1. **Compile** — Choose target hardware, edit `.onnx` path and output directory, inspect model summary and full-graph operator compatibility report (with per-node reasons and `→` modification hints).
   2. **Parameters** — Dynamically generated from the backend's `TargetSchema` (pipeline, calibration `.npy`, PL clock, dual bank, fusion toggles, Halo limit, VM verify).
   3. **Logs** — Live progress bar and streaming timestamped compiler diagnostics (including full incompatible-node listings if compilation is blocked).
   4. **Analysis** — Logical/physical MACs, instruction counts, CJK-aligned URAM/WGT/LUT utilization gauges, DDR traffic, 4-Queue DAE `SERIAL` vs `OVERLAP` latency, and opcode distribution.
+  5. **Software & Compat** — Press `a` to refresh the report. A missing bundle or manifest is pending until compilation finishes. An incompatible version or missing required capability fails the check. Explicit `anf compat --bundle PATH` checks remain strict.
+
+### Detection settings
+
+Inspect the ONNX graph in auto mode or select `detection` manually. Classification hides and omits detection options. Enable head filtering to edit **Pre-NMS confidence**. For a supported CrowdHuman export, run
+
+```bash
+anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --compact-heads --nms-threshold 0.35 --freq 300 --out models/crowd --verify
+```
+
+The compiler quantizes the same probability separately for each head. Check `compact.confidence` in `manifest.json` and inspect `compact_fallback` if output stays dense. DDR reservation covers all candidates. Lower thresholds typically increase write traffic.
+
+On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman uses the bundle confidence unless `runtime/detection.py --conf` overrides it. Dense inference defaults to 0.35. `--iou` independently controls overlap suppression (default 0.45). For a custom decoder, call `runner.set_compact_thresholds(p)` before inference and pass the same probability to PS decoding. Call `runner.set_compact_thresholds()` to restore compiled thresholds. See [KV260 validation](../verif/NMS-KV260.en.md).
 
 ### Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` or `1`–`4` | Switch tabs |
+| `Tab` / `Shift+Tab` or `1`–`5` | Switch tabs |
 | `↑` / `↓` (`k` / `j`) | Move selection cursor |
 | `Enter` / `Space` | Edit path/number, toggle boolean, or cycle enum/target |
 | `Esc` | Cancel current inline edit |
@@ -284,11 +299,12 @@ A compiled bundle directory contains:
 
 | File | Description |
 | --- | --- |
-| `manifest.json` | ABI metadata (`isa: "ANF-ISA-v1"`, `min_hw_version: "1.0"`, `layout: "nhwc16"`), tensor offsets, scales, and segment pointers |
+| `manifest.json` | ABI metadata (`isa: "ANF-ISA-v1"`, `min_hw_version` (dense `1.0`, compact `1.1.0`), `layout: "nhwc16"`), tensor offsets, scales, and segment pointers |
 | `program.bin` | Contiguous 256-bit `ANF-ISA v1` instruction stream |
 | `ddr_image.bin` | Initial packed DDR4 image (weights, LUTs, embedded program, and golden/input layout) |
-| `golden.bin`, `golden.npy` | Expected physical INT8 NHWC16 output bytes |
-| `golden_p16.npy` *(classification)* / `golden_heads.npz` *(detection)* | Logical expected outputs (`cls`, `box`, `dir` for VFE detection models) |
+| `golden.bin`, `golden.npy` | Reference output. Compact bundles store valid candidate bytes. With zero hits, `golden.bin` may be empty |
+| `golden_p16.npy` (classification) / `golden_heads.npz` (detection) | Padded classification output or logical detection head references |
+| `schedule_report.json` | Compiler scheduling report |
 | `sample_input.npy`, `input_nchw.npy` | Quantized NHWC16 and float32 NCHW sample inputs used for verification |
 
 On KV260, `runtime/run.sh` supports `--input-mode int8_nhwc16`, `fp32_nchw`, and `zero_copy`, plus `--iters <N>` and `--json <report.json>`. If `AXI_HUNG_LOCK` occurs on hardware, the runtime retains CMA memory and requires a system-level reset.

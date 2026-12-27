@@ -72,7 +72,7 @@ set isa_compat_u32 [expr {($isa_maj << 16) | ($isa_min << 8) | $isa_min_sw}]
 set build_meta_u32 [expr {($freq_mhz << 16) | ($board_id << 8) | ($use_mmcm ? 2 : 0) | ($dual_hp ? 1 : 0)}]
 set abi_caps_u32 0
 set active_caps {}
-foreach cname {CAPS_VALID DUAL_ACT_BANK DYN_LUT_8PAGE TIMING_300MHZ_ARCH} {
+foreach cname {CAPS_VALID DUAL_ACT_BANK DYN_LUT_8PAGE TIMING_300MHZ_ARCH ST_COMPACT} {
     if {[info exists cap_bits($cname)]} {
         set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits($cname))}]
         lappend active_caps $cname

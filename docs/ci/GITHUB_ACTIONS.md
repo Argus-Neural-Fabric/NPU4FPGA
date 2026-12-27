@@ -49,3 +49,13 @@ On real tag pushes, `gh release create` (or `gh release upload --clobber` on re-
 
 - Hardware FPGA flows (Vivado 2023.2 synthesis/bitstream, XSim UVM 1.2 regression) and KV260 on-board runs are **not** executed on GitHub-hosted runners and must be run on licensed local/lab workstations and hardware.
 - No proprietary `.onnx` models are stored in the repository; end-to-end model compilation parity across platforms should be validated locally before tagging major/minor releases.
+
+### Local checks for detection changes
+
+The compiler archives exclude board overlays, models and runtime demos. The hosted compatibility tests do not exercise the native NMS decoder. On Linux with NumPy and a C++17 compiler, run these additional checks from the repository root. See [hardware validation](../verif/NMS-KV260.en.md) for separate XSim and board coverage.
+
+```bash
+python3 scripts/check_compat.py --strict-all
+bash runtime/build_postproc.sh
+python3 runtime/test_postproc.py
+```

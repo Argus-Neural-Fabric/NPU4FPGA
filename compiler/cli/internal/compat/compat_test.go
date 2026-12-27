@@ -137,3 +137,34 @@ func TestPatchDiffAllowedAndMinorRejected(t *testing.T) {
 		t.Fatalf("expected major_mismatch FAIL, got %v %q", st, r)
 	}
 }
+
+func TestPendingBundlePriority(t *testing.T) {
+	dir := t.TempDir()
+	in := AnalyzeInput{Schema: validSchema(), BundleDir: dir}
+	check := func(expected Status) {
+		t.Helper()
+		rep := Analyze(in)
+		if rep.Overall != expected || rep.HasFailure != (expected == StatusFail) {
+			t.Fatalf("expected %s, got %+v", expected, rep)
+		}
+	}
+	check(StatusFail) // Explicit CLI validation remains strict.
+	in.AllowPendingBundle = true
+	for _, path := range []string{"", filepath.Join(dir, "future"), dir} {
+		in.BundleDir = path
+		check(StatusPending)
+	}
+	in.Schema.SchemaVersion = 99
+	check(StatusFail)
+	in.IgnoreCompat = true
+	check(StatusWarn)
+	in.IgnoreCompat = false
+	in.Schema = validSchema()
+	in.HWManifestPath = filepath.Join(dir, "missing.hw_manifest.json")
+	check(StatusFail)
+	in.HWManifestPath = ""
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(StatusFail)
+}

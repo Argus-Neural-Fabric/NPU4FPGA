@@ -18,7 +18,7 @@ This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 | Tensor/quantization compute & memory control | Relies on NumPy/Python runtime | Good, less natural for SIMD/DSP packing | Good | **Optimal** (native `-O3`, deterministic IEEE-754 `rint_even`, zero runtime deps) |
 | Standalone Win/Linux distribution | Requires Python + NumPy + ONNX env | Best (`CGO_ENABLED=0` static binary) | Painful cross-OS C/C++ linker & MinGW/glibc ABI | **Clean** (Go cross-compiles statically; C++17 builds with CMake on each OS with zero external libs) |
 | Frontend/core evolution & maintainability | Tightly coupled scripts | Single binary | Tight ABI coupling | **Best** (versioned JSON/NDJSON protocol + self-describing `TargetSchema` + generic `--param key=val`) |
-| SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI, SSH TUI, and embedded offline Web UI) |
+| SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI and SSH TUI) |
 | Compile speed (synthetic ResNet-18) | ~3.8s (NumPy) | — | — | **~1.3s** (deterministic across platforms) |
 
 **Conclusion**: A **zero-CGO two-process architecture** (`anf-cc` C++17 core + `anf` Go frontend communicating over JSON/NDJSON) avoids cross-platform CGO/ABI pain while achieving bit-exact determinism across platforms and supporting both SSH-only terminals and graphical browser workflows.
@@ -88,10 +88,12 @@ anf tui --onnx model.onnx --out bundle_dir
 > [!NOTE]
 > The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.
 
+For supported detection heads, use `--pipeline detection --compact-heads --nms-threshold 0.35`. Classification hides these controls in the TUI. Compact output requires `ST_COMPACT` on the board. See the [compiler manual](../docs/compiler/ANF_COMPILER_MANUAL.md#detection-settings).
+
 ## 4. Multi-Language (`i18n`) & Backend Extensibility
 
-- **Decoupled i18n**: No user-facing text is hardcoded in the TUI or Web UI. All labels, diagnostics (`diag.ANF_E_*`), progress stages (`log.stage.*`), and metric titles live in `cli/locales/zh-CN.json` and `cli/locales/en-US.json`. Add a new language by dropping `<lang>.json` into an external directory and passing `--locales-dir <dir> --lang <lang>`.
-- **Backend Registry (`TargetBackend` / `OpLoweringRegistry`)**: Implement `TargetBackend` in `core/include/anf/target_registry.hpp`, declare its `memory_banks()` and `param_schemas()`, and register it in `register_builtin_targets()`. Both the TUI and Web UI dynamically render the new backend's controls and memory bank gauges without frontend code changes.
+- **Decoupled i18n**: No user-facing text is hardcoded in the TUI. All labels, diagnostics (`diag.ANF_E_*`), progress stages (`log.stage.*`), and metric titles live in `cli/locales/zh-CN.json` and `cli/locales/en-US.json`. Add a new language by dropping `<lang>.json` into an external directory and passing `--locales-dir <dir> --lang <lang>`.
+- **Backend Registry (`TargetBackend` / `OpLoweringRegistry`)**: Implement `TargetBackend` in `core/include/anf/target_registry.hpp`, declare its `memory_banks()` and `param_schemas()`, and register it in `register_builtin_targets()`. The TUI dynamically renders the new backend's controls and memory bank gauges without frontend code changes.
 - **No Dynamic `.so`/`.dll` ABI Plugins (by design)**: To avoid cross-platform ABI fragility while maintaining strong version-evolution maintainability, extensibility uses a versioned JSON/NDJSON schema boundary + internal C++ registry.
 
 ## 5. Verification
@@ -109,7 +111,7 @@ To verify a compiled deployment bundle against its golden outputs using the buil
 anf verify --bundle /path/to/bundle_dir
 ```
 
-## 6. Empirical Verification Summary
+## 6. Empirical Verification Summary (historical, before compact writeback)
 
 ### Cross-Platform Build & Bit-Exact Determinism
 

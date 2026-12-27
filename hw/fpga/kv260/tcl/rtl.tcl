@@ -16,6 +16,7 @@ foreach name {
     frontend/npu_ctrl_csr.sv
     frontend/npu_dae_decode.sv
     frontend/npu_dae_sched.sv
+    axi/nhwc_anchor_compactor.sv
     axi/npu_data_bridge.sv
     frontend/npu_ifetch_ring.sv
     top/anf_npu_top.sv

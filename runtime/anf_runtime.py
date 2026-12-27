@@ -30,6 +30,7 @@ CAP_BITS = {
     "DUAL_HP": 3,
     "MMCM_CLK": 4,
     "TIMING_300MHZ_ARCH": 5,
+    "ST_COMPACT": 6,
 }
 
 REG_CTRL        = 0x00  # [0]=START, [1]=CANCEL
@@ -42,6 +43,8 @@ REG_SCHED_MODE  = 0x18
 REG_SIGNATURE   = 0x1C
 REG_DDR_LIMIT    = 0x20
 REG_HW_VERSION  = 0x24  # [31:16]=MAJOR, [15:8]=MINOR, [7:0]=PATCH (v1.0.0=0x00010000, v1.1.0=0x00010100)
+REG_COMPACT_THRESHOLD = 0x38  # bit 8 enables a shared signed INT8 override
+REG_COMPACT_STATUS = 0x3C     # bit 31 overflow, bits 19:0 emitted beats
 REG_ABI_CAPS    = 0x28  # capability bitmask (bit0=CAPS_VALID; legacy v1.0 reads 0x00000000)
 REG_ISA_COMPAT  = 0x2C  # [31:16]=ISA_MAJOR, [15:8]=ISA_MINOR, [7:0]=MIN_SW_MINOR
 REG_BUILD_GIT   = 0x30  # 32-bit Git short SHA
@@ -530,6 +533,16 @@ class ANFGraphRunner:
         bdir = pathlib.Path(bundle_dir)
         manifest = json.loads((bdir / "manifest.json").read_text())
         self._check_bundle_compat(manifest, ignore_compat=ignore_compat)
+        if "compact" in manifest:
+            if "ST_COMPACT" not in self.hw_capabilities:
+                raise CompatError("ST_COMPACT requires a compactor-enabled bitstream")
+            if manifest["compact"].get("format") != 1 or len(manifest["outputs"]) != 1:
+                raise ValueError("Unsupported compact record format")
+            out = manifest["outputs"][0]
+            if (out["layout"] != "anf_compact_v1" or int(out["ddr_offset"]) % 16 or
+                    out.get("storage_bytes") != out["size_bytes"] or
+                    not 0 < int(out["size_bytes"]) <= 0xfffff0 or int(out["size_bytes"]) % 16):
+                raise ValueError("Invalid compact output allocation")
         ddr_bytes = (bdir / "ddr_image.bin").read_bytes()
 
         limit = int(manifest["ddr_image_size"])
@@ -556,6 +569,8 @@ class ANFGraphRunner:
         self.mmio.write(REG_STREAM_OFF, off)
         self.mmio.write(REG_DDR_LIMIT, limit)
         self.mmio.write(REG_PROG_LEN, count)
+        if "compact" in manifest:
+            self.mmio.write(REG_COMPACT_THRESHOLD, 0)
         self.manifest, self.bundle_dir = manifest, bdir
         return phys_base
 
@@ -664,7 +679,39 @@ class ANFGraphRunner:
         if getattr(self.cma_buf, "cacheable", False):
             _sync_cma_range(self.cma_buf, off, len(raw), is_flush=True)
 
+    def set_compact_thresholds(self, confidence=None):
+        """Override only the PL prefilter. Apply the requested probability again in PS."""
+        self._guard()
+        if not self.manifest or "compact" not in self.manifest:
+            raise ValueError("Load a compact bundle first")
+        value = 0
+        if confidence is not None:
+            import math
+            if not 0 < confidence < 1:
+                raise ValueError("confidence must be between zero and one")
+            logit = math.log(confidence / (1.0 - confidence))
+            # One conservative cutoff for all scales. Include one extra bin for
+            # floating-point roundoff at exact boundaries.
+            q = min(math.floor(logit / h["branches"][0]["scale"]) - 1
+                    for h in self.manifest["compact"]["heads"])
+            value = 0x100 | (max(-128, min(127, q)) & 255)
+        self.mmio.write(REG_COMPACT_THRESHOLD, value)
+
+    def _compact_view(self):
+        status = int(self.mmio.read(REG_COMPACT_STATUS))
+        if status & 0x80000000:
+            raise RuntimeError("Compact output overflow: discard the entire frame")
+        meta = self.manifest["outputs"][0]
+        off, length = int(meta["ddr_offset"]), (status & 0xfffff) * 16
+        if length > int(meta["size_bytes"]) or status & 0x7ff00000:
+            raise RuntimeError("Invalid compact output status")
+        if length and getattr(self.cma_buf, "cacheable", False):
+            _sync_cma_range(self.cma_buf, off, length, is_flush=False)
+        return np.asarray(self.cma_buf[off:off+length]).view(np.uint8)
+
     def read_raw_output_span(self) -> np.ndarray:
+        if "compact" in self.manifest:
+            return self._compact_view().view(np.int8).copy()
         start = int(self.manifest["outputs"][0]["ddr_offset"])
         length = sum(m.get("storage_bytes", m["size_bytes"]) for m in self.manifest["outputs"])
         if getattr(self.cma_buf, "cacheable", False):
@@ -672,6 +719,10 @@ class ANFGraphRunner:
         return np.asarray(self.cma_buf[start:start + length]).view(np.int8).copy()
 
     def _read_outputs(self, dequantize, raw_nhwc16: bool = False):
+        if "compact" in self.manifest:
+            # Packed bytes have different scales. The view expires at the next
+            # inference or close. Dequantization belongs to the sparse decoder.
+            return self._compact_view()
         outputs = {}
         for meta in self.manifest["outputs"]:
             off, length = int(meta["ddr_offset"]), int(meta["size_bytes"])
@@ -782,6 +833,8 @@ class ANFGraphRunner:
         perf["input_us"] = (t_input - t_wall0) * 1e6
         perf["execute_us"] = (t_execute - t_input) * 1e6
         perf["output_us"] = wall_us - (t_execute - t_wall0) * 1e6
+        if "compact" in self.manifest:
+            perf["candidate_bytes"] = out_raw.nbytes
         perf["wall_us"] = wall_us
         perf["status"] = status
         perf["freq_mhz"] = self.freq_mhz

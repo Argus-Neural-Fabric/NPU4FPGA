@@ -18,7 +18,7 @@
 | 张量/量化计算与内存控制 | 依赖 NumPy 与 Python 环境 | 可用，但打包与 SIMD 生态弱 | 强 | **最优**（原生 `-O3`、精确 IEEE-754 `rint_even`、零运行时依赖） |
 | Win/Linux 独立单文件分发 | 需配 Python/NumPy/ONNX 环境 | 最优（`CGO_ENABLED=0`） | 跨平台交叉链接与 ABI 极易踩坑 | **清晰可控**（Go 零成本交叉编译；C++17 零外部库 CMake 本地构建） |
 | 前端/核心解耦与演进可维护性 | 强耦合脚本 | 单体二进制 | ABI 紧耦合 | **最优**（版本化 JSON/NDJSON 协议 + 自描述 `TargetSchema` + 通用 `--param key=val`） |
-| SSH 与图形界面适应性 | 仅命令行 | 优秀（TUI + Web） | 优秀 | **优秀**（单一 `anf` 可执行文件兼顾 CLI、SSH TUI 与内嵌离线 Web UI） |
+| SSH 与图形界面适应性 | 仅命令行 | 优秀（TUI + Web） | 优秀 | **优秀**（单一 `anf` 可执行文件兼顾 CLI 与 SSH TUI） |
 | 编译耗时（合成 ResNet-18） | ~3.8s（NumPy） | — | — | **~1.3s**（三平台输出逐字节一致） |
 
 **结论**：采用 **无 CGO 的 C++17 核心 + Go 统一前端** 双进程架构，通过 Schema 自描述 JSON/NDJSON 协议解耦，规避跨平台 CGO/ABI 维护风险，同时满足独立分发、SSH 轻量操作与图形化编译需求，并在三平台保持逐字节确定性一致。
@@ -88,10 +88,12 @@ anf tui --onnx model.onnx --out bundle_dir
 > [!NOTE]
 > 内嵌 Web UI（`anf web`）已在 **v1.1.0** 移除（`BREAKING CHANGE`）。运行 `anf web` 会打印迁移至 `anf tui` 的提示并以退出码 `2` 退出。
 
+受支持的检测头可使用 `--pipeline detection --compact-heads --nms-threshold 0.35`。分类模式会隐藏这些选项。筛选包需要板端支持 `ST_COMPACT`。详见[编译器手册](ANF_COMPILER_MANUAL.zh-CN.md#检测模式与阈值)。
+
 ## 4. 多语言（i18n）与后端可扩展性
 
-- **非硬编码多语言**：TUI 与 Web UI 中的所有界面文字、错误诊断（`diag.ANF_E_*`）、阶段日志（`log.stage.*`）与指标标题均来自 `cli/locales/zh-CN.json` 与 `cli/locales/en-US.json`（单元测试强制校验双语键名与占位符 100% 一致）。社区新增语言时只需放入 `<lang>.json` 并通过 `--locales-dir <dir> --lang <lang>` 加载，无需重新编译。
-- **后端与算子注册表（`TargetBackend` / `OpLoweringRegistry`）**：后续演进硬件版本时，只需在 `core/include/anf/target_registry.hpp` 接口下实现新 `TargetBackend`、声明其 `memory_banks()` 与 `param_schemas()` 并注册到 `register_builtin_targets()`，TUI 与 Web UI 即可自动适配新参数与存储水位条。
+- **非硬编码多语言**：TUI 中的所有界面文字、错误诊断（`diag.ANF_E_*`）、阶段日志（`log.stage.*`）与指标标题均来自 `cli/locales/zh-CN.json` 与 `cli/locales/en-US.json`（单元测试强制校验双语键名与占位符 100% 一致）。社区新增语言时只需放入 `<lang>.json` 并通过 `--locales-dir <dir> --lang <lang>` 加载，无需重新编译。
+- **后端与算子注册表（`TargetBackend` / `OpLoweringRegistry`）**：后续演进硬件版本时，只需在 `core/include/anf/target_registry.hpp` 接口下实现新 `TargetBackend`、声明其 `memory_banks()` 与 `param_schemas()` 并注册到 `register_builtin_targets()`，TUI 即可自动适配新参数与存储水位条。
 - **暂不做动态 `.so/.dll` 插件**：为避免跨平台动态库 ABI 碎裂风险，本版以「Schema 驱动协议边界 + 内部 C++ 注册表」兼顾演进可维护性与社区易贡献度。
 
 ## 5. 校验与测试
@@ -109,7 +111,7 @@ ctest --test-dir compiler/core/build --output-on-failure
 anf verify --bundle /path/to/bundle_dir
 ```
 
-## 6. 实测验证结果
+## 6. 实测验证结果（筛选功能加入前的历史数据）
 
 ### 三平台构建与逐字节确定性（SHA-256 三方一致）
 

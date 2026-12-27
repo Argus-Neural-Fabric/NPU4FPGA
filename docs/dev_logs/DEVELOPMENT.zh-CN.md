@@ -2,6 +2,12 @@
 
 [返回 README](../overview/README.zh-CN.md) · [English](DEVELOPMENT.md)
 
+## 未发布 · KV260 可选检测头筛选
+
+- 编译器按全部命中预留空间，对支持的导出布局生成 `ST_COMPACT`，默认仍输出稠密张量。TUI 区分分类与检测，输出包尚未生成时显示“待验证”。
+- PL 按量化分数粗筛，PS 使用完整类别分数解码并执行 NMS。部署筛选包前需确认位流支持能力位 6。
+- [实板数据与仿真覆盖](../verif/NMS-KV260.md)包含新版 300 MHz 时序结果。以下历史条目记录的是各自当时的构建。
+
 ## NEXT (2026-12-27) — v1.1.0 兼容契约、动态 LUT 换页、三平台 CI 与 300 MHz 实板验证
 
 `next` 开发里程碑（PR #10–#16）：完成 `v1.1.0` 软硬件兼容性契约、8 页 Belady 动态 LUT 换页、移除内嵌 Web UI（`BREAKING CHANGE`）、三平台 GitHub Actions CI 与自动发包（双 Linux 架构统一锁定 `glibc 2.17`），并在 KV260 实板上完成 **300 MHz** 微指令与真实 ONNX 模型全模式验证。

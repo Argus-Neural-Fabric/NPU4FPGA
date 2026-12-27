@@ -22,6 +22,11 @@ module npu_dae_decode (
     logic [15:0] multiplier;
     logic [4:0] rounds;
     logic [48:0] ddr_end;
+    wire compact = d.q_class == 2 && d.sub_op == 3;
+    wire [1:0] compact_mode = d.op_flags[3:2];
+    wire [8:0] sc = {1'b0,d.cb_start}, pay = {1'b0,d.cb_end};
+    // Check the ACT span independently of the variable DDR output length.
+    // Use the existing iterative multiplier to avoid adding DSPs to decode.
     wire strided = (d.q_class == 1 || d.q_class == 2) && d.is_strided;
     wire [32:0] block_end = {1'b0,d.ddr_offset}+{9'b0,d.xfer_bytes};
     always_ff @(posedge clk) begin
@@ -29,7 +34,25 @@ module npu_dae_decode (
             rounds <= 0;
             checked <= 0;
         end else if (!checked) begin
-            if (!strided) begin
+            if (compact) begin
+                if (rounds == 0) begin
+                    distance <= 0;
+                    stride <= (48'(d.w)+3)>>2;
+                    multiplier <= {8'b0,d.cb};
+                    rounds <= 1;
+                    ddr_end <= {16'd0,block_end};
+                end else if (rounds == 6) begin
+                    stride <= distance[47:0];
+                    distance <= 0;
+                    multiplier <= d.count;
+                    rounds <= 7;
+                end else if (rounds < 18) begin
+                    if (multiplier[0]) distance <= distance+stride;
+                    stride <= stride << 1;
+                    multiplier <= multiplier >> 1;
+                    rounds <= rounds+1'b1;
+                end else checked <= 1;
+            end else if (!strided) begin
                 length <= {16'd0,d.xfer_bytes};
                 ddr_end <= {16'd0,block_end};
                 checked <= 1;
@@ -70,14 +93,27 @@ module npu_dae_decode (
                 else if (!last_i && d.sub_op == 0) fault_o = 3;
             end
             1,2: begin
-                if (d.sub_op > 2) fault_o = 1;
+                if (d.sub_op > 2 && !compact) fault_o = 1;
+                else if (compact && (|d.hdr_rsvd || d.op_flags[5] || d.op_flags[1] || d.wgt_half ||
+                         |d.ddr_offset[3:0] || |d.xfer_bytes[3:0] || d.xfer_bytes == 0 ||
+                         |d.ddr_stride[31:8] || d.x0 != 0 || d.w == 0 || d.w > 1024 ||
+                         d.count == 0 || ({1'b0,d.y0}+{1'b0,d.count}) > 1024 ||
+                         d.cb < 2 || d.cb > 16 || distance != 48'(d.sram_span) ||
+                         (d.op_flags[4] ?
+                            (compact_mode != 0 || d.cb != 2 || d.cb0 != 1 || sc != 3 || pay != 6) :
+                          compact_mode == 2 ?
+                            (d.cb != 6 || d.cb0 != 2 || sc != 18 || pay != 4) :
+                            (compact_mode == 3 || sc == 0 || sc > 128 || pay == 0 ||
+                             9'(d.cb0) != ((sc+9'd15)>>4) ||
+                             9'(d.cb) != 9'(d.cb0)+((pay+9'd15)>>4) ||
+                             (compact_mode == 0 && sc+pay > 12))))) fault_o = 2;
                 else if (|d.rsvd || d.space == 3 || (d.space == 1 && d.q_class == 2)
                          || d.is_strided != (d.sub_op == 2) || (d.is_strided && (d.count == 0))
                          || (d.space == 1 && (d.sub_op == 1 || |d.sram_span ||
                              length + {20'b0,d.sram_addr} > 40'd524288))
                          || (d.space != 1 && (|d.sram_addr[5:0] ||
                              d.sram_addr[19:6]+{1'b0,d.sram_span} > 15'd8192 ||
-                             length > {20'b0,d.sram_span,6'b0}))
+                             (!compact && length > {20'b0,d.sram_span,6'b0})))
                          || (d.sub_op == 1 && d.xfer_bytes != 0 && (d.x0 >= d.w ||
                              d.cb_start > d.cb0 || d.cb0 >= cb_end || cb_end > d.cb))) fault_o = 2;
                 else if (d.xfer_bytes != 0 && ddr_end > {17'b0,limit_i}) fault_o = 5;

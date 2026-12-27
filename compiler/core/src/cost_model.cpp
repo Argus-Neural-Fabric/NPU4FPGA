@@ -116,7 +116,7 @@ uint64_t estimate_cmd_cycles(const isa::DecodedCmd& d, int axi_latency_cycles) {
     uint8_t q = d.q_class();
     uint8_t op = d.sub_op();
     if (q == isa::LD || q == isa::ST) {
-        return estimate_dma_transfer_cycles(isa::dma_size(d), axi_latency_cycles);
+        return estimate_dma_transfer_cycles(isa::dma_byte_bound(d), axi_latency_cycles);
     }
     if (q == isa::CONV) {
         return estimate_conv_op_cycles(d.get("out_h"), d.get("out_w"),

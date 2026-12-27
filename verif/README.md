@@ -67,9 +67,9 @@ It is designed as a reusable verification harness so developers can refactor int
 | [`uvm/anf_env.svh`](uvm/anf_env.svh) | Top UVM environment wiring agents, memory model, scoreboard, coverage subscriber, reset helper (`apply_reset`), and IRQ waiter (`wait_irq_done`). |
 | [`uvm/anf_base_seq.svh`](uvm/anf_base_seq.svh) | Reusable AXI4-Lite CSR read/write sequences (`anf_csr_rd_seq`, `anf_csr_wr_seq`). |
 | [`uvm/anf_tests.svh`](uvm/anf_tests.svh) | Base test class (`anf_base_test`) with CSR/ISA helpers plus `anf_smoke_test`, `anf_fault_test`, and `anf_bundle_test`. |
-| [`tools/anf_micro_gen.cpp`](tools/anf_micro_gen.cpp) | Standalone C++17 stimulus generator reusing `compiler/core/src/vm_interpreter.cpp` (via `#include`) and linking `compiler/core/src/anf_isa.cpp` to emit 8 micro-ISA bundles with VM-computed golden DDR images. |
+| [`tools/anf_micro_gen.cpp`](tools/anf_micro_gen.cpp) | Standalone C++17 stimulus generator reusing `compiler/core/src/vm_interpreter.cpp` (via `#include`) and linking `compiler/core/src/anf_isa.cpp` to emit 11 micro-ISA bundles with VM-computed golden DDR images. |
 | [`scripts/run_xsim.sh`](scripts/run_xsim.sh) | Single-test Vivado 2023.2 XSim compile (`xvlog`), elaborate (`xelab`), simulate (`xsim`), and UVM error-check driver. |
-| [`scripts/run_regression.sh`](scripts/run_regression.sh) | Full regression runner executing smoke, fault suite, all 8 micro-ISA bundles (`OVERLAP+STRESS` and `SERIAL`), and optional real ONNX bundles. |
+| [`scripts/run_regression.sh`](scripts/run_regression.sh) | Full regression runner executing smoke, fault suite, all 11 micro-ISA bundles (`OVERLAP+STRESS` and `SERIAL`), and optional real ONNX bundles. |
 
 ---
 
@@ -91,7 +91,7 @@ g++ -std=c++17 -O2 -Icompiler/core/include \
     compiler/core/src/anf_isa.cpp \
     -o /tmp/anf_micro_gen
 
-# Emit 8 micro-ISA bundles + meta.env + ddr_init.bin + ddr_golden.bin
+# Emit 11 micro-ISA bundles + meta.env + ddr_init.bin + ddr_golden.bin
 /tmp/anf_micro_gen /tmp/anf_bundles
 ```
 
@@ -103,7 +103,9 @@ BUNDLE_DIR=/tmp/anf_bundles \
 ./verif/scripts/run_regression.sh
 ```
 
-This compiles the XSim snapshot once and runs **18 built-in tests** (`anf_smoke_test`, `anf_fault_test`, and 8 micro-ISA bundles × 2 scheduling modes).
+This compiles the XSim snapshot once and runs **24 built-in tests** (`anf_smoke_test`, `anf_fault_test`, and 11 micro-ISA bundles × 2 scheduling modes).
+
+Five synthetic ONNX fixtures were run separately under both schedules. These ten runs are additional to the built-in 24. See [KV260 validation and reproduction commands](../docs/verif/NMS-KV260.en.md).
 
 ### Step 3 — Include a Real Compiled ONNX Model (Optional)
 
@@ -141,8 +143,8 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 
 | Test Name | Scheduling / Stress | What It Verifies |
 | --- | --- | --- |
-| `anf_smoke_test` | `SERIAL` + `OVERLAP`, AXI-Lite `AW`/`W` skew | `MAGIC` (`0x414E4631`) / `VERSION` (`0x00010000`) CSR readback, minimal `LD -> ST -> END` round-trip, `irq_done` & `perf[0]`. |
-| `anf_fault_test` | Dedicated 9-case sequence | Zero `count`, unaligned `stream_off`, out-of-range `stream_off`, unknown opcode decode fault, unaligned DMA offset, DMA out-of-bounds, AXI read `SLVERR`, AXI write `SLVERR`, mid-flight `CANCEL` drain, and clean post-fault recovery. |
+| `anf_smoke_test` | `SERIAL` + `OVERLAP`, AXI-Lite `AW`/`W` skew | `MAGIC` (`0x414E4631`) / `VERSION` (`0x00010100`) CSR readback, minimal `LD -> ST -> END` round-trip, `irq_done` & `perf[0]`. |
+| `anf_fault_test` | Fault injection and compact-store cancellation | Zero `count`, unaligned `stream_off`, out-of-range `stream_off`, unknown opcode decode fault, unaligned DMA offset, DMA out-of-bounds, AXI read `SLVERR`, AXI write `SLVERR`, mid-flight `CANCEL` drain, and clean post-fault recovery. |
 | `anf_bundle_test` (`micro_conv_s1`) | `OVERLAP+STRESS` & `SERIAL` | Stride-1 3×3 convolution, bias/scale epilogue, URAM bank load/store. |
 | `anf_bundle_test` (`micro_conv_s2_tdp_lut`) | `OVERLAP+STRESS` & `SERIAL` | Stride-2 convolution using 4-SubBank TDP 1-cycle fetch + 8-page activation LUT load & lookup. |
 | `anf_bundle_test` (`micro_vec_all`) | `OVERLAP+STRESS` & `SERIAL` | `nhwc_vec_engine` operators: MaxPool, AvgPool, EW Add/Sub/Min/Max/Mul (including broadcast on `MODE_EW_MUL`), ReLU, and shared LUT path. |
@@ -151,6 +153,9 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `anf_bundle_test` (`micro_lut_reload`) | `OVERLAP+STRESS` & `SERIAL` | Dynamic LUT paging across >8 distinct tables (12 LUTs, slot eviction + reload) alternating `CONV(FLAG_ACT_LUT)` and `VEC(OP_G_ACT_LUT)`. |
 | `anf_bundle_test` (`micro_add_post_lut`) | `OVERLAP+STRESS` & `SERIAL` | Dual-scale `OP_G_EW_ADD` with fused `FLAG_ACT_LUT` post-LUT covering saturation and round-half-to-even boundaries. |
 | `anf_bundle_test` (`micro_lut_prefetch`) | `OVERLAP+STRESS` & `SERIAL` | `K=2` ping-pong LUT staging prefetch across 10 distinct LUTs with eviction and revisit under AXI stress. |
+| `micro_compact` | `OVERLAP+STRESS` & `SERIAL` | Mixed hits and candidate payloads |
+| `micro_compact_empty` | Both schedules | No hits and zero valid beats |
+| `micro_compact_overflow` | Both schedules | Whole-record boundary and overflow status |
 | `anf_bundle_test` (Real ONNX via `MODEL_DIR`) | `OVERLAP+STRESS` | End-to-end neural network inference (e.g., LeNet) compared byte-for-byte against `anf-cc --verify` `golden_raw.bin`. |
 
 ---
@@ -166,7 +171,7 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `SNAP_NAME` | `anf_uvm_snap` | Elaborated XSim snapshot name. |
 | `SKIP_COMPILE` | `0` | Set to `1` to skip `xvlog`/`xelab` when only switching `UVM_TESTNAME` or plusargs. |
 | `UVM_VERBOSITY` | `UVM_LOW` | Passed to `--testplusarg UVM_VERBOSITY=...` (`UVM_LOW`, `UVM_MEDIUM`, `UVM_HIGH`). |
-| `BUNDLE_DIR` | `${WORK_DIR}/bundles` | Directory containing the 8 micro-ISA subdirectories generated by `anf_micro_gen`. |
+| `BUNDLE_DIR` | `${WORK_DIR}/bundles` | Directory containing the 11 micro-ISA subdirectories generated by `anf_micro_gen`. |
 | `MODEL_DIR` | *(empty)* | Optional directory containing a real compiled bundle (`ddr_image.bin`, `golden_raw.bin`, `meta.env`). |
 
 ### Runtime Plusargs (`anf_bundle_test`)

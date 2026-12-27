@@ -156,7 +156,7 @@ DecodedCmd decode(const RawWord& raw) {
         }
         d.fields[f.name] = v;
     }
-    static constexpr uint8_t MAX_OP[5] = {2, 2, 2, 1, 12};
+    static constexpr uint8_t MAX_OP[5] = {2, 2, ST_COMPACT, 1, 12};
     uint8_t op = d.sub_op();
     isa_check(op <= MAX_OP[q], "BAD_OPCODE");
 
@@ -173,7 +173,25 @@ DecodedCmd decode(const RawWord& raw) {
         } else {
             isa_check((d.get("sram_addr") % 64ULL) == 0);
             isa_check(d.get("sram_addr") / 64ULL + d.get("sram_span") <= 8192ULL);
-            isa_check(dma_size(d) <= d.get("sram_span") * 64ULL);
+            if (q == ST && op == ST_COMPACT) {
+                const auto flags = d.get("op_flags"), mode = (flags >> 2) & 3;
+                const auto w = d.get("w"), h = d.get("count"), cb = d.get("cb");
+                const auto sc = d.get("cb_start"), pay = d.get("cb_end");
+                isa_check(!(flags & 0x22) && !d.get("wgt_half") && !d.get("x0") &&
+                          d.get("ddr_stride") < 256 && !(d.get("ddr_offset") & 15) &&
+                          d.get("xfer_bytes") && !(d.get("xfer_bytes") & 15));
+                isa_check(w && w <= 1024 && h && h + d.get("y0") <= 1024 &&
+                          cb >= 2 && cb <= 16 && d.get("sram_span") == h * ((w+3)/4) * cb);
+                if (flags & COMPACT_YOLO5)
+                    isa_check(mode == 0 && cb == 2 && d.get("cb0") == 1 && sc == 3 && pay == 6);
+                else if (mode == ANCHOR_3D_6A)
+                    isa_check(cb == 6 && d.get("cb0") == 2 && sc == 18 && pay == 4);
+                else {
+                    isa_check(mode <= 1 && sc && sc <= 128 && pay &&
+                              d.get("cb0") == (sc+15)/16 && cb == d.get("cb0") + (pay+15)/16);
+                    isa_check(mode == PIXEL_MULTI_BEAT || sc + pay <= 12);
+                }
+            } else isa_check(dma_size(d) <= d.get("sram_span") * 64ULL);
             if (op == 1 && d.get("xfer_bytes") > 0) {
                 uint64_t end = d.get("cb_end") ? d.get("cb_end") : d.get("cb");
                 isa_check(d.get("w") > d.get("x0") &&
@@ -212,6 +230,14 @@ DecodedCmd decode(const RawWord& raw) {
         }
     }
     return d;
+}
+
+uint64_t dma_byte_bound(const DecodedCmd& d) {
+    if (d.q_class()!=ST || d.sub_op()!=ST_COMPACT) return dma_size(d);
+    const auto flags=d.get("op_flags"), mode=(flags>>2)&3;
+    const auto beats=(flags&COMPACT_YOLO5) ? 3 : mode==ANCHOR_3D_6A ? 6 :
+                     mode==PIXEL_MULTI_BEAT ? 1+d.get("cb") : 1;
+    return std::min(d.get("xfer_bytes"), d.get("w")*d.get("count")*beats*16);
 }
 
 uint64_t dma_size(const DecodedCmd& d) {
@@ -434,6 +460,7 @@ std::string sub_op_name(uint8_t q_class, uint8_t sub_op, uint8_t op_flags) {
         if (sub_op == 0) return "ST_LINEAR";
         if (sub_op == 1) return "ST_2D";
         if (sub_op == 2) return "ST_STRIDED";
+        if (sub_op == ST_COMPACT) return "ST_COMPACT";
     } else if (q_class == CONV) {
         if (sub_op == 0) return "CONV2D";
         if (sub_op == 1) return "GEMM";

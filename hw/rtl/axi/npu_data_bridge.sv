@@ -17,6 +17,8 @@ module npu_data_bridge
     input  wire                   rst_n,
 
     input  wire                   host_start_pulse,
+    input  wire [31:0]            compact_threshold,
+    output wire [31:0]            compact_status,
     input  wire [AXI_ADDR_W-1:0]  ddr_base,
     output logic                  dma_error,
 
@@ -462,7 +464,8 @@ module npu_data_bridge
         WR_SETUP2  = 3'd2,
         WR_ST_CMD  = 3'd3,
         WR_ST_FAST = 3'd4,
-        WR_ST_DONE = 3'd5
+        WR_ST_DONE = 3'd5,
+        WR_ROW     = 3'd6
     } wr_state_t;
 
     wr_state_t wr_state;
@@ -506,6 +509,26 @@ module npu_data_bridge
     logic                  st_pipe0_v, st_pipe1_v, st_pipe2_v, st_pipe3_v;
     logic [1:0]            st_pipe0_sb, st_pipe1_sb, st_pipe2_sb, st_pipe3_sb;
     logic [19:0]           st_rd_words_left, st_tx_words_left;
+
+    logic wr_compact;
+    // Serial width x blocks during setup. Reuse the existing block multiplier
+    // for rows x row_words. No new multiplier on the store datapath.
+    logic [4:0] row_factor;
+    logic [15:0] row_term;
+    wire compact_ready, compact_done, c_cmd, c_valid, c_last;
+    wire [AXI_ADDR_W-1:0] c_addr;
+    wire [23:0] c_len;
+    wire [127:0] c_data;
+    nhwc_anchor_compactor #(.AW(AXI_ADDR_W)) u_compactor (
+        .clk, .rst_n, .start(wr_state==WR_IDLE && gp_wr_cmd_valid && gp_wr_cmd.sub_op==3),
+        .cfg(gp_wr_cmd), .base(ddr_base), .threshold(compact_threshold),
+        .valid(wr_state==WR_ST_FAST && wr_compact && st_cnt!=0),
+        .last(st_tx_words_left==1), .din(st_fifo[st_rd_ptr]),
+        .ready(compact_ready), .done(compact_done), .status(compact_status),
+        .cmd_valid(c_cmd), .cmd_addr(c_addr), .cmd_len(c_len),
+        .data_valid(c_valid), .data_last(c_last), .data_out(c_data),
+        .cmd_ready(dma_wr.cmd_ready), .data_ready(dma_wr.data_ready), .wr_done(dma_wr.done)
+    );
 
     wire [3:0] st_occupancy = st_cnt + {3'd0, st_pipe0_v} + {3'd0, st_pipe1_v} + {3'd0, st_pipe2_v} + {3'd0, st_pipe3_v};
     wire       st_can_issue = (wr_state == WR_ST_FAST) &&
@@ -584,10 +607,20 @@ module npu_data_bridge
 
             default: ;
         endcase
+        if (wr_compact) begin
+            dma_wr.cmd_valid  = c_cmd;
+            dma_wr.cmd_addr   = c_addr;
+            dma_wr.cmd_len    = c_len;
+            dma_wr.cmd_tag    = 4'd4;
+            dma_wr.data_valid = c_valid;
+            dma_wr.data_in    = c_data;
+            dma_wr.data_last  = c_last;
+        end
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            wr_compact       <= 0;
             wr_state         <= WR_IDLE;
             gp_wr_done       <= 1'b0;
             wr_phys_addr     <= '0;
@@ -657,6 +690,7 @@ module npu_data_bridge
                             automatic logic [15:0] cnt    = gp_wr_cmd.strided ? ((gp_wr_cmd.count == 16'd0) ? 16'd1 : gp_wr_cmd.count) : 16'd1;
                             automatic logic [23:0] bwords = (blen + 24'd15) >> 4;
 
+                            wr_compact <= gp_wr_cmd.sub_op == 3;
                             wr_phys_addr   <= ddr_base + {{(AXI_ADDR_W-32){1'b0}}, gp_wr_cmd.ddr_addr};
                             wr_sram_addr   <= gp_wr_cmd.sram_addr;
                             wr_block_len   <= blen;
@@ -671,14 +705,32 @@ module npu_data_bridge
                             wr_cb0         <= gp_wr_cmd.cb0;
                             wr_cb_start    <= gp_wr_cmd.cb_start;
                             wr_cb_end      <= gp_wr_cmd.cb_end;
+                            if (gp_wr_cmd.sub_op == 3) begin
+                                wr_x0 <= 0;
+                                wr_y0 <= 0;
+                                wr_cb0 <= 0;
+                                wr_cb_start <= 0;
+                                wr_cb_end <= gp_wr_cmd.cb;
+                                wr_blocks_left <= gp_wr_cmd.count;
+                                wr_block_words <= 0;
+                                row_factor <= gp_wr_cmd.cb[4:0];
+                                row_term <= w_eff;
+                            end
 
                             if (blen == 24'd0) begin
                                 gp_wr_done <= 1'b1;
                                 wr_state   <= WR_IDLE;
                             end else begin
-                                wr_state       <= WR_SETUP;
+                                wr_state       <= gp_wr_cmd.sub_op == 3 ? WR_ROW : WR_SETUP;
                             end
                         end
+                    end
+
+                    WR_ROW: begin
+                        if (row_factor[0]) wr_block_words <= wr_block_words + {4'b0,row_term};
+                        row_term <= row_term << 1;
+                        row_factor <= row_factor >> 1;
+                        if (row_factor == 1) wr_state <= WR_SETUP;
                     end
 
                     WR_SETUP: begin
@@ -692,10 +744,10 @@ module npu_data_bridge
                     end
 
                     WR_ST_CMD: begin
-                        if (dma_wr.cmd_ready) begin
+                        if (wr_compact || dma_wr.cmd_ready) begin
                             wr_done_seen     <= 1'b0;
-                            st_rd_words_left <= wr_block_words;
-                            st_tx_words_left <= wr_block_words;
+                            st_rd_words_left <= wr_compact ? wr_total_words[19:0] : wr_block_words;
+                            st_tx_words_left <= wr_compact ? wr_total_words[19:0] : wr_block_words;
                             st_rd_ptr        <= 3'd0;
                             st_wr_ptr        <= 3'd0;
                             st_cnt           <= 4'd0;
@@ -710,7 +762,7 @@ module npu_data_bridge
                     WR_ST_FAST: begin
                         automatic logic do_issue = ag_wr_step;
                         automatic logic do_push  = st_pipe3_v;
-                        automatic logic do_pop   = (st_cnt != 4'd0) && dma_wr.data_ready;
+                        automatic logic do_pop   = (st_cnt != 4'd0) && (wr_compact ? compact_ready : dma_wr.data_ready);
 
                         if (dma_wr.done)
                             wr_done_seen <= 1'b1;
@@ -743,7 +795,10 @@ module npu_data_bridge
                             default: st_cnt <= st_cnt;
                         endcase
 
-                        if (do_pop && (st_tx_words_left == 20'd1)) begin
+                        if (wr_compact && compact_done) begin
+                            gp_wr_done <= 1'b1;
+                            wr_state <= WR_IDLE;
+                        end else if (!wr_compact && do_pop && (st_tx_words_left == 20'd1)) begin
                             if (dma_wr.done || wr_done_seen) begin
                                 if (wr_blocks_left <= 16'd1) begin
                                     gp_wr_done <= 1'b1;

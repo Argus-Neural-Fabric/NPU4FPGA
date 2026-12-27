@@ -97,6 +97,9 @@ package anf_rtl_types_pkg;
         logic [7:0]            cb0;
         logic [7:0]            cb_start;
         logic [7:0]            cb_end;
+        logic [5:0]            sub_op;
+        logic [5:0]            op_flags;
+        logic [2:0]            head_id;
     } anf_dma_cmd_t;
 endpackage
 

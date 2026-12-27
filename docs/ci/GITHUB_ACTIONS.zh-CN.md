@@ -49,3 +49,13 @@ NPU4FPGA 在 [`.github/workflows/`](../../.github/workflows) 下维护两套 Git
 
 - FPGA 硬件流程（Vivado 2023.2 综合/位流、XSim UVM 1.2 回归）与 KV260 实板测试**不在** GitHub 托管运行器上执行，须在具备许可证的本地/实验环境及硬件上完成。
 - 仓库不保存专有 `.onnx` 模型；重大或次版本打标前，建议在本地额外完成三平台真实模型端到端编译 SHA-256 一致性核对。
+
+### 检测功能的本地检查
+
+编译器归档不包含位流、模型和板端示例。托管 CI 的兼容性测试未覆盖原生 NMS 解码库。在已安装 NumPy 与 C++17 编译器的 Linux 环境中，从仓库根目录补充执行以下检查。XSim 与实板覆盖范围见[硬件验收记录](../verif/NMS-KV260.md)。
+
+```bash
+python3 scripts/check_compat.py --strict-all
+bash runtime/build_postproc.sh
+python3 runtime/test_postproc.py
+```

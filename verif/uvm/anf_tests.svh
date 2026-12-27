@@ -329,6 +329,14 @@ class anf_bundle_test extends anf_base_test;
         csr_read(CSR_PERF_BASE, perf0);
         `uvm_info("BUNDLE", $sformatf("Completed in perf[0]=%0d cycles", perf0), UVM_LOW)
         env.scb.check_status(status, 1'b1, 1'b0, 1'b0, 1'b0, 8'd0, "BUNDLE");
+        begin
+            bit [31:0] exp_compact, got_compact;
+            if ($value$plusargs("COMPACT_STATUS=%d", exp_compact)) begin
+                csr_read(32'h3c, got_compact);
+                if (got_compact !== exp_compact)
+                    `uvm_error("COMPACT_STATUS", $sformatf("got %h expected %h", got_compact, exp_compact))
+            end
+        end
         env.scb.check_ddr_against_file(golden_path, out_off, out_len, golden_off, "BUNDLE");
 
         phase.drop_objection(this);
@@ -459,6 +467,47 @@ class anf_fault_test extends anf_base_test;
         if (timed_out) `uvm_fatal("FLT_TO", "Timeout in case 8 (CANCEL)")
         csr_read(CSR_STATUS, status);
         env.scb.check_status(status, 1'b0, 1'b0, 1'b1, 1'b0, 8'd8, "FLT_CANCEL");
+
+        // Cancel after the first compact burst starts draining. A subsequent
+        // job must not inherit an outstanding write, cursor or overflow flag.
+        begin
+            anf_st_t compact_st;
+            bit [31:0] progress;
+            env.scb.reset_counts();
+            env.rd_cfg.reset_defaults();
+            env.wr_cfg.reset_defaults();
+            env.wr_cfg.w_ready_pct = 35;
+            env.rd_slave.clear_state();
+            env.wr_slave.clear_state();
+            for (int i = 0; i < 4096; ++i)
+                env.mem.write_byte(ddr_base + i, 8'h01);
+            compact_st = make_st_linear(32'h4000, 2'd0, 20'h0, 14'd64, 24'd2048, 2'd1);
+            compact_st.sub_op = 3;
+            compact_st.op_flags = 1;
+            compact_st.w = 128;
+            compact_st.count = 1;
+            compact_st.cb = 2;
+            compact_st.cb0 = 1;
+            compact_st.cb_start = 3;
+            compact_st.cb_end = 8;
+            env.mem.write_word256(stream_off, make_ld_linear(0, 0, 0, 64, 4096));
+            env.mem.write_word256(stream_off + 32, compact_st);
+            env.mem.write_word256(stream_off + 64, make_ctrl_word(0));
+            program_and_start(ddr_base, ddr_limit, stream_off, 3, 1'b1);
+            for (int i = 0; i < 2000; ++i) begin
+                csr_read(32'h3c, progress);
+                if (progress >= 32) break;
+            end
+            if (progress != 32) `uvm_fatal("COMPACT_CANCEL", "Did not reach first compact burst")
+            repeat (12) @(posedge env.ctrl_vif.clk);
+            csr_write(CSR_DOORBELL, 32'h2);
+            env.wait_irq_done(100000, timed_out);
+            if (timed_out) `uvm_fatal("COMPACT_CANCEL", "Failed to drain compact writes")
+            csr_read(CSR_STATUS, status);
+            env.scb.check_status(status, 0, 0, 1, 0, 8, "COMPACT_CANCEL");
+            csr_read(32'h3c, progress);
+            if (progress != 0) `uvm_error("COMPACT_CANCEL", "Stale cursor after abort")
+        end
 
         // Case 9: Post-fault clean recovery run
         env.scb.reset_counts();

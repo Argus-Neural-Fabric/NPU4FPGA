@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 
 namespace anf {
@@ -16,6 +17,8 @@ struct CompileOptions {
     std::string target = "kv260";
     std::string pipeline = "auto";  // "auto", "classification", "detection"
     std::string sample_path;
+    bool compact_heads = false;
+    std::optional<double> nms_threshold;  // Shared confidence before NMS, not IoU
     bool dual_bank = true;
     bool opt_clear_tail = true;
     bool opt_concat_fuse = true;

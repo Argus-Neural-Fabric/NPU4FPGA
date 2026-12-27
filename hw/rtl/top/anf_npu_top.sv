@@ -158,6 +158,7 @@ module anf_npu_top
     wire  [31:0] status = {16'd0, cause, 4'd0, locked, (!busy && |cause), busy, completed};
     assign irq_done = completed || (!busy && |cause) || locked;
 
+    logic [31:0] compact_threshold, compact_status;
     npu_ctrl_csr #(
         .BUILD_GIT_HI   (BUILD_GIT_HI),
         .BUILD_GIT_LO   (BUILD_GIT_LO),
@@ -427,6 +428,9 @@ module anf_npu_top
     assign vec_done = loading ? lut_load_done : (repack ? rp_done : ew_done);
 
     always_comb begin
+        gp_rd_cmd.sub_op   = ld.sub_op;
+        gp_rd_cmd.op_flags = ld.op_flags;
+        gp_rd_cmd.head_id  = ld.lut_slot;
         gp_rd_cmd.ddr_addr  = ld.ddr_offset;
         gp_rd_cmd.sram_addr = {3'b0, ld.space, ld.sram_addr[18:0]};
         gp_rd_cmd.length    = ld.xfer_bytes;
@@ -442,6 +446,9 @@ module anf_npu_top
         gp_rd_cmd.cb_start  = ld.cb_start;
         gp_rd_cmd.cb_end    = ld.cb_end;
 
+        gp_wr_cmd.sub_op   = st.sub_op;
+        gp_wr_cmd.op_flags = st.op_flags;
+        gp_wr_cmd.head_id  = st.lut_slot;
         gp_wr_cmd.ddr_addr  = st.ddr_offset;
         gp_wr_cmd.sram_addr = {3'b0, st.space, st.sram_addr[18:0]};
         gp_wr_cmd.length    = st.xfer_bytes;
@@ -449,7 +456,7 @@ module anf_npu_top
         gp_wr_cmd.stride    = st.ddr_stride;
         gp_wr_cmd.count     = st.count;
         gp_wr_cmd.block_len = st.xfer_bytes;
-        gp_wr_cmd.w         = (st.sub_op == 1) ? st.w : 16'd32768;
+        gp_wr_cmd.w         = (st.sub_op == 1 || st.sub_op == 3) ? st.w : 16'd32768;
         gp_wr_cmd.cb        = st.cb;
         gp_wr_cmd.x0        = st.x0;
         gp_wr_cmd.y0        = st.y0;
@@ -585,6 +592,7 @@ module anf_npu_top
         .gp_rd_cmd_valid  (gp_rd_cmd_valid),
         .gp_rd_cmd        (gp_rd_cmd),
         .gp_rd_done       (gp_rd_done),
+        .compact_threshold, .compact_status,
         .gp_wr_cmd_valid  (gp_wr_cmd_valid),
         .gp_wr_cmd        (gp_wr_cmd),
         .gp_wr_done       (gp_wr_done),

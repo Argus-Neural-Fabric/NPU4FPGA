@@ -18,6 +18,8 @@ module npu_ctrl_csr
     output logic [31:0] s_axil_rdata,
     input logic [31:0] status,
     input logic [31:0] perf [0:15],
+    input logic [31:0] compact_status,
+    output logic [31:0] compact_threshold,
     output logic start, cancel, overlap,
     output logic [39:0] reg_ddr_base,
     output logic [31:0] stream_off, count, ddr_limit
@@ -52,6 +54,7 @@ module npu_ctrl_csr
             have_data <= 0;
             s_axil_bvalid <= 0;
             s_axil_rvalid <= 0;
+            compact_threshold <= 0;
             reg_ddr_base <= 0;
             stream_off <= 32'h00100000;
             ddr_limit <= 0;
@@ -85,6 +88,7 @@ module npu_ctrl_csr
                     8'h10: count <= (count & ~mask) | (payload & mask);
                     8'h14: stream_off <= (stream_off & ~mask) | (payload & mask);
                     8'h18: if (mask[0]) overlap <= payload[0];
+                    8'h38: compact_threshold <= (compact_threshold & ~mask) | (payload & mask);
                     8'h20: ddr_limit <= (ddr_limit & ~mask) | (payload & mask);
                     default: ;
                 endcase
@@ -104,6 +108,8 @@ module npu_ctrl_csr
                     8'h28: s_axil_rdata <= REG_ABI_CAPS_VAL;
                     8'h2c: s_axil_rdata <= ANF_ISA_COMPAT;
                     8'h30: s_axil_rdata <= REG_BUILD_GIT_VAL;
+                    8'h38: s_axil_rdata <= compact_threshold;
+                    8'h3c: s_axil_rdata <= compact_status;
                     8'h34: s_axil_rdata <= REG_BUILD_META_VAL;
                     default: s_axil_rdata <= s_axil_araddr[7:6] == 1 ? perf[s_axil_araddr[5:2]] : 0;
                 endcase

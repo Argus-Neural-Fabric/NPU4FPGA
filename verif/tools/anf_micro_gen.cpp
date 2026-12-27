@@ -78,12 +78,13 @@ void emit_bundle(const fs::path& out_dir,
     write_bin(dir / "program.bin", prog.data(), prog.size());
 
     // Write shell-friendly metadata file for XSim runner
-    std::ofstream meta(dir / "meta.env");
+    std::ofstream meta(dir / "meta.env", std::ios::binary);
     meta << "DDR_SIZE=" << ddr_init.size() << "\n"
          << "CMD_OFF=" << CMD_OFF << "\n"
          << "NUM_INS=" << scheduled.size() << "\n"
          << "OUT_OFF=" << out_off << "\n"
-         << "OUT_LEN=" << out_len << "\n";
+         << "OUT_LEN=" << out_len << "\n"
+         << "COMPACT_STATUS=" << ((vm.compact_overflow ? 0x80000000ULL : 0) | vm.compact_bytes/16) << "\n";
     std::cout << "[GEN] " << name << ": num_ins=" << scheduled.size()
               << " out_off=0x" << std::hex << out_off
               << " out_len=" << std::dec << out_len << "\n";
@@ -734,6 +735,44 @@ void gen_micro_lut_prefetch(const fs::path& out_dir) {
     }
 }
 
+// Mixed-mode append and guard bytes exercise both DMA backpressure and record boundaries.
+void gen_compact(const fs::path& dir) {
+    for (unsigned test=0;test<3;test++) {
+        std::vector<int8_t> image(DDR_SIZE,0);
+        std::vector<isa::RawWord> cmds;
+        const unsigned out=0x10000;
+        const unsigned limit=test==1 ? 144 : 32768;
+        std::fill_n(image.begin()+out,limit+64,int8_t(0x55));
+        unsigned offset=0;
+        auto strip=[&](unsigned mode,unsigned cb,unsigned n,unsigned pay,unsigned flags) {
+            constexpr unsigned w=7,h=3;
+            const unsigned size=w*h*cb*16;
+            fill_rand_i8(image,offset,size,51+offset);
+            if (test==2) {
+                for (unsigned i=0;i<w*h;i++) {
+                    std::fill_n(image.begin()+offset+i*cb*16,n,int8_t(-100));
+                    std::fill_n(image.begin()+offset+i*cb*16+n,16-n,int8_t(0));
+                }
+            }
+            cmds.push_back(ld_2d(offset,2,64,h,w,cb));
+            cmds.push_back(isa::encode(isa::ST,isa::ST_COMPACT,{
+                {"ddr_offset",out},{"space",2},{"sram_addr",64*64},{"sram_span",act_span(h,w,cb)},
+                {"xfer_bytes",limit},{"w",w},{"count",h},{"cb",cb},{"y0",offset?3u:0u},
+                {"cb0",(n+15)/16},{"cb_start",n},{"cb_end",pay},{"ddr_stride",uint8_t(-10)},
+                {"op_flags",(mode<<2)|flags|(offset?0u:1u)},{"lut_slot",cmds.size()/2}}));
+            offset+=size;
+        };
+        if (test!=1) strip(0,2,3,8,0);
+        if (test==0) {
+            strip(2,6,18,4,0);
+            strip(0,2,3,6,isa::COMPACT_YOLO5);
+        }
+        if (test!=2) strip(1,9,80,64,0);
+        emit_bundle(dir,test==0?"micro_compact":test==1?"micro_compact_overflow":"micro_compact_empty",
+                    image,cmds,out,limit+64);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -752,6 +791,7 @@ int main(int argc, char** argv) {
         gen_micro_lut_reload(out_dir);
         gen_micro_add_post_lut(out_dir);
         gen_micro_lut_prefetch(out_dir);
+        gen_compact(out_dir);
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
         return 1;

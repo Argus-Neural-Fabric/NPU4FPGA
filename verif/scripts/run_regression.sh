@@ -32,6 +32,9 @@ MICRO_BUNDLES=(
     micro_lut_reload
     micro_add_post_lut
     micro_lut_prefetch
+    micro_compact
+    micro_compact_overflow
+    micro_compact_empty
 )
 
 for b in "${MICRO_BUNDLES[@]}"; do
@@ -52,6 +55,7 @@ for b in "${MICRO_BUNDLES[@]}"; do
         "NUM_INS=${NUM_INS}" \
         "OUT_OFF=${OUT_OFF}" \
         "OUT_LEN=${OUT_LEN}" \
+        "COMPACT_STATUS=${COMPACT_STATUS:-0}" \
         "GOLDEN_OFF=${OUT_OFF}" \
         "OVERLAP=1" \
         "STRESS=1"
@@ -65,6 +69,7 @@ for b in "${MICRO_BUNDLES[@]}"; do
         "NUM_INS=${NUM_INS}" \
         "OUT_OFF=${OUT_OFF}" \
         "OUT_LEN=${OUT_LEN}" \
+        "COMPACT_STATUS=${COMPACT_STATUS:-0}" \
         "GOLDEN_OFF=${OUT_OFF}" \
         "OVERLAP=0" \
         "STRESS=0"

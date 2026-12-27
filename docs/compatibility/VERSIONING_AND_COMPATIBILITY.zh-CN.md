@@ -42,7 +42,7 @@ NPU4FPGA 不将所有组件强行绑定到同一个仓库发布标签，而是�
 | --- | --- | --- | --- |
 | `0x1C` | `REG_SIGNATURE` | 静态 ASCII 魔数 `"ANF1"` | `0x414E_4631` |
 | `0x24` | `REG_HW_VERSION` | `[31:16]=MAJOR`、`[15:8]=MINOR`、`[7:0]=PATCH` | `0x0001_0100` |
-| `0x28` | `REG_ABI_CAPS` | 32-bit 能力位掩码（见下表） | `0x0000_002F` |
+| `0x28` | `REG_ABI_CAPS` | 32-bit 能力位掩码（见下表） | `0x0000_006F` |
 | `0x2C` | `REG_ISA_COMPAT` | `[31:16]=ISA_MAJOR`、`[15:8]=ISA_MINOR`、`[7:0]=MIN_SW_MINOR` | `0x0001_0000` |
 | `0x30` | `REG_BUILD_GIT` | 32-bit Git 短 SHA（`{BUILD_GIT_HI[15:0], BUILD_GIT_LO[15:0]}`） | `0x0000_0000` |
 | `0x34` | `REG_BUILD_META` | `[31:16]=FREQ_MHZ`、`[15:8]=BOARD_ID`（`1`=KV260）、`[1]=USE_MMCM`、`[0]=DUAL_HP` | `0x00FA_0101` |
@@ -57,6 +57,9 @@ NPU4FPGA 不将所有组件强行绑定到同一个仓库发布标签，而是�
 | 3 | `DUAL_HP` | `0x0000_0008` | 构建期双 AXI HP 端口（`HP0` 读 + `HP1` 写） |
 | 4 | `MMCM_CLK` | `0x0000_0010` | 构建期 MMCM（`clk_wiz`）时钟生成 |
 | 5 | `TIMING_300MHZ_ARCH` | `0x0000_0020` | 3 周期 ACT 读解复用 / 300 MHz 时序收敛 RTL 架构 |
+| 6 | `ST_COMPACT` | `0x0000_0040` | ST 子操作 3，筛选并写回候选记录 |
+
+300 MHz 双 HP、MMCM 配置的能力掩码为 `0x7F`。即使两端 ABI 都是 1.1.0，也要核对能力位。硬件缺少位 6 时，运行时仍会拒绝筛选包，即使指定 `--ignore-compat`。TUI 的“待验证”表示输出包或清单尚不可用。文件就绪后可执行 `anf compat --bundle PATH --hw-manifest FILE` 复核。
 
 ---
 

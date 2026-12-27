@@ -40,9 +40,10 @@ const (
 type Status string
 
 const (
-	StatusPass Status = "PASS"
-	StatusWarn Status = "WARN"
-	StatusFail Status = "FAIL"
+	StatusPending Status = "PENDING"
+	StatusPass    Status = "PASS"
+	StatusWarn    Status = "WARN"
+	StatusFail    Status = "FAIL"
 )
 
 // SemVer holds parsed major.minor.patch integers.
@@ -132,11 +133,12 @@ type Report struct {
 
 // AnalyzeInput specifies optional paths to analyze alongside the core handshake.
 type AnalyzeInput struct {
-	CoreBin        string
-	Schema         *coreclient.SchemaDocument
-	BundleDir      string
-	HWManifestPath string
-	IgnoreCompat   bool
+	CoreBin            string
+	Schema             *coreclient.SchemaDocument
+	BundleDir          string
+	AllowPendingBundle bool // TUI may point to a future output directory.
+	HWManifestPath     string
+	IgnoreCompat       bool
 }
 
 type bundleManifest struct {
@@ -177,6 +179,8 @@ func (r *Report) add(item CheckItem) {
 		r.Overall = StatusFail
 	} else if item.Status == StatusWarn && r.Overall != StatusFail {
 		r.Overall = StatusWarn
+	} else if item.Status == StatusPending && r.Overall == StatusPass {
+		r.Overall = StatusPending
 	}
 	r.Items = append(r.Items, item)
 }
@@ -265,10 +269,14 @@ func Analyze(in AnalyzeInput) Report {
 
 	// 2. Optional bundle manifest analysis
 	var bm *bundleManifest
-	if strings.TrimSpace(in.BundleDir) != "" {
-		mp := filepath.Join(coreclient.SanitizeInputPath(in.BundleDir), "manifest.json")
-		raw, err := os.ReadFile(mp)
-		if err != nil {
+	bundleDir := coreclient.SanitizeInputPath(in.BundleDir)
+	if in.AllowPendingBundle && bundleDir == "" {
+		rep.add(CheckItem{ID: "bundle_read", Status: StatusPending, TitleKey: "compat.bundle_pending"})
+	} else if bundleDir != "" {
+		raw, err := os.ReadFile(filepath.Join(bundleDir, "manifest.json"))
+		if in.AllowPendingBundle && os.IsNotExist(err) {
+			rep.add(CheckItem{ID: "bundle_read", Status: StatusPending, TitleKey: "compat.bundle_pending"})
+		} else if err != nil {
 			rep.add(CheckItem{
 				ID:            "bundle_read",
 				Status:        StatusFail,

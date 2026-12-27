@@ -1,5 +1,6 @@
 #include "anf/analyzer.hpp"
 #include "anf/compiler.hpp"
+#include "anf/compact.hpp"
 #include "anf/cost_model.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/dma_planner.hpp"
@@ -61,6 +62,182 @@ struct DetTensor {
         return m;
     }
 };
+
+// Compact output plans bind only terminal tensors. Fused branches write a shared
+// pitched ACT strip; single-output heads keep their existing ACT producer.
+struct CompactHead {
+    std::string kind;
+    std::vector<std::string> names;
+    int mode, scores, payload, blocks;
+    int anchors() const { return kind == "vfe" ? 6 : kind == "yolov5" ? 3 : 1; }
+    int bytes() const { return mode == isa::PIXEL_MULTI_BEAT ? 16*(blocks+1) : 16; }
+};
+
+struct CompactPlan {
+    std::vector<CompactHead> heads;
+    double confidence = 0.10;
+    uint64_t capacity = 0;
+};
+
+using TensorMap = std::map<std::string, DetTensor*>;
+static void require_compact(bool ok, const std::string& why) {
+    if (!ok) throw CompilerError("ANF_E_COMPACT", why);
+}
+
+CompactPlan plan_compact(const std::vector<std::string>& outputs, const TensorMap& tensors) {
+    CompactPlan plan;
+    auto channels = [&](const std::string& k) {return tensors.at(k)->data.c;};
+    std::set<std::string> names(outputs.begin(),outputs.end());
+    if (names == std::set<std::string>{"cls","box","dir"}) {
+        require_compact(channels("cls")==18 && channels("box")==42 && channels("dir")==12,
+                        "Expected VFE cls18/box42/dir12");
+        plan.heads.push_back({"vfe",{"cls","box","dir"},isa::ANCHOR_3D_6A,18,4,6});
+    } else if (names == std::set<std::string>{"hm","reg"} ||
+               names == std::set<std::string>{"cls","dfl"}) {
+        const bool cp = names.count("hm");
+        std::string s = cp ? "hm" : "cls", p = cp ? "reg" : "dfl";
+        int n = channels(s), m = channels(p);
+        plan.heads.push_back({cp ? "centerpoint":"dfl",{s,p}, n+m<=12 ? 0:1,n,m,
+                              ceil_div(n,16)+ceil_div(m,16)});
+    } else {
+        for (const auto& k : outputs) {
+            int c = channels(k);
+            if ((k=="p3" || k=="p4" || k=="p5") && c==18) {
+                plan.heads.push_back({"yolov5",{k},0,3,6,2});
+            } else {
+                // Exported packed heads: cp3_p3 or dfl80_p4. The score prefix
+                // is padded to a multiple of 16 channels before regression.
+                bool cp = k.rfind("cp",0)==0;
+                size_t i = cp ? 2 : 3;
+                require_compact(cp || k.rfind("dfl",0)==0, "Unsupported compact output: "+k);
+                int n = 0;
+                while (i<k.size() && k[i]>='0' && k[i]<='9' && n<=128) n=n*10+k[i++]-'0';
+                require_compact(n>0 && n<=128 && i<k.size() && k[i]=='_', "Invalid score prefix: "+k);
+                int m = c-align16(n);
+                plan.heads.push_back({cp ? "centerpoint":"dfl",{k},n+m<=12 ? 0:1,n,m,ceil_div(c,16)});
+            }
+        }
+    }
+    require_compact(!plan.heads.empty() && plan.heads.size()<=8, "Expected 1..8 heads");
+    for (const auto& head : plan.heads) {
+        const auto& a = tensors.at(head.names.front())->data;
+        require_compact(head.scores>0 && head.scores<=128 && head.payload>0 && head.blocks<=16 &&
+                        a.w<=1024 && a.h<=1024, "Unsupported compact head dimensions");
+        if (head.kind=="dfl") require_compact(head.payload==64, "Expected 64-channel DFL");
+        if (head.kind=="centerpoint") require_compact(head.payload>=8 && head.payload<=11, "Expected 8..11 regression channels");
+        for (const auto& key : head.names) {
+            const auto& b = tensors.at(key)->data;
+            require_compact(b.w==a.w && b.h==a.h, "Mismatched compact branch dimensions");
+        }
+        plan.capacity += uint64_t(a.w)*a.h*head.anchors()*head.bytes();
+    }
+    return plan;
+}
+
+void lower_compact(ProgramBuilder& pb, const CompactPlan& plan, const TensorMap& tensors,
+                   uint64_t base, bool interleaved) {
+    std::vector<int> next_row(plan.heads.size());
+    bool first = true;
+    for (auto& vc : pb.vcommands) {
+        if ((vc.raw[0]&15) != isa::ST) continue;
+        auto d = isa::decode(vc.raw);
+        for (unsigned i=0;i<plan.heads.size();++i) {
+            const auto& head = plan.heads[i];
+            auto& t = *tensors.at(head.names.front());
+            int row = t.data.w*head.blocks*16;
+            uint64_t off = d.get("ddr_offset");
+            uint64_t start = interleaved ? base : uint64_t(t.addr);
+            if (off < start || off >= start+uint64_t(row)*t.data.h) continue;
+            int rows = int(d.get("xfer_bytes")/row);
+            require_compact(d.sub_op()==1 && d.get("w")==unsigned(t.data.w) &&
+                            d.get("cb")==unsigned(head.blocks) && !d.get("cb0") &&
+                            off==start+uint64_t(next_row[i])*row && rows && d.get("xfer_bytes")==uint64_t(rows)*row,
+                            "Expected contiguous full-width output strips");
+            // Quantize one shared probability separately for each head's INT8 scale.
+            const double logit = std::log(plan.confidence / (1.0 - plan.confidence));
+            const int threshold = static_cast<int>(std::clamp(std::floor(logit / t.scale), -128.0, 127.0));
+            d.set("ddr_offset",base);
+            d.set("xfer_bytes",plan.capacity);
+            d.set("op_flags",(head.mode<<2) | (first?isa::COMPACT_RESET:0) |
+                             (head.kind=="yolov5"?isa::COMPACT_YOLO5:0));
+            d.set("lut_slot",i);
+            d.set("cb0",ceil_div(head.scores,16));
+            d.set("cb_start",head.scores);
+            d.set("cb_end",head.payload);
+            d.set("count",rows);
+            d.set("y0",next_row[i]);
+            d.set("ddr_stride",uint8_t(threshold));
+            vc.raw = isa::encode(isa::ST,isa::ST_COMPACT,d.fields);
+            next_row[i]+=rows;
+            first=false;
+            break;
+        }
+    }
+    for (unsigned i=0;i<plan.heads.size();++i)
+        require_compact(next_row[i]==tensors.at(plan.heads[i].names[0])->data.h, "Incomplete head writes");
+}
+
+void compact_bundle(const CompactPlan& plan, const TensorMap& tensors, const ProgramBuilder& pb,
+                    JsonValue& outputs, JsonValue& extra, std::vector<int8_t>& gold) {
+    JsonValue meta=JsonValue::object(), heads=JsonValue::array();
+    for (const auto& h:plan.heads) {
+        JsonValue item=JsonValue::object(), branches=JsonValue::array();
+        for (const auto& name:h.names) {
+            auto m=tensors.at(name)->meta(name);
+            m.set("ddr_offset",-1); // logical reference only, no dense DDR output
+            branches.push_back(m);
+        }
+        item.set("branches",branches);
+        item.set("kind",h.kind);
+        item.set("mode",h.mode);
+        item.set("scores",h.scores);
+        item.set("payload",h.payload);
+        item.set("record_bytes",h.bytes());
+        heads.push_back(item);
+    }
+    meta.set("heads",heads);
+    meta.set("format",1);
+    meta.set("confidence",plan.confidence);
+    extra.set("compact",meta);
+    extra.set("golden_layout","compact_v1");
+    JsonValue caps=JsonValue::array();
+    if (pb.uses_act_bank1) caps.push_back("DUAL_ACT_BANK");
+    caps.push_back("ST_COMPACT");
+    extra.set("required_capabilities",caps);
+    extra.set("min_hw_version","1.1.0");
+    gold.clear();
+    uint64_t base=0;
+    for (const auto& d:pb.finalized.decoded) {
+        if (d.q_class()!=isa::ST || d.sub_op()!=isa::ST_COMPACT) continue;
+        base=d.get("ddr_offset");
+        auto& h=plan.heads.at(d.get("lut_slot"));
+        for (unsigned y=d.get("y0");y<d.get("y0")+d.get("count");++y) {
+            for (unsigned x=0;x<d.get("w");++x) {
+                int8_t pixel[256]={};
+                int pos=0;
+                for (const auto& k:h.names) {
+                    auto& data=tensors.at(k)->data;
+                    for (int c=0;c<data.c;++c) pixel[pos+c]=data.at(y,x,c);
+                    pos+=align16(data.c);
+                }
+                compact::pack(d,y,x,pixel,[&](const int8_t* r, unsigned n){gold.insert(gold.end(),r,r+n);});
+            }
+        }
+    }
+    require_compact(base && gold.size()<=plan.capacity, "Invalid compact output capacity");
+    JsonValue output=JsonValue::object(), shape=JsonValue::array();
+    shape.push_back(plan.capacity);
+    output.set("name","compact_candidates");
+    output.set("layout","anf_compact_v1");
+    output.set("dtype","uint8");
+    output.set("ddr_offset",base);
+    output.set("storage_shape",shape);
+    output.set("shape",shape);
+    output.set("size_bytes",plan.capacity);
+    output.set("storage_bytes",plan.capacity);
+    outputs=JsonValue::array();
+    outputs.push_back(output);
+}
 
 struct ConvSpec {
     int idx = 0;
@@ -833,7 +1010,7 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
                             const DetTensor& concat_tensor,
                             const std::vector<const ConvSpec*>& head_specs,
                             bool dual_bank, bool opt_wgt_cache, bool opt_quant_fusion,
-                            const std::vector<WeightBundleItem>* next_wgt_items) {
+                            const std::vector<WeightBundleItem>* next_wgt_items, int pitch) {
     int h = concat_tensor.data.h;
     int w = concat_tensor.data.w;
     int c_tot = concat_tensor.data.c;
@@ -908,6 +1085,16 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
     bool all_aligned16 = std::all_of(cplan.branches.begin(), cplan.branches.end(),
                                      [&](const ConcatBranchPlan& b) { return branch_out_c(b) % 16 == 0; });
 
+    auto flush = [&](const std::vector<DelayedStoreArgs>& stores) {
+        for (const auto& st:stores) pb.store_act(st.ddr, st.sram, st.rows, st.ow, st.oc);
+    };
+    auto replay = [&](const std::vector<std::vector<VirtualCommand>>& delayed,
+                      const std::vector<DelayedStoreArgs>& previous) {
+        if (pitch>0) {
+            pb.replay_delayed_heads(delayed,{});
+            flush(previous);
+        } else pb.replay_delayed_heads(delayed,previous);
+    };
     if (step > 0 && dual_bank && has_head_wgt && all_aligned16) {
         auto weights = pb.stage_weight_bundle(head_wgt_items).second;
         std::vector<std::vector<VirtualCommand>> delayed_heads;
@@ -962,7 +1149,7 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
                 }
                 offset += out_c / 16;
             }
-            pb.replay_delayed_heads(delayed_heads, previous);
+            replay(delayed_heads, previous);
             VCmdId strip_last_stage = kNoVCmd;
             for (const auto& p : pending) {
                 const auto& b = *p.bp;
@@ -1011,8 +1198,14 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
                 auto loc = weights.at("L" + std::to_string(sp->idx));
                 pb.emit_conv_resident(cat, rows, w, c_tot, dst, rows, sp->conv_w, sp->conv_co,
                                       loc.w_sram, loc.b_sram, loc.nb,
-                                      1, 1, 1, 1, 0, 0, sp->shift, sp->relu, sp->use_lut, -1, lid);
+                                      1, 1, 1, 1, 0, 0, sp->shift, sp->relu, sp->use_lut, pitch, lid);
                 next_delayed.push_back(pb.take_vcmds_since(h_begin));
+                if (pitch>0) {
+                    if (stores.empty()) stores.push_back({uint64_t(sp->out_tensor.addr)+uint64_t(first)*w*pitch*16,
+                                                          dst,rows,w,pitch*16});
+                    dst += 64*ceil_div(sp->conv_co,16);
+                    continue;
+                }
                 stores.push_back({static_cast<uint64_t>(sp->out_tensor.addr + static_cast<int64_t>(first) * sp->out_tensor.row()),
                                   dst, rows, w, sp->conv_co});
                 dst += step * sp->out_tensor.sram_row();
@@ -1021,12 +1214,13 @@ int emit_fused_concat_heads(ProgramBuilder& pb,
             waiting = std::move(stores);
             delayed_heads = std::move(next_delayed);
         }
-        pb.replay_delayed_heads(delayed_heads, previous);
+        replay(delayed_heads, previous);
         for (const auto& st : waiting) {
             pb.store_act(st.ddr, st.sram, st.rows, st.ow, st.oc);
         }
         return step;
     }
+    require_compact(pitch<0, "Interleaved heads need dual-bank aligned fused 1x1 convolutions");
 
     int max_rows = 0;
     bool use_cross_bank = false;
@@ -1630,6 +1824,18 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         }
     }
 
+    CompactPlan compact_plan;
+    if (opts.compact_heads) {
+        for (const auto& key:outputs)
+            require_compact(op_consumers[key].empty(), "Compact outputs must be terminal");
+        compact_plan=plan_compact(outputs,tensors);
+        if (opts.nms_threshold) compact_plan.confidence = *opts.nms_threshold;
+        if (compact_plan.capacity>isa::COMPACT_LIMIT) {
+            emit_progress(on_event,"compact_dense_fallback",50,"Compact capacity exceeds 24 bits; keeping dense outputs");
+            compact_plan={};
+        }
+    }
+    const bool interleaved = !compact_plan.heads.empty() && compact_plan.heads[0].names.size()>1;
     const QuantFusionPlan qf_base = qf_plan;
 
     struct CandidateEval {
@@ -1657,9 +1863,12 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
 
         uint64_t out_total = 0;
         for (const auto& name : outputs) out_total += nbytes(name);
-        uint64_t out_start = pb.alloc_act_ddr(out_total);
+        const uint64_t output_base = pb.alloc_act_ddr(std::max(out_total, compact_plan.capacity));
+        uint64_t out_start = output_base;
+        bool fused_output = false;
         std::map<std::string, int64_t> out_addresses;
-        for (const auto& name : outputs) {
+        const auto& allocation_order = interleaved ? compact_plan.heads[0].names : outputs;
+        for (const auto& name : allocation_order) {
             out_addresses[name] = static_cast<int64_t>(out_start);
             out_start += nbytes(name);
         }
@@ -2098,8 +2307,22 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             const auto& cplan = concat_chain_plans.at(grp.op_idx);
             std::vector<const ConvSpec*> heads;
             for (size_t hi : grp.head_idxs) heads.push_back(&ops[hi].conv);
+            int pitch = -1;
+            if (interleaved && std::any_of(heads.begin(),heads.end(),[&](auto* h){return output_set.count(h->out_name);})) {
+                const auto& head=compact_plan.heads.front();
+                require_compact(heads.size()==head.names.size(), "Expected all terminal heads in one fused group");
+                std::vector<const ConvSpec*> ordered;
+                for (const auto& k:head.names) {
+                    auto it=std::find_if(heads.begin(),heads.end(),[&](auto* h){return h->out_name==k;});
+                    require_compact(it!=heads.end(),"Missing fused branch "+k);
+                    ordered.push_back(*it);
+                }
+                heads=ordered;
+                pitch=head.blocks;
+                fused_output=true;
+            }
             int step = emit_fused_concat_heads(pb, ops, tensors, cplan, op.out_tensor, heads,
-                                               opts.dual_bank, opts.opt_wgt_cache, opts.opt_quant_fusion, nxt_ptr);
+                                               opts.dual_bank, opts.opt_wgt_cache, opts.opt_quant_fusion, nxt_ptr, pitch);
             JsonValue entry = JsonValue::object();
             entry.set("type", "FusedConcatHeads");
             JsonValue hnames = JsonValue::array();
@@ -2303,6 +2526,10 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         pb.ddr_bypass_total_roundtrip_bytes = qf_plan.ddr_bypass_total_roundtrip_bytes;
 
         // Finalize, verify, and run full 4-queue RTL-calibrated cycle simulation in memory
+        if (compact_plan.capacity) {
+            require_compact(!interleaved || fused_output,"Enable fused Concat heads for separate compact branches");
+            lower_compact(pb,compact_plan,tensors,output_base,interleaved);
+        }
         (void)pb.finalize_in_memory(32);
 
         JsonValue cand_out_metas = JsonValue::array();
@@ -2486,6 +2713,10 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         extra.set("lut_prefetch_auto", lut_auto_j);
     }
 
+    if (compact_plan.capacity)
+        compact_bundle(compact_plan,tensors,*winner.pb,winner.out_metas,extra,gold);
+    if (opts.compact_heads && !compact_plan.capacity)
+        extra.set("compact_fallback","capacity exceeds 24-bit limit");
     auto manifest = winner.pb->save_bundle(
         opts.out_dir, winner.in_meta, winner.out_metas,
         x0_p16, {1, ih0, iw0, align16(ic0)}, gold, extra);
@@ -2502,12 +2733,17 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
 }
 
 JsonValue compile_kv260(const CompileOptions& opts, const EventCallback& on_event) {
+    if (opts.nms_threshold) {
+        require_compact(opts.compact_heads, "--nms-threshold requires --compact-heads");
+        require_compact(*opts.nms_threshold > 0 && *opts.nms_threshold < 1, "Expected 0 < --nms-threshold < 1");
+    }
     std::string pipe = opts.pipeline;
     if (pipe == "auto" || pipe.empty()) {
         auto m = onnx::load_onnx(opts.onnx_path);
         pipe = detect_pipeline(m);
     }
     if (pipe == "classification" || pipe == "resnet18") {
+        require_compact(!opts.compact_heads,"--compact-heads requires a detection graph");
         return compile_resnet18(opts, on_event);
     }
     return compile_detection(opts, on_event);

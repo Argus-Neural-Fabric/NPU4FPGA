@@ -66,6 +66,8 @@ def test_model(
     gold_raw = (np.fromfile(folder / "golden.bin", dtype=np.int8) if has_heads
                 else np.load(folder / "golden_p16.npy").ravel())
 
+    if "compact" in runner.manifest:
+        expected = {"output": gold_raw.view(np.uint8)}
     report = {}
     for overlap in (False, True):
         mode = "OVERLAP" if overlap else "SERIAL"
@@ -100,6 +102,8 @@ def test_model(
                               perf["execute_us"], perf["output_us"]))
             last_perf = perf
         hw, wall, pack, execute, unpack = np.mean(times, axis=0) / 1000.0
+        if "candidate_bytes" in last_perf:
+            print(f"  Compact output={last_perf['candidate_bytes']} bytes")
         rd_mb = last_perf.get("dma_rd_beats", 0) * 16 / (1024 * 1024)
         wr_mb = last_perf.get("dma_wr_beats", 0) * 16 / (1024 * 1024)
         bw_gbs = ((rd_mb + wr_mb) / 1024.0) / (hw / 1000.0) if hw > 0 else 0.0
@@ -120,6 +124,7 @@ def test_model(
             flush=True,
         )
         report[mode] = dict(
+            candidate_bytes=last_perf.get("candidate_bytes"),
             hw_ms=round(hw, 4), wall_ms=round(wall, 4), fps=round(1000.0 / wall, 3),
             input_ms=round(pack, 4), execute_ms=round(execute, 4), output_ms=round(unpack, 4),
             cycles=last_perf["total"], gemm=last_perf["gemm"], dma=last_perf["dma"],
@@ -171,11 +176,17 @@ def main():
     offline_isa_min = int(hw_manifest.get("isa_minor", 0)) if hw_manifest else 0
 
     required = [bit, bit.with_suffix(".hwh"), base / "anf_runtime.py"]
+    empty_allowed = set()
     for folder in bundles:
         manifest = folder / "manifest.json"
         if not manifest.is_file():
             ap.error(f"Missing manifest: {manifest}")
         meta = json.loads(manifest.read_text())
+        if "compact" in meta:
+            if args.check and "ST_COMPACT" not in (offline_caps or []):
+                ap.error("Offline compact check requires an ST_COMPACT hardware manifest")
+            if meta.get("golden_size") == 0:
+                empty_allowed.add(folder / "golden.bin")
         samples = ("input_nchw.npy", "golden_heads.npz") if (folder / "golden_heads.npz").is_file() else (
             "sample_input.npy", "golden.bin")
         required.extend(folder / name for name in ("ddr_image.bin", "golden.bin", *samples))
@@ -188,7 +199,7 @@ def main():
             ignore_compat=args.ignore_compat,
         )
         required.extend([folder / "program.bin", folder / "input_nchw.npy"])
-        if len(meta["outputs"]) == 1:
+        if len(meta["outputs"]) == 1 and "compact" not in meta:
             required.append(folder/"golden_p16.npy")
         program = (folder/"program.bin").read_bytes()
         with (folder/"ddr_image.bin").open("rb") as stream:
@@ -196,7 +207,7 @@ def main():
             if len(program) != 32*meta["num_instructions"] or stream.read(len(program)) != program:
                 raise ValueError(f"Command stream mismatch: {folder}")
     for p in required:
-        if not p.is_file() or not p.stat().st_size:
+        if not p.is_file() or (not p.stat().st_size and p not in empty_allowed):
             ap.error(f"Missing or empty file: {p}")
     if args.check:
         hm_info = (

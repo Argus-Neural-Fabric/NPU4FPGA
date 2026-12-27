@@ -2,6 +2,7 @@
 #include "anf/anf_isa.hpp"
 #include "anf/command_ir.hpp"
 #include "anf/compiler.hpp"
+#include "anf/compact.hpp"
 #include "anf/cost_model.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/dma_planner.hpp"
@@ -2138,7 +2139,52 @@ static void test_m4_inline_resize_shared_branch_onchip() {
               << ", cands=6)\n";
 }
 
+static void test_compact_store() {
+    std::map<std::string,uint64_t> f{
+        {"w",7},{"count",2},{"cb",2},{"cb0",1},{"cb_start",3},{"cb_end",8},
+        {"ddr_offset",4096},{"xfer_bytes",0xfffff0},{"sram_span",8},
+        {"op_flags",1},{"ddr_stride",uint8_t(-10)},{"lut_slot",5}};
+    auto d=isa::decode(isa::encode(isa::ST,isa::ST_COMPACT,f));
+    ANF_CHECK_EQ(isa::dma_byte_bound(d),224u);
+    ANF_CHECK_EQ(isa::dma_size(d),0xfffff0u);
+    for (auto bad : std::map<std::string,uint64_t>{{"w",0},{"count",0},{"cb_start",0},
+              {"cb_end",10},{"sram_span",7},{"ddr_offset",5},{"space",1},{"xfer_bytes",15},
+              {"op_flags",12},{"ddr_stride",256}}) {
+        auto invalid=f;
+        invalid[bad.first]=bad.second;
+        bool threw=false;
+        try { (void)isa::encode(isa::ST,isa::ST_COMPACT,invalid); }
+        catch(const CompilerError&) {threw=true;}
+        ANF_CHECK(threw);
+    }
+    bool threw=false;
+    try { (void)isa::encode(isa::LD,3,f); } catch(const CompilerError&) {threw=true;}
+    ANF_CHECK(threw);
+    std::array<int8_t,32> pixel{};
+    pixel[0]=pixel[1]=pixel[2]=-11;
+    int count=0;
+    auto check=[&](const int8_t* data, unsigned n){
+        ANF_CHECK_EQ(n,16u);
+        ANF_CHECK_EQ(data[0],2);
+        ANF_CHECK_EQ(data[1],12);
+        ANF_CHECK_EQ(data[3],40);
+        ANF_CHECK_EQ(data[4],-11);
+        ANF_CHECK_EQ(data[5],-10);
+        ANF_CHECK_EQ(data[6],-11);
+        ANF_CHECK_EQ(data[7],42);
+        ANF_CHECK_EQ(data[15],0);
+        count++;
+    };
+    compact::pack(d,2,3,pixel.data(),check);
+    ANF_CHECK_EQ(count,0);
+    pixel[1]=-10;
+    pixel[16]=42;
+    compact::pack(d,2,3,pixel.data(),check);
+    ANF_CHECK_EQ(count,1);
+}
+
 int main() {
+    test_compact_store();
     test_rint_even();
     test_isa_roundtrip_and_deps();
     test_wp486_reject();

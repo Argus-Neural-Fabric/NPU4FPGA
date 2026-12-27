@@ -31,9 +31,11 @@ package anf_version_pkg;
     localparam logic [31:0] ANF_CAP_MMCM_CLK         = 32'h0000_0010;  // bit 4 (build-time)
     localparam logic [31:0] ANF_CAP_TIMING_300MHZ    = 32'h0000_0020;  // bit 5
 
+    localparam logic [31:0] ANF_CAP_ST_COMPACT      = 32'h0000_0040;
+
     // Intrinsic capabilities always present on this RTL baseline
     localparam logic [31:0] ANF_BASE_ABI_CAPS =
-        ANF_CAP_VALID | ANF_CAP_DUAL_ACT_BANK | ANF_CAP_DYN_LUT_8PAGE | ANF_CAP_TIMING_300MHZ;
+        ANF_CAP_VALID | ANF_CAP_DUAL_ACT_BANK | ANF_CAP_DYN_LUT_8PAGE | ANF_CAP_TIMING_300MHZ | ANF_CAP_ST_COMPACT;
 
     // Board identifier (CSR 0x34[15:8])
     localparam logic [7:0] ANF_BOARD_ID_KV260 = 8'd1;
