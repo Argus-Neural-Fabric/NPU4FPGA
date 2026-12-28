@@ -12,7 +12,7 @@
 
 1. **周期解耦校验**：计分板（Scoreboard）校验 **CSR 状态/故障码**、**AXI 协议与事务完整性** 以及 **最终 DDR 内存镜像**，而不依赖逐周期内部波形。任何保持 ISA 语义不变的 RTL 重定时或流水深度改动均可直接通过回归。
 2. **两级黄金模型**：
-   - **第一级——功能 / ISA / 端到端模型回归**：离线复用本仓库的 C++17 功能解释器 [`AnfVm`](../../compiler/core/src/vm_interpreter.cpp)，通过 [`verif/tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp)（用于定向微指令包）与 `anf-cc --verify`（用于 LeNet / ResNet 等完整 ONNX 网络）生成初始 DDR 镜像及逐位精确的黄金 DDR 输出。
+   - **第一级——功能 / ISA / 端到端模型回归**：离线复用本仓库的 C++17 功能解释器 [`AnfVm`](../../compiler/core/src/vm_interpreter.cpp)，通过 [`verif/tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp)（用于定向微指令包）与 `anf-cc --verify`（用于 ResNet-18 等完整 ONNX 网络）生成初始 DDR 镜像及逐位精确的黄金 DDR 输出。
    - **第二级——硬件协议与异常边界**：[`anf_fault_test`](../../verif/uvm/anf_tests.svh) 覆盖功能 VM 抽象层之下的硬件专属安全语义，包括 CSR 误配置、译码故障、指令流/DDR 越界与重叠校验、AXI 读/写 `SLVERR`、运行中 `CANCEL` 排空以及故障后的干净恢复。
 3. **Vivado 2023.2 XSim 安全子集**：严格规避 XSim 不支持的语法与特性（`constraint` 块内不使用系统函数、`UVM_NO_DPI` 下不依赖 `uvm_hdl` DPI 后门、`covergroup` 隔离在非参数化 `uvm_subscriber` 中，以及使用原生 `-L xpm` + `glbl` 链接 `xpm_memory_*`）。
 
@@ -67,7 +67,7 @@
 | [`uvm/anf_env.svh`](../../verif/uvm/anf_env.svh) | 顶层 UVM 环境，连接各代理、内存模型、计分板与覆盖率订阅器，提供复位辅助方法（`apply_reset`）与中断等待方法（`wait_irq_done`）。 |
 | [`uvm/anf_base_seq.svh`](../../verif/uvm/anf_base_seq.svh) | 可复用 AXI4-Lite CSR 读/写序列（`anf_csr_rd_seq`、`anf_csr_wr_seq`）。 |
 | [`uvm/anf_tests.svh`](../../verif/uvm/anf_tests.svh) | 测试基类（`anf_base_test`，含 CSR/ISA 辅助方法）及 `anf_smoke_test`、`anf_fault_test`、`anf_bundle_test`。 |
-| [`tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp) | 独立 C++17 激励生成器，通过 `#include` 复用 `compiler/core/src/vm_interpreter.cpp` 并链接 `compiler/core/src/anf_isa.cpp`，生成 8 套附带 VM 黄金 DDR 镜像的微指令包。 |
+| [`tools/anf_micro_gen.cpp`](../../verif/tools/anf_micro_gen.cpp) | 独立 C++17 激励生成器，通过 `#include` 复用 `compiler/core/src/vm_interpreter.cpp` 并链接 `compiler/core/src/anf_isa.cpp`，生成 11 套附带 VM 黄金 DDR 镜像的微指令包。 |
 | [`scripts/run_xsim.sh`](../../verif/scripts/run_xsim.sh) | 单测例 Vivado 2023.2 XSim 编译（`xvlog`）、展开（`xelab`）、仿真（`xsim`）与 UVM 错误检查驱动脚本。 |
 | [`scripts/run_regression.sh`](../../verif/scripts/run_regression.sh) | 全量回归脚本，依次运行冒烟测试、故障测试套件、全部 11 套微指令包（`OVERLAP+STRESS` 与 `SERIAL` 两种模式）及可选真实 ONNX 模型包。 |
 
@@ -105,7 +105,7 @@ BUNDLE_DIR=/tmp/anf_bundles \
 
 该命令仅编译一次 XSim 快照，并运行 **24 项内置测试**（`anf_smoke_test`、`anf_fault_test` 以及 11 套微指令包 × 2 种调度模式）。
 
-另行使用 5 个合成 ONNX 检测头各运行两种调度，这 10 次不计入脚本内置的 24 项。详见 [KV260 验收与复核命令](NMS-KV260.md)。
+另行使用 5 个合成 ONNX 检测头各运行两种调度，这 10 次不计入脚本内置的 24 项。详见 [KV260 验收与复核命令](#kv260)。
 
 ### 步骤 3 — 加入真实编译的 ONNX 模型（可选）
 
@@ -114,7 +114,7 @@ BUNDLE_DIR=/tmp/anf_bundles \
 ```bash
 WORK_DIR=/tmp/xsim_reg \
 BUNDLE_DIR=/tmp/anf_bundles \
-MODEL_DIR=/path/to/compiled_lenet \
+MODEL_DIR=/path/to/compiled_resnet18 \
 ./verif/scripts/run_regression.sh
 ```
 
@@ -139,6 +139,19 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 
 ---
 
+### KV260
+
+以下数据来自清理检测头格式前的 300 MHz 双 HP 位流。使用随包 `crowd.jpg`、置信度 0.35 和 IoU 阈值 0.45，YOLOv5s CrowdHuman 写回 37 条记录（592 字节），PS 精筛后剩 36 个候选，NMS 输出 3 个框。ResNet-18 分类直接比对分类结果。修改 RTL 后需重新构建位流并复测。
+
+在发行包的 `qiuckstart/` 目录执行以下命令。第一条命令只检查文件和版本，其余命令需要 KV260。
+
+```bash
+bash bench.sh --check
+sudo bash bench.sh resnet18 yolov5s_crowdhuman --iters 5
+sudo bash classify.sh --no-preview --iters 5
+sudo bash detection.sh --no-preview --no-save --iters 5
+```
+
 ## 4. 内置测试套件清单
 
 | 测例名称 | 调度 / 压测模式 | 验证内容 |
@@ -156,7 +169,7 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `micro_compact` | `OVERLAP+STRESS` 与 `SERIAL` | 部分命中及候选记录内容 |
 | `micro_compact_empty` | 两种调度 | 零命中，有效拍数为零 |
 | `micro_compact_overflow` | 两种调度 | 完整记录边界和溢出标志 |
-| `anf_bundle_test`（经 `MODEL_DIR` 传入真实 ONNX） | `OVERLAP+STRESS` | 端到端神经网络推理（如 LeNet），逐字节比对 `anf-cc --verify` 生成的 `golden_raw.bin`。 |
+| `anf_bundle_test`（经 `MODEL_DIR` 传入真实 ONNX） | `OVERLAP+STRESS` | 端到端神经网络推理（如 ResNet-18），逐字节比对 `anf-cc --verify` 生成的 `golden_raw.bin`。 |
 
 ---
 

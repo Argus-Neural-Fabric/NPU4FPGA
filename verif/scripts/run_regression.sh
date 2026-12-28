@@ -75,7 +75,7 @@ for b in "${MICRO_BUNDLES[@]}"; do
         "STRESS=0"
 done
 
-# 4. Optional compiled real ONNX bundle (e.g., LeNet from anf-cc --verify)
+# 4. Optional compiled real ONNX bundle (e.g., ResNet-18 from anf-cc --verify)
 if [[ -n "${MODEL_DIR}" && -f "${MODEL_DIR}/meta.env" ]]; then
     # shellcheck disable=SC1090
     source "${MODEL_DIR}/meta.env"

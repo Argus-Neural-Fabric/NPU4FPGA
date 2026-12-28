@@ -242,7 +242,7 @@ endclass
 
 // =============================================================================
 // 2. Generic Offline-VM Bundle Runner Test (plusarg driven)
-//    Runs any VM-verified bundle (micro-ISA, LeNet, ResNet-18, VFE-S)
+//    Runs any VM-verified bundle (micro-ISA, ResNet-18)
 //    in SERIAL and/or OVERLAP with optional AXI backpressure & ID interleaving.
 // =============================================================================
 class anf_bundle_test extends anf_base_test;
@@ -496,9 +496,10 @@ class anf_fault_test extends anf_base_test;
             program_and_start(ddr_base, ddr_limit, stream_off, 3, 1'b1);
             for (int i = 0; i < 2000; ++i) begin
                 csr_read(32'h3c, progress);
-                if (progress >= 32) break;
+                if (progress[31]) `uvm_fatal("COMPACT_CANCEL", "Unexpected compact overflow")
+                if (progress[19:0] >= 32) break;
             end
-            if (progress != 32) `uvm_fatal("COMPACT_CANCEL", "Did not reach first compact burst")
+            if (progress[19:0] < 32) `uvm_fatal("COMPACT_CANCEL", "Did not reach first compact burst")
             repeat (12) @(posedge env.ctrl_vif.clk);
             csr_write(CSR_DOORBELL, 32'h2);
             env.wait_irq_done(100000, timed_out);

@@ -68,12 +68,18 @@ class CompactDecoder:
         heads = meta["heads"]
         if meta["format"] != 1 or not 1 <= len(heads) <= 8:
             raise ValueError("Invalid compact format or head count")
+        names = [h["branches"][0]["name"] for h in heads]
+        # Match the compiler's single-class, three-anchor YOLOv5 export contract.
+        levels = {"p3": 3, "p4": 4, "p5": 5}
+        for head, name in zip(heads, names):
+            if head["kind"] == "yolov5" and name not in levels:
+                raise ValueError(f"Expected YOLOv5 branch p3, p4 or p5, got {name!r}")
         self.heads = (_Head * len(heads))(*[
-            _descriptor(h, config[h["branches"][0]["name"]]) for h in heads])
+            _descriptor(h, config[name]) for h, name in zip(heads, names)])
         self._yolo = all(h.kind == 0 for h in self.heads)
         if self._yolo:
             self._scales = np.asarray([h.scale for h in self.heads], dtype=np.float32)
-            self._levels = np.asarray([int(h["branches"][0]["name"][1:]) for h in heads])
+            self._levels = np.asarray([levels[name] for name in names])
         if library is None:
             library = Path(__file__).with_name("postproc_neon.dll" if os.name == "nt" else "postproc_neon.so")
         fn = ct.CDLL(str(library)).anf_postprocess

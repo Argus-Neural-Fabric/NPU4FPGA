@@ -84,6 +84,20 @@ struct Head {
     // Keep the original descriptor stride for existing ctypes clients.
     float scale,reg,reserved,stride,grid[4],anchors[3][5],padding[16];
 };
+// The native entry point can also be called without the Python descriptor checks.
+bool valid_layout(const Head& h) {
+    if (h.bytes < 16 || h.bytes % 16 || h.scores < 1 || h.scores > 128) return false;
+    if (h.kind == 0)
+        return h.mode == 0 && h.scores == 1 && h.pay == 6 && h.bytes == 16;
+    if (h.kind == 1) {
+        if (h.pay != 64) return false;
+    } else if (h.kind == 2) {
+        if (h.pay < 8 || h.pay > 11) return false;
+    } else return false;
+    if (h.mode == 0) return h.bytes == 16 && h.scores + h.pay <= 12;
+    return h.mode == 1 && h.bytes == 16 * (1 + (h.scores+15)/16 + (h.pay+15)/16);
+}
+
 struct Record {
     const Head* h;
     const int8_t *scores,*reg;
@@ -143,6 +157,9 @@ extern "C" int anf_postprocess(const int8_t* buf,int size,const Head* heads,int 
                                 float conf,float iou,int multi,int agnostic,int topk,
                                 int max_det,float* out) try {
     if (size<0 || size%16 || nh<1 || nh>8 || topk<1 || max_det<1) return -1;
+    if (!heads || (size && (!buf || !out))) return -1;
+    for (int i = 0; i < nh; ++i)
+        if (!valid_layout(heads[i])) return -3;
     std::vector<Record> records;
     std::unordered_map<uint32_t,const int8_t*> heat;
     for(int pos=0;pos<size;) {
@@ -152,7 +169,7 @@ extern "C" int anf_postprocess(const int8_t* buf,int size,const Head* heads,int 
         int id=(header>>27)&7, a=(header>>20)&7, y=header&1023, x=(header>>10)&1023;
         if (id>=nh || (header&0x07800000u)) return -2;
         auto& h=heads[id];
-        if (h.kind<0 || h.kind>2 || h.mode!=int(header>>30) || h.bytes>size-pos || x>=h.width || y>=h.height ||
+        if (h.mode!=int(header>>30) || h.bytes>size-pos || x>=h.width || y>=h.height ||
             a>=(h.kind==0?3:1)) return -3;
         const int8_t* sc=p+(h.mode==1?16:4);
         const int8_t* reg=sc+(h.mode==1?((h.scores+15)/16)*16:h.scores);

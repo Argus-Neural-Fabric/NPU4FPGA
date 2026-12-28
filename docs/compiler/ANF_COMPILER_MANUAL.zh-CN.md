@@ -96,19 +96,19 @@ powershell -File compiler/cli/scripts/build.ps1
 2. **编译生成 ANF 部署包，并使用内置虚拟机校验物理输出：**
 
    ```bash
-   # 图像分类（如 ResNet-18、LeNet）
+   # ResNet-18
    anf compile --onnx resnet18.onnx --pipeline classification --out ./models/resnet18 --verify
 
-   # 目标检测（如 VFE-S、VFE-M），可选传入校准样本 .npy
-   anf compile --onnx vfe_s.onnx --pipeline detection --sample input_nchw.npy --out ./models/vfe_s --verify
+   # YOLOv5s CrowdHuman
+   anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --sample input_nchw.npy --out ./models/yolov5s_crowdhuman --verify
    ```
 
 3. **拷贝部署包至 KV260 并在 250 MHz 硬件上验收：**
 
    ```bash
    # 在 KV260 板端执行
-   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s
-   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s --iters 30
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman --iters 30
    ```
 
 ---
@@ -210,7 +210,7 @@ anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --compact-h
 
 编译器按每个检测头的量化比例分别换算同一概率。可在 `manifest.json` 中核对 `compact.confidence`。如果仍输出稠密张量，检查 `compact_fallback`。DDR 按全部命中预留，降低阈值通常会增加实际写回量。
 
-在板端执行 `bash runtime/build_postproc.sh` 构建解码库。CrowdHuman 示例 `runtime/detection.py` 默认读取筛选包的置信度，稠密包默认使用 0.35。`--conf` 覆盖本次运行的置信度，`--iou` 独立控制重叠抑制，默认 0.45。自定义解码时，在推理前调用 `runner.set_compact_thresholds(p)` 并向 PS 解码器传入相同概率。调用 `runner.set_compact_thresholds()` 恢复编译值。详见[KV260 验收记录](../verif/NMS-KV260.md)。
+在板端执行 `bash runtime/build_postproc.sh` 构建解码库。CrowdHuman 示例 `runtime/detection.py` 默认读取筛选包的置信度，稠密包默认使用 0.35。`--conf` 覆盖本次运行的置信度，`--iou` 独立控制重叠抑制，默认 0.45。自定义解码时，在推理前调用 `runner.set_compact_thresholds(p)` 并向 PS 解码器传入相同概率。调用 `runner.set_compact_thresholds()` 恢复编译值。详见[KV260 验收记录](../verif/README.zh-CN.md#kv260)。
 
 ### 快捷键一览
 
@@ -326,15 +326,9 @@ KV260 上 `runtime/run.sh` 支持 `--input-mode int8_nhwc16`、`fp32_nchw`、`ze
 
 ### 实测验证结果
 
-ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制文件（`program.bin`、`ddr_image.bin`、`golden.bin`）在 Windows 11 `x86_64`、CentOS 7.9 `x86_64`（`glibc 2.17`）与 KV260 Ubuntu 22.04 `aarch64` 三个平台上生成的 **SHA-256 100% 完全一致**，且 `resnet18`、`vfe-s` 与 KV260 板上预置 KV260 参考包逐字节 0 差异。
+ResNet-18 的 `program.bin`、`ddr_image.bin` 和 `golden.bin` 在 Windows x64、Linux x64 和 Linux ARM64 上生成的 SHA-256 均一致。
 
 | 模型 | 模式 | 249.998 MHz 实板 Mismatches | HW (ms) | Wall (ms) | FPS | Cycles |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |
-
-*VFE-M 说明：* 本地未提供真实 `vfe_m.onnx`，真实模型实测以 `vfe_s.onnx` 替代；宽通道多 chunk VFE-M 编译已通过合成模型完成功能校验。

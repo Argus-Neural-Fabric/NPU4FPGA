@@ -101,9 +101,7 @@ module npu_dae_decode (
                          d.cb < 2 || d.cb > 16 || distance != 48'(d.sram_span) ||
                          (d.op_flags[4] ?
                             (compact_mode != 0 || d.cb != 2 || d.cb0 != 1 || sc != 3 || pay != 6) :
-                          compact_mode == 2 ?
-                            (d.cb != 6 || d.cb0 != 2 || sc != 18 || pay != 4) :
-                            (compact_mode == 3 || sc == 0 || sc > 128 || pay == 0 ||
+                            (compact_mode > 1 || sc == 0 || sc > 128 || pay == 0 ||
                              9'(d.cb0) != ((sc+9'd15)>>4) ||
                              9'(d.cb) != 9'(d.cb0)+((pay+9'd15)>>4) ||
                              (compact_mode == 0 && sc+pay > 12))))) fault_o = 2;

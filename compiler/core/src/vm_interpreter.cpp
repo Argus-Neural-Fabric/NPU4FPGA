@@ -68,7 +68,10 @@ private:
 
     void exec_dma(const isa::DecodedCmd& d) {
         if (d.q_class() == isa::ST && d.sub_op() == isa::ST_COMPACT) {
-            if (d.get("op_flags") & isa::COMPACT_RESET) compact_bytes = 0;
+            if (d.get("op_flags") & isa::COMPACT_RESET) {
+                compact_bytes = 0;
+                compact_overflow = false;
+            }
             const auto cb = d.get("cb"), w = d.get("w");
             int8_t pixel[256];
             for (unsigned y=0; y<d.get("count"); ++y) {

@@ -52,7 +52,7 @@ NPU4FPGA 在 [`.github/workflows/`](../../.github/workflows) 下维护两套 Git
 
 ### 检测功能的本地检查
 
-编译器归档不包含位流、模型和板端示例。托管 CI 的兼容性测试未覆盖原生 NMS 解码库。在已安装 NumPy 与 C++17 编译器的 Linux 环境中，从仓库根目录补充执行以下检查。XSim 与实板覆盖范围见[硬件验收记录](../verif/NMS-KV260.md)。
+编译器归档不包含位流、模型和板端示例。托管 CI 的兼容性测试未覆盖原生 NMS 解码库。在已安装 NumPy 与 C++17 编译器的 Linux 环境中，从仓库根目录补充执行以下检查。XSim 与实板覆盖范围见[硬件验收记录](../verif/README.zh-CN.md#kv260)。
 
 ```bash
 python3 scripts/check_compat.py --strict-all

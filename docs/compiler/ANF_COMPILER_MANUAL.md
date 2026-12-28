@@ -96,19 +96,19 @@ powershell -File compiler/cli/scripts/build.ps1
 2. **Compile into a ANF deployment bundle and verify on the built-in ANF-ISA VM:**
 
    ```bash
-   # Classification (e.g. ResNet-18, LeNet)
+   # ResNet-18
    anf compile --onnx resnet18.onnx --pipeline classification --out ./models/resnet18 --verify
 
-   # Detection (e.g. VFE-S, VFE-M) with optional calibration input sample
-   anf compile --onnx vfe_s.onnx --pipeline detection --sample input_nchw.npy --out ./models/vfe_s --verify
+   # YOLOv5s CrowdHuman
+   anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --sample input_nchw.npy --out ./models/yolov5s_crowdhuman --verify
    ```
 
 3. **Copy the generated bundle directory to KV260 and run on 250 MHz hardware:**
 
    ```bash
    # On KV260
-   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s
-   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s --iters 30
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman --iters 30
    ```
 
 ---
@@ -210,7 +210,7 @@ anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --compact-h
 
 The compiler quantizes the same probability separately for each head. Check `compact.confidence` in `manifest.json` and inspect `compact_fallback` if output stays dense. DDR reservation covers all candidates. Lower thresholds typically increase write traffic.
 
-On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman uses the bundle confidence unless `runtime/detection.py --conf` overrides it. Dense inference defaults to 0.35. `--iou` independently controls overlap suppression (default 0.45). For a custom decoder, call `runner.set_compact_thresholds(p)` before inference and pass the same probability to PS decoding. Call `runner.set_compact_thresholds()` to restore compiled thresholds. See [KV260 validation](../verif/NMS-KV260.en.md).
+On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman uses the bundle confidence unless `runtime/detection.py --conf` overrides it. Dense inference defaults to 0.35. `--iou` independently controls overlap suppression (default 0.45). For a custom decoder, call `runner.set_compact_thresholds(p)` before inference and pass the same probability to PS decoding. Call `runner.set_compact_thresholds()` to restore compiled thresholds. See [KV260 validation](../../verif/README.md#kv260).
 
 ### Keyboard Shortcuts
 
@@ -326,15 +326,9 @@ On KV260, `runtime/run.sh` supports `--input-mode int8_nhwc16`, `fp32_nchw`, and
 
 ### Empirical Verification Summary
 
-All 9 generated outputs (`program.bin`, `ddr_image.bin`, `golden.bin` across ResNet-18, VFE-S, and LeNet) produced **100% identical SHA-256 hashes** across Windows 11 `x86_64`, CentOS 7.9 `x86_64` (`glibc 2.17`), and KV260 Ubuntu 22.04 `aarch64`, and matched pre-deployed KV260 reference bundles byte-for-byte.
+For ResNet-18, `program.bin`, `ddr_image.bin` and `golden.bin` had identical SHA-256 hashes across Windows x64, Linux x64 and Linux ARM64.
 
 | Model | Mode | Mismatches (249.998 MHz HW) | HW (ms) | Wall (ms) | FPS | Cycles |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |
-
-*Note on real VFE-M:* `vfe_m.onnx` was substituted with `vfe_s.onnx` for real-ONNX testing; wide multi-chunk VFE-M compilation was additionally verified using a synthetic VFE-M fixture.

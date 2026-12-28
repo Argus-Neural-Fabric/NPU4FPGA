@@ -52,7 +52,7 @@ On real tag pushes, `gh release create` (or `gh release upload --clobber` on re-
 
 ### Local checks for detection changes
 
-The compiler archives exclude board overlays, models and runtime demos. The hosted compatibility tests do not exercise the native NMS decoder. On Linux with NumPy and a C++17 compiler, run these additional checks from the repository root. See [hardware validation](../verif/NMS-KV260.en.md) for separate XSim and board coverage.
+The compiler archives exclude board overlays, models and runtime demos. The hosted compatibility tests do not exercise the native NMS decoder. On Linux with NumPy and a C++17 compiler, run these additional checks from the repository root. See [hardware validation](../../verif/README.md#kv260) for separate XSim and board coverage.
 
 ```bash
 python3 scripts/check_compat.py --strict-all

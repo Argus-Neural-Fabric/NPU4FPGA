@@ -116,7 +116,7 @@ Files must be compiled with `pkg/` and `if/` **before** modules that import or c
 
 - `0x38` bit 8 enables a global signed INT8 override in bits 7–0. Clear it to use per-head compiled thresholds.
 - `0x3C` bits 19–0 count valid 16-byte beats. Discard a frame if bit 31 indicates overflow. A record that would exceed capacity is never partially emitted.
-- The 300 MHz build used 63,003 LUTs and 70,563 FFs. WNS was 0.000 ns. Repeat timing sign-off after any RTL or build change. See [KV260 results](../../docs/verif/NMS-KV260.en.md).
+- The 300 MHz build before the detection format changes used 63,003 LUTs and 70,563 FFs. WNS was 0.000 ns. Setup slack was zero at report precision. Repeat timing sign-off for the current RTL. See [KV260 results](../../verif/README.md#kv260).
 
 ## 3. Vivado 2023.2 Boundary & Synthesis Rules
 

@@ -115,13 +115,13 @@ anf verify --bundle /path/to/bundle_dir
 
 ### 三平台构建与逐字节确定性（SHA-256 三方一致）
 
-ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制产物（`program.bin`、`ddr_image.bin`、`golden.bin`）在以下三个平台上生成的 **SHA-256 100% 完全一致**，且 `resnet18` 与 `vfe-s` 与 KV260 板上预置 KV260 参考包逐字节 0 差异：
+ResNet-18 的 `program.bin`、`ddr_image.bin` 和 `golden.bin` 在 Windows x64、Linux x64 和 Linux ARM64 上生成的 SHA-256 均一致。
 
-| 平台 | 工具链与链接方式 | 单元测试 | ResNet-18 编译耗时 | VFE-S 编译耗时 | LeNet 编译耗时 | Web UI 探活 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0（`-static`） | 6/6 C++ · 100% Go | 1.32s（`143` 条指令） | 1.94s（`850` 条指令） | 0.009s（`11` 条指令） | 通过 |
-| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1（最高 `GLIBC_2.17`，直编回退） | 6/6 C++ | 1.57s（`143` 条指令） | 2.54s（`850` 条指令） | 0.005s（`11` 条指令） | HTTP 200 |
-| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1（仅依赖 `libm`/`libc`） | 1/1 CTest | 14.64s（`143` 条指令） | 24.38s（`850` 条指令） | 0.038s（`11` 条指令） | HTTP 200 |
+| 平台 | 工具链与链接方式 | 单元测试 | ResNet-18 编译耗时 |
+| --- | --- | --- | --- |
+| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0（`-static`） | 6/6 C++ · 100% Go | 1.32s（`143` 条指令） |
+| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1（最高 `GLIBC_2.17`，直编回退） | 6/6 C++ | 1.57s（`143` 条指令） |
+| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1（仅依赖 `libm`/`libc`） | 1/1 CTest | 14.64s（`143` 条指令） |
 
 ### KV260 250 MHz 实板上板验证（`anf_npu_dualhp_250mhz.bit`，`PL_CLK0=249.998 MHz`，NEON 布局库，`iters=10`）
 
@@ -129,7 +129,3 @@ ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制产物（`
 | --- | --- | --- | --- | --- | --- | --- |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |

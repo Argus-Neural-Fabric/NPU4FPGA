@@ -1,4 +1,4 @@
-"""Independently reconstruct the three record formats from dense INT8 tensors.
+"""Independently reconstruct compact records from dense INT8 tensors.
 
 Run on a host with compiler goldens, or pass --bit to check actual KV260
 records with the model default and with every anchor forced through the filter.
@@ -25,13 +25,10 @@ def reference(meta, dense, all_hits=False):
         limit = -128 if all_hits else int(np.clip(np.floor(np.log(conf/(1-conf))/parts[0]["scale"]), -128, 127))
         n, p = head["scores"], head["payload"]
         kind = head["kind"]
-        if kind == "vfe":
-            scores, box, direction = (v.reshape(h, w, 6, -1) for v in values)
-            payload = np.concatenate((scores, direction, box), axis=-1)
-        elif kind == "yolov5":
+        if kind == "yolov5":
             payload = first.reshape(h, w, 3, 6)
             scores = payload[..., 4:5]
-        else:
+        elif kind in ("centerpoint", "dfl"):
             prefix = (n+15)//16*16
             scores = first[..., None, :n]
             reg = values[1] if len(values)>1 else first[..., prefix:prefix+p]
@@ -42,6 +39,8 @@ def reference(meta, dense, all_hits=False):
                 payload = np.zeros((h,w,1,head["record_bytes"]-4), dtype=np.int8)
                 payload[..., 12:12+n] = scores
                 payload[..., 12+prefix:12+prefix+p] = reg
+        else:
+            raise ValueError(f"Unsupported compact head: {kind}")
         y,x,a = np.where(np.max(scores, axis=-1) >= limit)
         data = np.zeros((len(y), head["record_bytes"]), dtype=np.uint8)
         header = (y | (x<<10) | (a<<20) | (index<<27) | (head["mode"]<<30)).astype("<u4")

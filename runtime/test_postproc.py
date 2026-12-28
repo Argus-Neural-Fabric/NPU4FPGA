@@ -1,5 +1,7 @@
 """Regression tests for compact records, independent of PYNQ or a live FPGA."""
 import os
+from contextlib import redirect_stdout
+from io import StringIO
 import struct
 import json
 from pathlib import Path
@@ -11,6 +13,7 @@ import numpy as np
 
 from anf_runtime import ANFGraphRunner, CompatError, REG_COMPACT_STATUS, REG_COMPACT_THRESHOLD
 from compact import CompactDecoder
+import bench
 
 
 def record(mode, x, y, data, anchor=0):
@@ -61,6 +64,43 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         np.testing.assert_allclose(out[0, :5], [12, 12, 0, 10, 13])
         self.assertEqual(len(fn(data, .95, .45)), 0)
+
+    def test_native_record_size_validation(self):
+        fn = decoder("dfl", 1, 80, 64, 160, {"stride": 8})
+        data = record(1, 2, 3, [20] + [-100]*79 + [0]*64)
+        for size in (16, 17, 176, -16, 0):
+            # Bypass the Python constructor checks, as an external C caller can.
+            fn.heads[0].bytes = size
+            with self.assertRaisesRegex(ValueError, "failure .*(-3)"):
+                fn(data, .5, .4)
+
+    def test_yolo_branch_name_checked_before_config_lookup(self):
+        head = {"kind": "yolov5", "branches": [{"name": "output0"}]}
+        with self.assertRaisesRegex(ValueError, "p3.*p4.*p5"):
+            CompactDecoder({"compact": {"format": 1, "heads": [head]}}, {})
+
+    def test_compact_bench_without_dense_references(self):
+        runner = Mock()
+        runner.manifest = {"compact": {"format": 1}}
+        runner.get_input_buffer.return_value = (np.zeros(16, np.int8), 0)
+        perf = dict.fromkeys(("hw_us", "wall_us", "input_us", "execute_us", "output_us",
+                              "total", "gemm", "dma", "overlap", "idle_gap", "ifetch_beats"), 1)
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            folder = Path(tmp)
+            np.save(folder / "input_nchw.npy", np.zeros((1, 1, 1, 1), np.float32))
+            np.save(folder / "sample_input.npy", np.zeros(16, np.int8))
+            for size in (0, 16):
+                raw = np.full(size, 255, np.uint8)
+                raw.tofile(folder / "golden.bin")
+                runner.infer.return_value = (raw.copy(), dict(perf, candidate_bytes=size))
+                runner.read_raw_output_span.return_value = raw.view(np.int8)
+                for mode in ("zero_copy", "int8_nhwc16", "fp32_nchw"):
+                    report = bench.test_model(runner, folder, 1, True, input_mode=mode)
+                    self.assertEqual(set(report), {"SERIAL", "OVERLAP"})
+                    self.assertEqual(report["OVERLAP"]["candidate_bytes"], size)
+            runner.infer.return_value[0][0] = 0
+            with self.assertRaisesRegex(RuntimeError, "mismatches=1"):
+                bench.test_model(runner, folder, 1, True)
 
     def test_legacy_bitstream_cannot_run_compact(self):
         runner = object.__new__(ANFGraphRunner)

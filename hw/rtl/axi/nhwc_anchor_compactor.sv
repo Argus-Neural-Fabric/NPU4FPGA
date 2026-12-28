@@ -28,10 +28,10 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
     logic [7:0] scores, pay;
     logic [4:0] blocks, prefix, block_idx, part, beats;
     logic signed [7:0] cutoff;
-    logic [5:0] hits, add_hits;
+    logic [2:0] hits, add_hits;
     logic [15:0] pass;
     logic [127:0] clean;
-    logic [127:0] p0,p1,p2,p3,p4,p5;
+    logic [127:0] p0,p1;
     (* ram_style="distributed" *) logic [127:0] pixel[0:15];
     (* ram_style="distributed" *) logic [127:0] fifo[0:31];
     logic [5:0] used;
@@ -39,8 +39,6 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
     logic [AW-1:0] next_addr;
     logic [127:0] record_word;
     wire [31:0] header = {mode,head,4'b0,anchor,x,y};
-    wire [143:0] cls18 = {p1[15:0],p0};
-    wire [335:0] boxes = {p4[79:0],p3,p2};
     wire [143:0] yolo_data = {p1[15:0],p0};
     wire [4:0] prev_part = part - 1'b1;
     assign status = {overflow,11'b0,cursor};
@@ -59,7 +57,7 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
         pass = 0;
         for (int i=0; i<16; i++) begin
             pass[i] = $signed(din[i*8+:8]) >= cutoff;
-            if (!yolo && mode != 2) begin
+            if (!yolo) begin
                 if (block_idx < prefix) begin
                     if (int'(block_idx)*16+i >= int'(scores)) begin
                         clean[i*8+:8] = 0;
@@ -76,11 +74,6 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
         if (yolo) begin
             if (block_idx == 0) add_hits[1:0] = {pass[10],pass[4]};
             else add_hits[2] = pass[0];
-        end else if (mode == 2) begin
-            if (block_idx == 0) begin
-                for (int i=0;i<5;i++) add_hits[i] = |pass[3*i+:3];
-                add_hits[5] = pass[15];
-            end else if (block_idx == 1) add_hits[5] = |pass[1:0];
         end else add_hits[0] = |pass;
     end
 
@@ -88,8 +81,6 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
         record_word = {96'd0,header};
         if (yolo)
             record_word[79:32] = yolo_data[anchor*48+:48];
-        else if (mode == 2)
-            record_word[127:32] = {boxes[anchor*56+:56],p5[anchor*16+:16],cls18[anchor*24+:24]};
         else if (mode == 1) begin
             if (part != 0) record_word = pixel[prev_part[3:0]];
         end else record_word[127:32] = p0[95:0] | (p1[95:0] << {scores[3:0],3'b0});
@@ -102,10 +93,6 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
             case (block_idx)
                 0: p0 <= clean;
                 1: p1 <= clean;
-                2: p2 <= clean;
-                3: p3 <= clean;
-                4: p4 <= clean;
-                5: p5 <= clean;
                 default: ;
             endcase
         end
@@ -120,7 +107,10 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
             used <= 0;
         end else case (state)
             IDLE: if (start) begin
-                if (cfg.op_flags[0]) cursor <= 0;
+                if (cfg.op_flags[0]) begin
+                    cursor <= 0;
+                    overflow <= 0;
+                end
                 capacity <= cfg.length[23:4];
                 next_addr <= base + AW'(cfg.ddr_addr) +
                              (cfg.op_flags[0] ? '0 : AW'({cursor,4'b0}));
@@ -168,8 +158,7 @@ module nhwc_anchor_compactor import anf_rtl_types_pkg::*; #(
                     hits <= 0;
                 end else if (used+6'(beats) > 32) state <= SEND;
                 else begin
-                    anchor <= hits[0] ? 0 : hits[1] ? 1 : hits[2] ? 2 :
-                              hits[3] ? 3 : hits[4] ? 4 : 5;
+                    anchor <= hits[0] ? 0 : hits[1] ? 1 : 2;
                     hits <= hits & (hits-1'b1);
                     part <= 0;
                     state <= PUT;

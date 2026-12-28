@@ -69,7 +69,7 @@ struct CompactHead {
     std::string kind;
     std::vector<std::string> names;
     int mode, scores, payload, blocks;
-    int anchors() const { return kind == "vfe" ? 6 : kind == "yolov5" ? 3 : 1; }
+    int anchors() const { return kind == "yolov5" ? 3 : 1; }
     int bytes() const { return mode == isa::PIXEL_MULTI_BEAT ? 16*(blocks+1) : 16; }
 };
 
@@ -88,12 +88,8 @@ CompactPlan plan_compact(const std::vector<std::string>& outputs, const TensorMa
     CompactPlan plan;
     auto channels = [&](const std::string& k) {return tensors.at(k)->data.c;};
     std::set<std::string> names(outputs.begin(),outputs.end());
-    if (names == std::set<std::string>{"cls","box","dir"}) {
-        require_compact(channels("cls")==18 && channels("box")==42 && channels("dir")==12,
-                        "Expected VFE cls18/box42/dir12");
-        plan.heads.push_back({"vfe",{"cls","box","dir"},isa::ANCHOR_3D_6A,18,4,6});
-    } else if (names == std::set<std::string>{"hm","reg"} ||
-               names == std::set<std::string>{"cls","dfl"}) {
+    if (names == std::set<std::string>{"hm","reg"} ||
+        names == std::set<std::string>{"cls","dfl"}) {
         const bool cp = names.count("hm");
         std::string s = cp ? "hm" : "cls", p = cp ? "reg" : "dfl";
         int n = channels(s), m = channels(p);

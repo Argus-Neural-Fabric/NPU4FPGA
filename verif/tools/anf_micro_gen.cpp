@@ -50,7 +50,7 @@ void emit_bundle(const fs::path& out_dir,
                  std::vector<int8_t>& ddr_init,
                  const std::vector<isa::RawWord>& raw_cmds,
                  uint64_t out_off,
-                 uint64_t out_len) {
+                 uint64_t out_len, bool expect_overflow = false) {
     fs::path dir = out_dir / name;
     fs::create_directories(dir);
 
@@ -72,6 +72,8 @@ void emit_bundle(const fs::path& out_dir,
     std::vector<int8_t> ddr_golden = ddr_init;
     AnfVm vm(ddr_golden);
     vm.execute(decoded);
+    if (vm.compact_overflow != expect_overflow)
+        throw std::runtime_error("Unexpected compact overflow state in " + name);
 
     write_bin(dir / "ddr_init.bin", ddr_init.data(), ddr_init.size());
     write_bin(dir / "ddr_golden.bin", ddr_golden.data(), ddr_golden.size());
@@ -755,21 +757,29 @@ void gen_compact(const fs::path& dir) {
                 }
             }
             cmds.push_back(ld_2d(offset,2,64,h,w,cb));
-            cmds.push_back(isa::encode(isa::ST,isa::ST_COMPACT,{
+            std::map<std::string, uint64_t> store{
                 {"ddr_offset",out},{"space",2},{"sram_addr",64*64},{"sram_span",act_span(h,w,cb)},
                 {"xfer_bytes",limit},{"w",w},{"count",h},{"cb",cb},{"y0",offset?3u:0u},
                 {"cb0",(n+15)/16},{"cb_start",n},{"cb_end",pay},{"ddr_stride",uint8_t(-10)},
-                {"op_flags",(mode<<2)|flags|(offset?0u:1u)},{"lut_slot",cmds.size()/2}}));
+                {"op_flags",(mode<<2)|flags|(offset?0u:isa::COMPACT_RESET)},{"lut_slot",cmds.size()/2}};
+            if (test == 2) {
+                // Force every pixel through a one-record buffer, then reset
+                // and replay the same pixels with the normal no-hit cutoff.
+                auto overflow = store;
+                overflow["ddr_stride"] = uint8_t(-128);
+                overflow["xfer_bytes"] = 16;
+                cmds.push_back(isa::encode(isa::ST,isa::ST_COMPACT,overflow));
+            }
+            cmds.push_back(isa::encode(isa::ST,isa::ST_COMPACT,store));
             offset+=size;
         };
         if (test!=1) strip(0,2,3,8,0);
         if (test==0) {
-            strip(2,6,18,4,0);
             strip(0,2,3,6,isa::COMPACT_YOLO5);
         }
         if (test!=2) strip(1,9,80,64,0);
         emit_bundle(dir,test==0?"micro_compact":test==1?"micro_compact_overflow":"micro_compact_empty",
-                    image,cmds,out,limit+64);
+                    image,cmds,out,limit+64,test==1);
     }
 }
 

@@ -18,9 +18,11 @@
 </div>
 
 > [!TIP]
-> **检测加速** · `feat/NMS` 增加可选的检测头筛选。PL 按 INT8 阈值筛选候选并保留全部类别分数，PS 精筛、解码并执行 NMS。默认仍写回稠密张量。详见[KV260 验收记录](../verif/NMS-KV260.md)。
+> 🚀 **如果你对我们最新的工作感兴趣**，前沿功能开发与持续更新均在 **`next`** 分支进行——欢迎跳转仓库的开发分支 [**Argus-Neural-Fabric/NPU4FPGA at `next`**](https://github.com/Argus-Neural-Fabric/NPU4FPGA/tree/next) 查看最新进展。
 
-**NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前开发版本为 v1.1.0**。
+**NPU4FPGA** 是面向 AMD Kria KV260 的 INT8 卷积与目标检测加速器。主机编译器 **ANF-Compiler** 将静态 ONNX 计算图转换为部署包，包含单段连续 **ANF-ISA v1** 指令流、打包权重、DDR 镜像和参考输出。板端运行时 **ANF-Runner** 将部署包载入连续的 DDR4 内存并驱动 PL 加速器，PS 负责数据准备和检测后处理。**当前开发版本为 v1.1.0（next）**。
+
+检测模型默认写回稠密张量。开启检测头筛选后，PL 按 INT8 阈值粗筛并保留候选的全部类别分数，PS 再按置信度精筛、解码并执行 NMS。
 
 > [!IMPORTANT]
 > 本仓库仅提供源码，不包含位流、ONNX 模型或预构建部署包。实板运行需要自行使用 Vivado 2023.2 构建位流，并提供兼容的 ONNX 模型。
@@ -29,7 +31,7 @@
 
 ## 设计速览
 
-| 设计项 | **v1.1.0** |
+| 设计项 | **v1.1.0（next）** |
 | --- | --- |
 | 计算阵列 | PP=4 × ICP=16 × OCP=16 WP486 双 INT8 MAC（1,024 MACs/cyc，512 阵列 DSP48E2）+ 64 路尾处理与 8 页 LUT |
 | 片上存储 | 1 MiB 双 Bank 4-SubBank TDP ACT URAM + 512 KiB WGT URAM（48 URAM288），512 条环形取指缓存 |
@@ -159,7 +161,7 @@ python3 runtime/detection.py --bit hw/anf_npu_dualhp_300mhz.bit --model runtime/
 
 ### 资源占用
 
-KV260 整机实现（Vivado 2023.2，300 MHz，双 HP）。
+下表记录检测头格式调整前的 KV260 双 HP 整机资源占用，使用 Vivado 2023.2 构建，工作频率为 300 MHz。
 
 | 资源 | 已用 | 可用总量 | 占用率 |
 | --- | ---: | ---: | ---: |
@@ -214,6 +216,8 @@ KV260 整机实现（Vivado 2023.2，300 MHz，双 HP）。
 
 ## 验证
 
+以下实现、仿真和实板结果来自检测头格式调整前的构建。当前 RTL 尚需重新执行 Vivado 实现、XSim 回归及实板验证。
+
 | 层级 | 覆盖内容 |
 | --- | --- |
 | Vivado 实现 | 143,504 条网络全部布通，DRC 错误和严重警告均为 0 |
@@ -221,7 +225,7 @@ KV260 整机实现（Vivado 2023.2，300 MHz，双 HP）。
 | KV260 实板 | YOLOv5s CrowdHuman 1 张图片。稠密和筛选路径的最终框在容差内一致 |
 | 本地软件检查 | CTest、Go 测试、版本契约同步检查、运行时兼容性与后处理测试 |
 
-以上实板检查不能据此推断完整数据集精度。详见[KV260 验收记录](../verif/NMS-KV260.md)。
+单张图片的结果无法代表完整数据集的精度。详见[KV260 验证记录](../verif/README.zh-CN.md#kv260)。
 
 ## 许可证
 

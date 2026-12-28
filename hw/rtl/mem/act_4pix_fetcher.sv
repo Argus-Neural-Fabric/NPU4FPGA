@@ -6,7 +6,7 @@
 //        1 cycle / 4 pixels via Port A only (4 distinct SubBanks, 0 conflicts).
 //   2. stride_w == 2, dp_rd_avail == 1 (TDP URAM Read on read-only ACT Bank):
 //        1 cycle / 4 pixels via Port A (P0,P1) + Port B (P2,P3) simultaneously!
-//        Eliminates 100% of stride=2 stalls across VFE-S, VFE-M, and ResNet-18.
+//        Eliminates 100% of stride=2 stalls on ResNet-18.
 //   3. stride_w == 2, dp_rd_avail == 0 (Fallback when src_bank == dst_bank or
 //        DMA is concurrently writing src_bank):
 //        2 cycles / 4 pixels via Port A only:

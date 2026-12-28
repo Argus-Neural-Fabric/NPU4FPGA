@@ -115,13 +115,13 @@ anf verify --bundle /path/to/bundle_dir
 
 ### Cross-Platform Build & Bit-Exact Determinism
 
-All 9 generated binary outputs (`program.bin`, `ddr_image.bin`, `golden.bin` across ResNet-18, VFE-S, and LeNet) produced **100% identical SHA-256 hashes** across all three platforms and matched pre-deployed KV260 reference bundles byte-for-byte (`resnet18`, `vfe-s`):
+For ResNet-18, `program.bin`, `ddr_image.bin` and `golden.bin` had identical SHA-256 hashes across Windows x64, Linux x64 and Linux ARM64.
 
-| Platform | Toolchain & Linkage | Unit Tests | ResNet-18 Compile | VFE-S Compile | LeNet Compile | Web UI Probe |
-| --- | --- | --- | --- | --- | --- | --- |
-| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0 (`-static`) | 6/6 C++ · 100% Go | 1.32s (`143` ins) | 1.94s (`850` ins) | 0.009s (`11` ins) | Pass |
-| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1 (max `GLIBC_2.17`, direct build) | 6/6 C++ | 1.57s (`143` ins) | 2.54s (`850` ins) | 0.005s (`11` ins) | HTTP 200 |
-| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1 (`libm`/`libc` only) | 1/1 CTest | 14.64s (`143` ins) | 24.38s (`850` ins) | 0.038s (`11` ins) | HTTP 200 |
+| Platform | Toolchain & Linkage | Unit Tests | ResNet-18 Compile |
+| --- | --- | --- | --- |
+| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0 (`-static`) | 6/6 C++ · 100% Go | 1.32s (`143` ins) |
+| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1 (max `GLIBC_2.17`, direct build) | 6/6 C++ | 1.57s (`143` ins) |
+| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1 (`libm`/`libc` only) | 1/1 CTest | 14.64s (`143` ins) |
 
 ### Real 250 MHz KV260 Hardware Verification (`anf_npu_dualhp_250mhz.bit`, `PL_CLK0=249.998 MHz`, NEON layout, `iters=10`)
 
@@ -129,7 +129,3 @@ All 9 generated binary outputs (`program.bin`, `ddr_image.bin`, `golden.bin` acr
 | --- | --- | --- | --- | --- | --- | --- |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |

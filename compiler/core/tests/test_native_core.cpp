@@ -2158,6 +2158,14 @@ static void test_compact_store() {
         ANF_CHECK(threw);
     }
     bool threw=false;
+    for (unsigned mode : {2u, 3u}) {
+        auto reserved = f;
+        reserved["op_flags"] = mode << 2;
+        bool rejected = false;
+        try { (void)isa::encode(isa::ST,isa::ST_COMPACT,reserved); }
+        catch (const CompilerError&) { rejected = true; }
+        ANF_CHECK(rejected);
+    }
     try { (void)isa::encode(isa::LD,3,f); } catch(const CompilerError&) {threw=true;}
     ANF_CHECK(threw);
     std::array<int8_t,32> pixel{};

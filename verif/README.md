@@ -12,7 +12,7 @@ It is designed as a reusable verification harness so developers can refactor int
 
 1. **Cycle-Decoupled Checking**: The scoreboard validates **CSR status/fault codes**, **AXI protocol & transaction integrity**, and **final DDR memory images** rather than cycle-by-cycle internal waveforms. Any RTL retiming or pipeline-depth change that preserves ISA semantics passes regression automatically.
 2. **Two-Tier Golden Model**:
-   - **Tier 1 — Functional / ISA / End-to-End Model Regression**: Reuses the repository's C++17 functional interpreter [`AnfVm`](../compiler/core/src/vm_interpreter.cpp) offline via [`verif/tools/anf_micro_gen.cpp`](tools/anf_micro_gen.cpp) (for targeted ISA micro-bundles) and `anf-cc --verify` (for full ONNX networks such as LeNet / ResNet) to generate initial DDR images and bit-exact golden DDR outputs.
+   - **Tier 1 — Functional / ISA / End-to-End Model Regression**: Reuses the repository's C++17 functional interpreter [`AnfVm`](../compiler/core/src/vm_interpreter.cpp) offline via [`verif/tools/anf_micro_gen.cpp`](tools/anf_micro_gen.cpp) (for targeted ISA micro-bundles) and `anf-cc --verify` (for full ONNX networks such as ResNet-18) to generate initial DDR images and bit-exact golden DDR outputs.
    - **Tier 2 — Hardware Protocol & Exception Boundaries**: [`anf_fault_test`](uvm/anf_tests.svh) exercises hardware-only safety semantics (CSR misconfiguration, decode faults, stream/DDR overlap checks, AXI read/write `SLVERR`, mid-flight `CANCEL` draining, and clean post-fault recovery) that sit below the functional VM abstraction.
 3. **Vivado 2023.2 XSim Safe Subset**: Strictly avoids unsupported XSim constructs (no system functions inside `constraint` blocks, no `uvm_hdl` DPI backdoor under `UVM_NO_DPI`, `covergroup` isolated in a non-parameterized `uvm_subscriber`, and native `-L xpm` + `glbl` linkage for `xpm_memory_*`).
 
@@ -105,7 +105,7 @@ BUNDLE_DIR=/tmp/anf_bundles \
 
 This compiles the XSim snapshot once and runs **24 built-in tests** (`anf_smoke_test`, `anf_fault_test`, and 11 micro-ISA bundles × 2 scheduling modes).
 
-Five synthetic ONNX fixtures were run separately under both schedules. These ten runs are additional to the built-in 24. See [KV260 validation and reproduction commands](../docs/verif/NMS-KV260.en.md).
+Five synthetic ONNX fixtures were run separately under both schedules. These ten runs are additional to the built-in 24. See [KV260 validation and reproduction commands](#kv260).
 
 ### Step 3 — Include a Real Compiled ONNX Model (Optional)
 
@@ -114,7 +114,7 @@ Compile any supported ONNX model with `anf-cc --verify` (or `anf compile --verif
 ```bash
 WORK_DIR=/tmp/xsim_reg \
 BUNDLE_DIR=/tmp/anf_bundles \
-MODEL_DIR=/path/to/compiled_lenet \
+MODEL_DIR=/path/to/compiled_resnet18 \
 ./verif/scripts/run_regression.sh
 ```
 
@@ -139,6 +139,19 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 
 ---
 
+### KV260
+
+These results used the 300 MHz dual-HP overlay built before the detection format cleanup. With the bundled `crowd.jpg`, confidence 0.35 and IoU 0.45, YOLOv5s CrowdHuman wrote 37 records (592 bytes). The PS retained 36 candidates and NMS returned three boxes. ResNet-18 compares classification outputs directly. Rebuild the overlay and repeat the checks after RTL changes.
+
+Run these commands from the distribution’s `qiuckstart/` directory. The first checks files and versions. The remaining commands require a KV260.
+
+```bash
+bash bench.sh --check
+sudo bash bench.sh resnet18 yolov5s_crowdhuman --iters 5
+sudo bash classify.sh --no-preview --iters 5
+sudo bash detection.sh --no-preview --no-save --iters 5
+```
+
 ## 4. Built-In Test Suite Catalog
 
 | Test Name | Scheduling / Stress | What It Verifies |
@@ -156,7 +169,7 @@ cat /tmp/xsim_reg/cov_rpt/xcrg_func_cov_report.txt
 | `micro_compact` | `OVERLAP+STRESS` & `SERIAL` | Mixed hits and candidate payloads |
 | `micro_compact_empty` | Both schedules | No hits and zero valid beats |
 | `micro_compact_overflow` | Both schedules | Whole-record boundary and overflow status |
-| `anf_bundle_test` (Real ONNX via `MODEL_DIR`) | `OVERLAP+STRESS` | End-to-end neural network inference (e.g., LeNet) compared byte-for-byte against `anf-cc --verify` `golden_raw.bin`. |
+| `anf_bundle_test` (Real ONNX via `MODEL_DIR`) | `OVERLAP+STRESS` | End-to-end neural network inference (e.g., ResNet-18) compared byte-for-byte against `anf-cc --verify` `golden_raw.bin`. |
 
 ---
 

@@ -18,7 +18,7 @@ constexpr uint8_t CONV = 3;
 constexpr uint8_t VEC  = 4;
 
 constexpr uint8_t ST_COMPACT = 3;
-constexpr uint8_t PIXEL_16B = 0, PIXEL_MULTI_BEAT = 1, ANCHOR_3D_6A = 2;
+constexpr uint8_t PIXEL_16B = 0, PIXEL_MULTI_BEAT = 1;
 constexpr uint8_t COMPACT_RESET = 1, COMPACT_YOLO5 = 16;
 constexpr uint32_t COMPACT_LIMIT = 0xfffff0;
 

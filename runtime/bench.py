@@ -37,13 +37,18 @@ def test_model(
     cacheable: bool = False,
 ):
     runner.load_bundle(str(folder), cacheable=cacheable)
-    has_heads = (folder / "golden_heads.npz").is_file()
-    if has_heads:
-        with np.load(folder / "golden_heads.npz") as data:
-            expected = {k: data[k] for k in data.files}
-        if raw_nhwc16:
-            # Keep logical golden in NHWC for zero-transpose verification (actual[..., :c] == ref_nhwc)
-            expected = {k: np.ascontiguousarray(v.transpose(0, 2, 3, 1)) for k, v in expected.items()}
+    compact = "compact" in runner.manifest
+    if compact or (folder / "golden_heads.npz").is_file():
+        gold_raw = np.fromfile(folder / "golden.bin", dtype=np.int8)
+        if compact:
+            # Only the valid candidate bytes are compared, even for zero hits.
+            expected = {"output": gold_raw.view(np.uint8)}
+        else:
+            with np.load(folder / "golden_heads.npz") as data:
+                expected = {k: data[k] for k in data.files}
+            if raw_nhwc16:
+                expected = {k: np.ascontiguousarray(v.transpose(0, 2, 3, 1))
+                            for k, v in expected.items()}
         if input_mode == "fp32_nchw":
             sample = np.load(folder / "input_nchw.npy")
             infer_layout = "auto"
@@ -63,11 +68,8 @@ def test_model(
             folder / ("input_nchw.npy" if input_mode == "fp32_nchw" else "sample_input.npy"))
         infer_layout = "auto"
         expected = {"output": np.fromfile(folder / "golden.bin", dtype=np.int8)}
-    gold_raw = (np.fromfile(folder / "golden.bin", dtype=np.int8) if has_heads
-                else np.load(folder / "golden_p16.npy").ravel())
+        gold_raw = np.load(folder / "golden_p16.npy").ravel()
 
-    if "compact" in runner.manifest:
-        expected = {"output": gold_raw.view(np.uint8)}
     report = {}
     for overlap in (False, True):
         mode = "OVERLAP" if overlap else "SERIAL"
@@ -187,9 +189,10 @@ def main():
                 ap.error("Offline compact check requires an ST_COMPACT hardware manifest")
             if meta.get("golden_size") == 0:
                 empty_allowed.add(folder / "golden.bin")
-        samples = ("input_nchw.npy", "golden_heads.npz") if (folder / "golden_heads.npz").is_file() else (
-            "sample_input.npy", "golden.bin")
-        required.extend(folder / name for name in ("ddr_image.bin", "golden.bin", *samples))
+        required.extend(folder / name for name in ("ddr_image.bin", "golden.bin"))
+        if "compact" not in meta:
+            heads = folder / "golden_heads.npz"
+            required.append(heads if heads.is_file() else folder / "sample_input.npy")
         check_bundle_compat(
             meta,
             hw_version=offline_hw_ver,

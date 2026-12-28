@@ -18,9 +18,11 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 </div>
 
 > [!TIP]
-> **Detection on `feat/NMS`** · Optional PL filtering writes candidate records with all class scores. The PS applies the exact confidence cutoff, decodes boxes and runs NMS. Dense output remains the default. See [KV260 measurements](docs/verif/NMS-KV260.en.md).
+> 🚀 **Interested in our latest work?** Active development happens on the **`next`** branch — visit [**Argus-Neural-Fabric/NPU4FPGA at `next`**](https://github.com/Argus-Neural-Fabric/NPU4FPGA/tree/next) for the newest features, improvements, and ongoing updates.
 
-**NPU4FPGA v1.1.0** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
+**NPU4FPGA v1.1.0 (next)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
+
+Detection models write dense tensors by default. With head filtering enabled, the PL screens INT8 scores and keeps all class scores for each candidate. The PS applies the exact confidence cutoff, decodes boxes and runs NMS.
 
 > [!IMPORTANT]
 > This source release requires a compatible ONNX model and a bitstream built with Vivado 2023.2. Follow the steps below to build the overlay and compile your model.
@@ -29,7 +31,7 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 ## Design overview
 
-| Component | v1.1.0 |
+| Component | v1.1.0 (next) |
 | --- | --- |
 | Compute array | PP=4 × ICP=16 × OCP=16, WP486 dual INT8 MACs, 1,024 MACs/cycle, 512 array DSP48E2s, 64-lane epilogue and 8-page LUT |
 | On-chip memory | 1 MiB of dual-bank activation memory with four true dual-port subbanks per bank, 512 KiB of weight memory, 48 URAM288s in total and a 512-entry instruction ring |
@@ -158,7 +160,7 @@ python3 runtime/detection.py --bit hw/anf_npu_dualhp_300mhz.bit --model runtime/
 
 ### Resource utilization
 
-Full KV260 design built with Vivado 2023.2 at 300 MHz using dual HP ports.
+The table shows resource use for the dual-HP KV260 design built with Vivado 2023.2 at 300 MHz before the detection format changes.
 
 | Resource | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
@@ -206,12 +208,14 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | [`docs/ci/`](docs/ci/GITHUB_ACTIONS.md) | Bilingual GitHub Actions CI and automated release guide |
 | [`docs/arch/`](docs/arch) | Hardware and system diagrams in SVG |
 | [`docs/rtl/`](docs/rtl) | Chinese RTL architecture guide |
-| [`docs/verif/`](docs/verif) | Chinese UVM guide and bilingual KV260 validation reports |
+| [`docs/verif/`](docs/verif) | Chinese UVM 1.2 verification suite guide |
 | [`docs/compiler/`](docs/compiler) | Chinese compiler README and bilingual user manuals |
 | [`docs/dev_logs/`](docs/dev_logs) | Bilingual development logs starting with v1.0.0 |
 | [`docs/assets/`](docs/assets) | Banner, legends and badges |
 
 ## Verification
+
+The implementation, simulation and board results below predate the detection format changes. The current RTL still needs a new Vivado build, XSim regression and board validation.
 
 | Level | Coverage |
 | --- | --- |
@@ -220,7 +224,7 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | KV260 | Dense and compact boxes matched within tolerance on a YOLOv5s CrowdHuman image |
 | Local software checks | CTest, Go tests, contract synchronization, runtime compatibility and postprocessing tests |
 
-These board checks do not establish dataset accuracy. See [KV260 measurements](docs/verif/NMS-KV260.en.md).
+These board checks do not establish dataset accuracy. See [KV260 measurements](verif/README.md#kv260).
 
 ## License
 

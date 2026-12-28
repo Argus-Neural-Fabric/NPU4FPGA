@@ -184,8 +184,6 @@ DecodedCmd decode(const RawWord& raw) {
                           cb >= 2 && cb <= 16 && d.get("sram_span") == h * ((w+3)/4) * cb);
                 if (flags & COMPACT_YOLO5)
                     isa_check(mode == 0 && cb == 2 && d.get("cb0") == 1 && sc == 3 && pay == 6);
-                else if (mode == ANCHOR_3D_6A)
-                    isa_check(cb == 6 && d.get("cb0") == 2 && sc == 18 && pay == 4);
                 else {
                     isa_check(mode <= 1 && sc && sc <= 128 && pay &&
                               d.get("cb0") == (sc+15)/16 && cb == d.get("cb0") + (pay+15)/16);
@@ -235,7 +233,7 @@ DecodedCmd decode(const RawWord& raw) {
 uint64_t dma_byte_bound(const DecodedCmd& d) {
     if (d.q_class()!=ST || d.sub_op()!=ST_COMPACT) return dma_size(d);
     const auto flags=d.get("op_flags"), mode=(flags>>2)&3;
-    const auto beats=(flags&COMPACT_YOLO5) ? 3 : mode==ANCHOR_3D_6A ? 6 :
+    const auto beats=(flags&COMPACT_YOLO5) ? 3 :
                      mode==PIXEL_MULTI_BEAT ? 1+d.get("cb") : 1;
     return std::min(d.get("xfer_bytes"), d.get("w")*d.get("count")*beats*16);
 }
