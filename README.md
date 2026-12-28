@@ -17,6 +17,9 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 </div>
 
+> [!TIP]
+> 🚀 **Interested in our latest work?** Active development happens on the **`next`** branch — visit [**Argus-Neural-Fabric/NPU4FPGA at `next`**](https://github.com/Argus-Neural-Fabric/NPU4FPGA/tree/next) for the newest features, improvements, and ongoing updates.
+
 **NPU4FPGA v1.1.0** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
 
 Detection models write dense tensors by default. With head filtering enabled, the PL screens INT8 scores and keeps all class scores for each candidate. The PS applies the exact confidence cutoff, decodes boxes and runs NMS.
