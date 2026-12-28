@@ -4,6 +4,7 @@
 #include "anf/json.hpp"
 #include "anf/target_registry.hpp"
 #include "anf/compiler.hpp"
+#include "anf/version.hpp"
 #include "anf/vm_interpreter.hpp"
 
 #include <algorithm>
@@ -57,6 +58,7 @@ void print_usage() {
     std::cout <<
         "anf-cc - ANF Native C++17 Compiler Core (Zero External Dependencies)\n"
         "Usage:\n"
+        "  anf-cc version [--json]\n"
         "  anf-cc targets [--json]\n"
         "  anf-cc inspect --onnx <model.onnx> [--json]\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
@@ -65,9 +67,13 @@ void print_usage() {
         "      --sample <input.npy>        Optional float32 NCHW sample\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
+        "      --no-quant-fusion | --no-onchip-chain | --compact-heads\n"
+        "      --lut-prefetch off|k1|k2|auto Default: off\n"
+        "      --nms-threshold <float>    Shared confidence for --compact-heads (0 < p < 1, default 0.10)\n"
         "      --max-halo-overhead <float> Default: 0.18\n"
         "      --freq <mhz>                Default: 250.0\n"
         "      --param <key>=<value>       Generic schema-driven parameter (repeatable)\n"
+        "      --ignore-compat             Allow unknown --param keys with warning\n"
         "      --verify                    Run built-in ANF-ISA VM verification\n"
         "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc analyze --bundle <dir> [--freq <mhz>] [--axi-latency <cyc>] [--json]\n"
@@ -79,6 +85,17 @@ bool parse_bool_str(const std::string& val) {
     return val == "1" || val == "true" || val == "TRUE" || val == "True" || val == "yes" || val == "on";
 }
 
+double parse_nms_threshold(const std::string& val) {
+    try {
+        size_t end = 0;
+        double p = std::stod(val, &end);
+        if (end == val.size() && p > 0 && p < 1) return p;
+    } catch (const std::invalid_argument&) {
+    } catch (const std::out_of_range&) {
+    }
+    throw CompilerError("ANF_E_CLI_ARG", "Expected 0 < --nms-threshold < 1");
+}
+
 void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     auto eq = kv.find('=');
     if (eq == std::string::npos || eq == 0) {
@@ -88,11 +105,16 @@ void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     std::string val = kv.substr(eq + 1);
     if (key == "pipeline") opts.pipeline = val;
     else if (key == "sample") opts.sample_path = val;
+    else if (key == "nms_threshold") opts.nms_threshold = parse_nms_threshold(val);
+    else if (key == "compact_heads") opts.compact_heads = parse_bool_str(val);
     else if (key == "dual_bank") opts.dual_bank = parse_bool_str(val);
     else if (key == "opt_clear_tail") opts.opt_clear_tail = parse_bool_str(val);
     else if (key == "opt_concat_fuse") opts.opt_concat_fuse = parse_bool_str(val);
     else if (key == "opt_strip_fuse") opts.opt_strip_fuse = parse_bool_str(val);
     else if (key == "opt_wgt_cache") opts.opt_wgt_cache = parse_bool_str(val);
+    else if (key == "opt_quant_fusion") opts.opt_quant_fusion = parse_bool_str(val);
+    else if (key == "opt_onchip_chain") opts.opt_onchip_chain = parse_bool_str(val);
+    else if (key == "opt_lut_prefetch" || key == "lut_prefetch") opts.opt_lut_prefetch = val;
     else if (key == "max_halo_overhead") opts.max_halo_overhead = std::stod(val);
     else if (key == "freq_mhz") opts.freq_mhz = std::stod(val);
     else if (key == "verify") opts.verify_after_compile = parse_bool_str(val);
@@ -114,6 +136,32 @@ int main(int argc, char** argv) {
     try {
         if (cmd == "--help" || cmd == "-h" || cmd == "help") {
             print_usage();
+            return 0;
+        }
+        if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+            bool as_json = false;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--json") as_json = true;
+            }
+            if (as_json) {
+                JsonValue v = JsonValue::object();
+                v.set("core_version", version::kCoreVersion);
+                v.set("schema_version", version::kCoreSchemaVersion);
+                v.set("bundle_schema_version", version::kBundleSchemaVersion);
+                v.set("isa", version::kIsaName);
+                v.set("isa_major", version::kIsaMajor);
+                v.set("isa_minor", version::kIsaMinor);
+                v.set("min_hw_abi", version::kHwAbiMin);
+                v.set("max_hw_abi", version::kHwAbiMax);
+                std::cout << v.dump(2) << '\n';
+            } else {
+                std::cout << "anf-cc v" << version::kCoreVersion
+                          << " (schema=v" << version::kCoreSchemaVersion
+                          << ", bundle=v" << version::kBundleSchemaVersion
+                          << ", isa=" << version::kIsaName
+                          << ", hw_abi=" << version::kHwAbiMin << ".." << version::kHwAbiMax << ")\n";
+            }
             return 0;
         }
         if (cmd == "targets") {
@@ -147,13 +195,30 @@ int main(int argc, char** argv) {
                 else if (a == "--no-concat-fuse") opts.opt_concat_fuse = false;
                 else if (a == "--no-strip-fuse") opts.opt_strip_fuse = false;
                 else if (a == "--no-wgt-cache") opts.opt_wgt_cache = false;
+                else if (a == "--no-quant-fusion") opts.opt_quant_fusion = false;
+                else if (a == "--nms-threshold") opts.nms_threshold = parse_nms_threshold(require_val(argc, argv, i));
+                else if (a == "--compact-heads") opts.compact_heads = true;
+                else if (a == "--no-onchip-chain") opts.opt_onchip_chain = false;
+                else if (a == "--lut-prefetch") opts.opt_lut_prefetch = require_val(argc, argv, i);
                 else if (a == "--max-halo-overhead") opts.max_halo_overhead = std::stod(require_val(argc, argv, i));
                 else if (a == "--freq") opts.freq_mhz = std::stod(require_val(argc, argv, i));
                 else if (a == "--param") apply_generic_param(opts, require_val(argc, argv, i));
+                else if (a == "--ignore-compat") opts.ignore_compat = true;
                 else if (a == "--verify") opts.verify_after_compile = true;
                 else if (a == "--json-events") { opts.json_events = true; json_events = true; }
                 else if (a == "--json") {}
                 else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);
+            }
+            if (!opts.extra_params.empty()) {
+                for (const auto& kv : opts.extra_params) {
+                    if (!opts.ignore_compat) {
+                        throw CompilerError("ANF_E_CLI_ARG",
+                                            "Unknown --param key '" + kv.first +
+                                                "' (pass --ignore-compat to ignore unknown parameters)");
+                    }
+                    std::cerr << "[COMPAT WARNING --ignore-compat] Ignoring unknown --param '"
+                              << kv.first << "=" << kv.second << "'\n";
+                }
             }
             if (opts.onnx_path.empty() || opts.out_dir.empty()) {
                 throw CompilerError("ANF_E_CLI_ARG", "--onnx and --out are required");

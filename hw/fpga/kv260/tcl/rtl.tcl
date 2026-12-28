@@ -1,7 +1,10 @@
 set rtl_dir [file normalize [file join [file dirname [info script]] ../../../rtl]]
 set sv_files {}
 foreach name {
+    pkg/anf_version_pkg.sv
     pkg/anf_isa_pkg.sv
+    pkg/anf_rtl_types_pkg.sv
+    if/anf_mem_if.sv
     mem/act_4pix_fetcher.sv
     postproc/act_lut_64lane_8page.sv
     axi/nhwc16_dma_subbank_bridge.sv
@@ -13,6 +16,7 @@ foreach name {
     frontend/npu_ctrl_csr.sv
     frontend/npu_dae_decode.sv
     frontend/npu_dae_sched.sv
+    axi/nhwc_anchor_compactor.sv
     axi/npu_data_bridge.sv
     frontend/npu_ifetch_ring.sv
     top/anf_npu_top.sv

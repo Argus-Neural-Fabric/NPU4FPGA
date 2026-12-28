@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(anf_cc VERSION 1.0.0 LANGUAGES CXX)
+project(anf_cc VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,12 @@ set(ANF_CORE_SOURCES
     src/anf_isa.cpp
     src/math_quant.cpp
     src/onnx_ir.cpp
+    src/cost_model.cpp
+    src/dma_planner.cpp
+    src/lut_planner.cpp
+    src/memory_planner.cpp
+    src/quant_fusion.cpp
+    src/schedule_verifier.cpp
     src/program_builder.cpp
     src/resnet_pass.cpp
     src/detection_pass.cpp

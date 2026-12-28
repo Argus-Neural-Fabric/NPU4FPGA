@@ -23,9 +23,15 @@ type Client struct {
 
 // SchemaDocument mirrors `anf-cc targets --json`.
 type SchemaDocument struct {
-	SchemaVersion int            `json:"schema_version"`
-	CoreVersion   string         `json:"core_version"`
-	Targets       []TargetSchema `json:"targets"`
+	SchemaVersion       int            `json:"schema_version"`
+	BundleSchemaVersion int            `json:"bundle_schema_version,omitempty"`
+	CoreVersion         string         `json:"core_version"`
+	ISA                 string         `json:"isa,omitempty"`
+	ISAMajor            int            `json:"isa_major,omitempty"`
+	ISAMinor            int            `json:"isa_minor,omitempty"`
+	MinHWABI            string         `json:"min_hw_abi,omitempty"`
+	MaxHWABI            string         `json:"max_hw_abi,omitempty"`
+	Targets             []TargetSchema `json:"targets"`
 }
 
 // TargetSchema describes a hardware target backend and its dynamic parameter schema.
@@ -105,10 +111,11 @@ func (e *CoreError) Error() string {
 
 // CompileRequest holds a dynamic schema-driven compilation request.
 type CompileRequest struct {
-	Target   string         `json:"target"`
-	ONNXPath string         `json:"onnx_path"`
-	OutDir   string         `json:"out_dir"`
-	Params   map[string]any `json:"params"`
+	Target       string         `json:"target"`
+	ONNXPath     string         `json:"onnx_path"`
+	OutDir       string         `json:"out_dir"`
+	Params       map[string]any `json:"params"`
+	IgnoreCompat bool           `json:"ignore_compat,omitempty"`
 }
 
 // DiscoverCoreBin locates anf-cc / anf-cc.exe via explicit flag -> env -> sibling/build dirs -> PATH.
@@ -290,6 +297,32 @@ func (c *Client) VerifyBundle(ctx context.Context, bundleDir string) (map[string
 	return out, err
 }
 
+// BuildCompileArgsWithSchema validates parameter keys against the target schema (if provided)
+// and translates the request into generic --param flags.
+func BuildCompileArgsWithSchema(req CompileRequest, target *TargetSchema, ignoreCompat bool) ([]string, error) {
+	if target != nil && len(target.Params) > 0 && len(req.Params) > 0 {
+		allowed := make(map[string]bool, len(target.Params))
+		for _, p := range target.Params {
+			allowed[p.ID] = true
+		}
+		var unknown []string
+		for k := range req.Params {
+			if !allowed[k] {
+				unknown = append(unknown, k)
+			}
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			if !ignoreCompat && !req.IgnoreCompat {
+				return nil, fmt.Errorf("parameter(s) not declared by target %q schema: %s (pass --ignore-compat to override)",
+					target.ID, strings.Join(unknown, ", "))
+			}
+		}
+	}
+	req.IgnoreCompat = req.IgnoreCompat || ignoreCompat
+	return BuildCompileArgs(req), nil
+}
+
 // BuildCompileArgs translates a schema-driven CompileRequest into generic --param flags so future backends need no frontend changes.
 func BuildCompileArgs(req CompileRequest) []string {
 	args := []string{
@@ -300,6 +333,9 @@ func BuildCompileArgs(req CompileRequest) []string {
 	}
 	if req.Target != "" {
 		args = append(args, "--target", sanitizeArg(req.Target))
+	}
+	if req.IgnoreCompat {
+		args = append(args, "--ignore-compat")
 	}
 	if len(req.Params) == 0 {
 		return args

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
 )
@@ -23,9 +25,11 @@ const (
 	tabParams
 	tabLogs
 	tabAnalysis
+	tabCompat
 )
 
 type inspectDoneMsg struct {
+	path string
 	info map[string]any
 	err  error
 }
@@ -41,31 +45,35 @@ type compileDoneMsg struct {
 
 // Model implements the BubbleTea SSH-friendly compiler workbench TUI.
 type Model struct {
-	client       *coreclient.Client
-	schema       *coreclient.SchemaDocument
-	targetIdx    int
-	loc          *i18n.Bundle
-	activeTab    tabID
-	width        int
-	height       int
-	onnxPath     string
-	outDir       string
-	params       map[string]any
-	cursor       int
-	editing      bool
-	editBuf      string
-	statusKey    string
-	statusText   string
-	busy         bool
-	progress     int
-	logs         []string
-	logScroll    int
-	modelInfo    map[string]any
-	compatIssues []map[string]any
-	analysis     map[string]any
-	verifyRes    map[string]any
-	lastErr      string
-	evCh         <-chan coreclient.CoreEvent
+	client           *coreclient.Client
+	schema           *coreclient.SchemaDocument
+	targetIdx        int
+	loc              *i18n.Bundle
+	activeTab        tabID
+	width            int
+	height           int
+	onnxPath         string
+	outDir           string
+	params           map[string]any
+	cursor           int
+	editing          bool
+	editBuf          string
+	statusKey        string
+	statusText       string
+	busy             bool
+	progress         int
+	logs             []string
+	logScroll        int
+	modelInfo        map[string]any
+	compatIssues     []map[string]any
+	analysis         map[string]any
+	verifyRes        map[string]any
+	lastErr          string
+	evCh             <-chan coreclient.CoreEvent
+	ignoreCompat     bool
+	compatBundleDir  string
+	compatHWManifest string
+	compatReport     *compat.Report
 }
 
 var (
@@ -233,23 +241,51 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		initialOut = "./bundle_out"
 	}
 	m := Model{
-		client:    client,
-		schema:    schema,
-		loc:       loc,
-		activeTab: tabCompile,
-		width:     108,
-		height:    32,
-		onnxPath:  initialONNX,
-		outDir:    initialOut,
-		params:    make(map[string]any),
-		statusKey: "status.ready",
-		logs:      []string{},
+		client:          client,
+		schema:          schema,
+		loc:             loc,
+		activeTab:       tabCompile,
+		width:           108,
+		height:          32,
+		onnxPath:        initialONNX,
+		outDir:          initialOut,
+		params:          make(map[string]any),
+		statusKey:       "status.ready",
+		logs:            []string{},
+		compatBundleDir: initialOut,
 	}
 	m.resetParamsFromSchema()
 	if client != nil {
+		if initialONNX != "" {
+			m.busy = true
+			m.statusKey = "status.inspecting"
+		}
 		m.appendLog(loc.T("log.core_found", map[string]any{"path": client.CoreBin}))
 	}
+	m.runCompatAnalysis()
 	return m
+}
+
+// SetIgnoreCompat toggles the compatibility gate override flag and refreshes the report.
+func (m *Model) SetIgnoreCompat(ignore bool) {
+	m.ignoreCompat = ignore
+	m.runCompatAnalysis()
+}
+
+func (m *Model) runCompatAnalysis() {
+	corePath := ""
+	if m.client != nil {
+		corePath = m.client.CoreBin
+	}
+	rep := compat.Analyze(compat.AnalyzeInput{
+		CoreBin:            corePath,
+		Schema:             m.schema,
+		BundleDir:          m.compatBundleDir,
+		AllowPendingBundle: true,
+		HWManifestPath:     m.compatHWManifest,
+		IgnoreCompat:       m.ignoreCompat,
+	})
+	m.compatReport = &rep
 }
 
 func (m *Model) resetParamsFromSchema() {
@@ -261,6 +297,58 @@ func (m *Model) resetParamsFromSchema() {
 	for _, p := range t.Params {
 		m.params[p.ID] = p.Default
 	}
+}
+
+// SetPipelineOptions applies explicit TUI startup flags to the same parameters
+// that are edited interactively.
+func (m *Model) SetPipelineOptions(pipeline string, compact bool, threshold *float64) {
+	m.params["pipeline"] = pipeline
+	if compact {
+		m.params["compact_heads"] = true
+	}
+	if threshold != nil {
+		m.params["nms_threshold"] = *threshold
+	}
+}
+
+func (m Model) effectivePipeline() string {
+	pipeline, _ := m.params["pipeline"].(string)
+	if pipeline == "auto" {
+		pipeline, _ = m.modelInfo["suggested_pipeline"].(string)
+	}
+	return pipeline
+}
+
+// Rendering, keyboard navigation and compile requests share the same filter.
+// Keep hidden values in the editor so switching back restores prior choices.
+func (m Model) visibleParams() []coreclient.ParamSchema {
+	t := m.currentTarget()
+	if t == nil {
+		return nil
+	}
+	detection := m.effectivePipeline() == "detection"
+	visible := make([]coreclient.ParamSchema, 0, len(t.Params))
+	for _, p := range t.Params {
+		// Older schemas placed the two head options in the general optimization group.
+		detectionOnly := p.GroupKey == "group.detection" || p.ID == "compact_heads" ||
+			p.ID == "opt_concat_fuse" || p.ID == "nms_threshold"
+		if detectionOnly && !detection {
+			continue
+		}
+		if p.ID == "nms_threshold" && m.params["compact_heads"] != true {
+			continue
+		}
+		visible = append(visible, p)
+	}
+	return visible
+}
+
+func (m Model) compileParams() map[string]any {
+	params := make(map[string]any)
+	for _, p := range m.visibleParams() {
+		params[p.ID] = m.params[p.ID]
+	}
+	return params
 }
 
 func (m *Model) currentTarget() *coreclient.TargetSchema {
@@ -282,6 +370,9 @@ func (m *Model) appendLog(msg string) {
 }
 
 func (m Model) Init() tea.Cmd {
+	if m.client != nil && m.onnxPath != "" {
+		return m.startInspect()
+	}
 	return nil
 }
 
@@ -307,7 +398,7 @@ func (m *Model) startInspect() tea.Cmd {
 	path := m.onnxPath
 	return func() tea.Msg {
 		info, err := c.InspectModel(context.Background(), path)
-		return inspectDoneMsg{info: info, err: err}
+		return inspectDoneMsg{path: path, info: info, err: err}
 	}
 }
 
@@ -338,10 +429,7 @@ func (m *Model) startCompile() tea.Cmd {
 		Target:   targetID,
 		ONNXPath: m.onnxPath,
 		OutDir:   m.outDir,
-		Params:   make(map[string]any, len(m.params)),
-	}
-	for k, v := range m.params {
-		req.Params[k] = v
+		Params:   m.compileParams(),
 	}
 	c := m.client
 	runCmd := func() tea.Msg {
@@ -362,10 +450,9 @@ func (m Model) listLenForTab() int {
 	case tabCompile:
 		return 3 // target, onnxPath, outDir
 	case tabParams:
-		if t := m.currentTarget(); t != nil {
-			return len(t.Params)
-		}
-		return 0
+		return len(m.visibleParams())
+	case tabCompat:
+		return 4 // bundleDir, hwManifest, ignoreCompat, run button
 	default:
 		return 0
 	}
@@ -415,7 +502,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case inspectDoneMsg:
+		if msg.path != "" && msg.path != m.onnxPath {
+			return m, nil
+		}
+		previousPipeline := m.effectivePipeline()
 		m.busy = false
+		m.modelInfo, m.compatIssues = nil, nil
 		if msg.err != nil {
 			m.statusKey = "status.failed"
 			m.lastErr = msg.err.Error()
@@ -435,6 +527,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.lastErr = ""
 				m.appendLog(fmt.Sprintf("%s: %s (%v)", m.loc.T("label.model_info"), m.onnxPath, msg.info["node_count"]))
 			}
+		}
+		if m.activeTab == tabParams && previousPipeline != m.effectivePipeline() {
+			m.cursor = 0
+			m.editing = false
 		}
 		return m, nil
 
@@ -483,6 +579,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.progress = 100
+		if m.compatBundleDir == "" {
+			m.compatBundleDir = m.outDir
+		}
+		m.runCompatAnalysis()
 		m.compatIssues = nil
 		m.statusKey = "status.done"
 		if msg.res != nil {
@@ -507,8 +607,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.editing = false
 				m.editBuf = ""
 			case "enter":
+				oldPath := m.onnxPath
 				m.commitEdit()
 				m.editing = false
+				if oldPath != m.onnxPath {
+					m.modelInfo, m.compatIssues = nil, nil
+					if m.client != nil && m.onnxPath != "" {
+						cmd := m.startInspect()
+						return m, cmd
+					}
+				}
 			case "backspace":
 				if len(m.editBuf) > 0 {
 					r := []rune(m.editBuf)
@@ -531,11 +639,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loc.CycleLocale()
 			return m, nil
 		case "tab":
-			m.activeTab = (m.activeTab + 1) % 4
+			m.activeTab = (m.activeTab + 1) % 5
 			m.cursor = 0
 			return m, nil
 		case "shift+tab":
-			m.activeTab = (m.activeTab + 3) % 4
+			m.activeTab = (m.activeTab + 4) % 5
 			m.cursor = 0
 			return m, nil
 		case "1":
@@ -548,6 +656,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.activeTab = tabLogs
 		case "4":
 			m.activeTab = tabAnalysis
+		case "5":
+			m.activeTab = tabCompat
+			m.cursor = 0
+		case "a":
+			m.runCompatAnalysis()
+			m.activeTab = tabCompat
+			return m, nil
 		case "up", "k":
 			if m.activeTab == tabLogs {
 				m.logScroll++
@@ -600,6 +715,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) activateSelected() {
+	if m.busy && m.activeTab == tabCompile {
+		return
+	}
 	if m.activeTab == tabCompile {
 		switch m.cursor {
 		case 0:
@@ -616,12 +734,28 @@ func (m *Model) activateSelected() {
 		}
 		return
 	}
+	if m.activeTab == tabCompat {
+		switch m.cursor {
+		case 0:
+			m.editing = true
+			m.editBuf = m.compatBundleDir
+		case 1:
+			m.editing = true
+			m.editBuf = m.compatHWManifest
+		case 2:
+			m.ignoreCompat = !m.ignoreCompat
+			m.runCompatAnalysis()
+		case 3:
+			m.runCompatAnalysis()
+		}
+		return
+	}
 	if m.activeTab == tabParams {
-		t := m.currentTarget()
-		if t == nil || m.cursor >= len(t.Params) {
+		params := m.visibleParams()
+		if m.cursor >= len(params) {
 			return
 		}
-		p := t.Params[m.cursor]
+		p := params[m.cursor]
 		switch p.Type {
 		case "bool":
 			cur, _ := m.params[p.ID].(bool)
@@ -640,6 +774,9 @@ func (m *Model) activateSelected() {
 		case "number", "path":
 			m.editing = true
 			m.editBuf = fmt.Sprint(m.params[p.ID])
+			if p.ID == "nms_threshold" {
+				m.editBuf = ""
+			}
 		}
 	}
 }
@@ -649,19 +786,44 @@ func (m *Model) commitEdit() {
 		if m.cursor == 1 {
 			m.onnxPath = coreclient.SanitizeInputPath(m.editBuf)
 		} else if m.cursor == 2 {
+			followOutput := m.compatBundleDir == "" || m.compatBundleDir == m.outDir
 			m.outDir = coreclient.SanitizeInputPath(m.editBuf)
+			if followOutput {
+				m.compatBundleDir = m.outDir
+				m.runCompatAnalysis()
+			}
 		}
 		return
 	}
+	if m.activeTab == tabCompat {
+		if m.cursor == 0 {
+			m.compatBundleDir = coreclient.SanitizeInputPath(m.editBuf)
+		} else if m.cursor == 1 {
+			m.compatHWManifest = coreclient.SanitizeInputPath(m.editBuf)
+		}
+		m.runCompatAnalysis()
+		return
+	}
 	if m.activeTab == tabParams {
-		t := m.currentTarget()
-		if t == nil || m.cursor >= len(t.Params) {
+		params := m.visibleParams()
+		if m.cursor >= len(params) {
 			return
 		}
-		p := t.Params[m.cursor]
+		p := params[m.cursor]
 		cleaned := coreclient.SanitizeInputPath(m.editBuf)
 		if p.Type == "number" {
-			if f, err := strconv.ParseFloat(cleaned, 64); err == nil {
+			f, err := strconv.ParseFloat(cleaned, 64)
+			if p.ID == "nms_threshold" {
+				if cleaned == "" {
+					return
+				}
+				if err != nil || !(f > 0 && f < 1) {
+					m.lastErr = m.loc.T("error.nms_threshold")
+					return
+				}
+				m.lastErr = ""
+			}
+			if err == nil {
 				if p.Min != nil && f < *p.Min {
 					f = *p.Min
 				}
@@ -703,23 +865,45 @@ func (m Model) compatBadgeText() (string, lipgloss.Style) {
 	return "✓ " + m.loc.T("compat.ok"), okStyle
 }
 
+func (m Model) sysCompatBadge() (string, lipgloss.Style) {
+	if m.compatReport == nil || m.compatReport.Overall == compat.StatusPending {
+		return "○ " + m.loc.T("compat.sys_pending"), mutedStyle
+	}
+	switch m.compatReport.Overall {
+	case compat.StatusFail:
+		return "✗ " + m.loc.T("compat.sys_fail"), errStyle
+	case compat.StatusWarn:
+		return "⚠ " + m.loc.T("compat.sys_warn"), warnStyle
+	default:
+		return "✓ " + m.loc.T("compat.sys_ok"), okStyle
+	}
+}
+
 func (m Model) renderHero(outerW int) string {
 	targetName := "-"
 	if t := m.currentTarget(); t != nil {
 		targetName = t.DisplayName
 	}
-	coreVer := "1.0.0"
-	if m.schema != nil && m.schema.CoreVersion != "" {
-		coreVer = m.schema.CoreVersion
+	coreVer := "-"
+	schemaVer := compat.CoreSchemaMin
+	if m.schema != nil {
+		if m.schema.CoreVersion != "" {
+			coreVer = "v" + m.schema.CoreVersion
+		}
+		if m.schema.SchemaVersion > 0 {
+			schemaVer = m.schema.SchemaVersion
+		}
 	}
+	cliVer := "v" + compat.FrontendVersion
 	langPill := pillBase.Foreground(accentColor).Background(surfaceColor).Render(
 		fmt.Sprintf("L  %s", m.loc.T("app.lang_name")),
 	)
 	compatTxt, compatSty := m.compatBadgeText()
+	sysTxt, sysSty := m.sysCompatBadge()
 
 	// Compact single-line header for narrow or short terminals.
-	if m.width < 92 || m.height < 28 {
-		left := headerStyle.Render(m.loc.T("app.title")) + "  " + dimStyle.Render("v"+coreVer)
+	if m.width < 92 || m.height < 28 || (m.activeTab == tabParams && m.height < 20+m.listLenForTab()) {
+		left := headerStyle.Render(m.loc.T("app.title")) + "  " + dimStyle.Render(cliVer+" / "+coreVer) + "  " + sysSty.Render(sysTxt)
 		gap := outerW - lipgloss.Width(left) - lipgloss.Width(langPill)
 		if gap < 1 {
 			gap = 1
@@ -743,8 +927,9 @@ func (m Model) renderHero(outerW int) string {
 	subRow := mutedStyle.Render(truncateDisplay(m.loc.T("app.subtitle"), rightInnerW))
 	divider := dimStyle.Render(strings.Repeat("─", rightInnerW))
 	meta1 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_target")), 10) + truncateDisplay(targetName, rightInnerW-10)
-	meta2 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_core")), 10) + fmt.Sprintf("v%s   ", coreVer) + langPill
-	meta3 := padDisplay(mutedStyle.Render(m.loc.T("label.compat")), 10) + compatSty.Render(truncateDisplay(compatTxt, rightInnerW-10))
+	meta2 := padDisplay(mutedStyle.Render(m.loc.T("label.hero_frontend")), 10) + cliVer + " · " + mutedStyle.Render(m.loc.T("label.hero_core")) + " " + coreVer + "  " + langPill
+	meta3 := padDisplay(mutedStyle.Render(m.loc.T("label.sys_compat")), 10) + sysSty.Render(truncateDisplay(sysTxt, rightInnerW-10))
+	meta4 := padDisplay(mutedStyle.Render(m.loc.T("label.compat")), 10) + compatSty.Render(truncateDisplay(compatTxt, rightInnerW-10))
 
 	cardBody := strings.Join([]string{
 		titleRow,
@@ -753,8 +938,8 @@ func (m Model) renderHero(outerW int) string {
 		meta1,
 		meta2,
 		meta3,
-		"",
-		dimStyle.Render(truncateDisplay(m.loc.T("app.schema_version")+" v1 · Zero-CGO JSON/NDJSON", rightInnerW)),
+		meta4,
+		dimStyle.Render(truncateDisplay(fmt.Sprintf("%s v%d · HW ABI %s..%s", m.loc.T("app.schema_version"), schemaVer, compat.HWAbiMin, compat.HWAbiMax), rightInnerW)),
 	}, "\n")
 
 	rightCard := heroCardStyle.Width(rightOuterW - 2).Height(11).Render(cardBody)
@@ -793,6 +978,7 @@ func (m Model) renderFooter(outerW int) string {
 		{"Enter", m.loc.T("key.edit")},
 		{"i", m.loc.T("key.inspect")},
 		{"c", m.loc.T("key.compile")},
+		{"a", m.loc.T("key.compat")},
 		{"L", m.loc.T("key.lang")},
 		{"q", m.loc.T("key.quit")},
 	}
@@ -817,6 +1003,7 @@ func (m Model) View() string {
 		{tabParams, "tab.params"},
 		{tabLogs, "tab.logs"},
 		{tabAnalysis, "tab.analysis"},
+		{tabCompat, "tab.compat"},
 	}
 	var tabLine []string
 	for i, tb := range tabs {
@@ -839,6 +1026,8 @@ func (m Model) View() string {
 		body = m.renderLogsTab(innerW)
 	case tabAnalysis:
 		body = m.renderAnalysisTab(innerW)
+	case tabCompat:
+		body = m.renderCompatTab(innerW)
 	}
 
 	// lipgloss Width() sets width inside border (including horizontal padding).
@@ -942,7 +1131,7 @@ func (m Model) renderParamsTab(innerW int) string {
 		return mutedStyle.Render(m.loc.T("error.core_not_found"))
 	}
 	var lines []string
-	for i, p := range t.Params {
+	for i, p := range m.visibleParams() {
 		label := m.loc.TFallback(p.LabelKey, p.DefaultLabel)
 		var val string
 		switch p.Type {
@@ -958,6 +1147,9 @@ func (m Model) renderParamsTab(innerW int) string {
 			for _, ch := range p.Choices {
 				if ch.Value == cur {
 					val = m.loc.TFallback(ch.LabelKey, ch.Value)
+					if p.ID == "pipeline" && cur == "auto" && m.effectivePipeline() != "" {
+						val += " · " + m.loc.T("choice.pipeline."+m.effectivePipeline())
+					}
 					break
 				}
 			}
@@ -993,7 +1185,7 @@ func (m Model) renderLogsTab(innerW int) string {
 	}
 
 	maxLines := m.height - 18
-	if m.width < 92 || m.height < 28 {
+	if m.width < 92 || m.height < 28 || (m.activeTab == tabParams && m.height < 20+m.listLenForTab()) {
 		maxLines = m.height - 11
 	}
 	if maxLines < 8 {
@@ -1077,9 +1269,16 @@ func (m Model) renderAnalysisTab(innerW int) string {
 	lines = append(lines, renderGauge(m.loc.T("mem.act_bank1"), asNum(mem["act_bank1_peak_bytes"]), asNum(mem["act_bank1_capacity_bytes"]), innerW))
 	lines = append(lines, renderGauge(m.loc.T("mem.wgt_ping"), asNum(mem["wgt_ping_peak_bytes"]), asNum(mem["wgt_half_capacity_bytes"]), innerW))
 	lines = append(lines, renderGauge(m.loc.T("mem.wgt_pong"), asNum(mem["wgt_pong_peak_bytes"]), asNum(mem["wgt_half_capacity_bytes"]), innerW))
-	lines = append(lines, fmt.Sprintf("  %s: %.0f / %.0f   %s: %.0f / %.0f",
-		m.loc.T("metric.lut_pages"), asNum(mem["lut_pages_used"]), asNum(mem["lut_pages_capacity"]),
-		m.loc.T("metric.uram_used"), asNum(mem["uram288_used"]), asNum(mem["uram288_total"])))
+	lutDetail := fmt.Sprintf("%.0f / %.0f", asNum(mem["lut_pages_used"]), asNum(mem["lut_pages_capacity"]))
+	if loads := asNum(mem["lut_loads"]); loads > 0 {
+		lutDetail += " " + m.loc.T("metric.lut_loads_detail", map[string]any{
+			"loads":  fmt.Sprintf("%.0f", loads),
+			"unique": fmt.Sprintf("%.0f", asNum(mem["lut_unique"])),
+		})
+	}
+	lines = append(lines, truncateDisplay(fmt.Sprintf("  %s: %s   %s: %.0f / %.0f",
+		m.loc.T("metric.lut_pages"), lutDetail,
+		m.loc.T("metric.uram_used"), asNum(mem["uram288_used"]), asNum(mem["uram288_total"])), innerW))
 
 	lines = append(lines, "")
 	lines = append(lines, headerStyle.Render(m.loc.T("metric.section.ddr")))
@@ -1106,6 +1305,98 @@ func (m Model) renderAnalysisTab(innerW int) string {
 			parts = append(parts, fmt.Sprintf("%s=%.0f", k, asNum(ops[k])))
 		}
 		lines = append(lines, "  "+mutedStyle.Render(truncateDisplay(strings.Join(parts, " "), innerW-2)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderCompatTab(innerW int) string {
+	var lines []string
+	lines = append(lines, headerStyle.Render(m.loc.T("about.section")))
+
+	coreVer := "-"
+	coreSchema := "-"
+	bundleSchema := "-"
+	isaName := fmt.Sprintf("ANF-ISA-v%d.%d", compat.ISAMajor, compat.ISAMinorMin)
+	if m.schema != nil {
+		if m.schema.CoreVersion != "" {
+			coreVer = "v" + m.schema.CoreVersion
+		}
+		coreSchema = fmt.Sprintf("v%d", m.schema.SchemaVersion)
+		if m.schema.BundleSchemaVersion > 0 {
+			bundleSchema = fmt.Sprintf("v%d", m.schema.BundleSchemaVersion)
+		} else {
+			bundleSchema = "v1"
+		}
+		if m.schema.ISA != "" {
+			isaName = m.schema.ISA
+		}
+	}
+	coreBin := "-"
+	if m.client != nil && m.client.CoreBin != "" {
+		coreBin = m.client.CoreBin
+	}
+
+	kvLine := func(label, val string) string {
+		const lw = 24
+		return truncateDisplay("  "+mutedStyle.Render(padDisplay(label, lw))+dimStyle.Render(" : ")+val, innerW)
+	}
+	lines = append(lines, kvLine(m.loc.T("about.frontend"), fmt.Sprintf("v%s (git=%s, built=%s)", compat.FrontendVersion, compat.GitCommit, compat.BuildDate)))
+	lines = append(lines, kvLine(m.loc.T("about.core"), coreVer))
+	lines = append(lines, kvLine(m.loc.T("about.core_path"), coreBin))
+	lines = append(lines, kvLine(m.loc.T("about.schema"), fmt.Sprintf("Core %s / Bundle %s", coreSchema, bundleSchema)))
+	lines = append(lines, kvLine(m.loc.T("about.hw_abi"), fmt.Sprintf("v%s .. v%s", compat.HWAbiMin, compat.HWAbiMax)))
+	lines = append(lines, kvLine(m.loc.T("about.isa"), isaName))
+	lines = append(lines, kvLine(m.loc.T("about.platform"), fmt.Sprintf("%s/%s (%s)", runtime.GOOS, runtime.GOARCH, runtime.Version())))
+	lines = append(lines, kvLine(m.loc.T("about.license"), "Apache-2.0 · THIRD_PARTY_NOTICES"))
+
+	lines = append(lines, "")
+	lines = append(lines, headerStyle.Render(m.loc.T("compat.section.manual")))
+	bundleVal := m.compatBundleDir
+	if bundleVal == "" && !(m.cursor == 0 && m.editing) {
+		bundleVal = dimStyle.Render(m.loc.T("label.bundle_dir"))
+	}
+	hwVal := m.compatHWManifest
+	if hwVal == "" && !(m.cursor == 1 && m.editing) {
+		hwVal = dimStyle.Render(m.loc.T("label.placeholder_hw_manifest"))
+	}
+	ignVal := m.loc.T("label.off")
+	if m.ignoreCompat {
+		ignVal = warnStyle.Render(m.loc.T("label.on"))
+	}
+	lines = append(lines, m.renderRow(0, m.loc.T("label.bundle_dir"), bundleVal, innerW))
+	lines = append(lines, m.renderRow(1, m.loc.T("label.hw_manifest"), hwVal, innerW))
+	lines = append(lines, m.renderRow(2, m.loc.T("label.ignore_compat"), ignVal, innerW))
+	lines = append(lines, m.renderRow(3, m.loc.T("btn.run_compat"), "⏎", innerW))
+
+	lines = append(lines, "")
+	lines = append(lines, headerStyle.Render(m.loc.T("compat.section.results")))
+	if m.compatReport == nil || len(m.compatReport.Items) == 0 {
+		lines = append(lines, "  "+mutedStyle.Render(m.loc.T("compat.sys_pending")))
+		return strings.Join(lines, "\n")
+	}
+	for _, it := range m.compatReport.Items {
+		var badge string
+		switch it.Status {
+		case compat.StatusPending:
+			row := fmt.Sprintf("  [%s] %s", m.loc.T("compat.sys_pending"), m.loc.T(it.TitleKey))
+			lines = append(lines, mutedStyle.Render(truncateDisplay(row, innerW)))
+			continue
+		case compat.StatusFail:
+			badge = errStyle.Render("[FAIL]")
+		case compat.StatusWarn:
+			badge = warnStyle.Render("[WARN]")
+		default:
+			badge = okStyle.Render("[PASS]")
+		}
+		if it.Overridden {
+			badge = warnStyle.Render("[WARN*]")
+		}
+		row := fmt.Sprintf("  %s %s  %s → %s", badge, m.loc.T(it.TitleKey), it.Actual, it.Expected)
+		lines = append(lines, truncateDisplay(row, innerW))
+		if it.SuggestionKey != "" && it.Status != compat.StatusPass {
+			sug := fmt.Sprintf("         → %s: %s", m.loc.T("compat.hint_prefix"), m.loc.T(it.SuggestionKey))
+			lines = append(lines, mutedStyle.Render(truncateDisplay(sug, innerW)))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

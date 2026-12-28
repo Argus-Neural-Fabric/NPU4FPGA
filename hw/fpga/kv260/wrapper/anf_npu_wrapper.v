@@ -9,7 +9,13 @@ module anf_npu_wrapper #(
     parameter integer AXI_ADDR_W      = 40,
     parameter integer AXI_DATA_W      = 128,
     parameter integer AXI_ID_W        = 4,
-    parameter integer MAX_OUTSTANDING = 8
+    parameter integer MAX_OUTSTANDING = 8,
+    parameter integer BUILD_GIT_HI    = 0,
+    parameter integer BUILD_GIT_LO    = 0,
+    parameter integer BUILD_FREQ_MHZ  = 250,
+    parameter integer BUILD_BOARD_ID  = 1,
+    parameter integer BUILD_DUAL_HP   = 1,
+    parameter integer BUILD_USE_MMCM  = 0
 )(
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi_rd:m_axi_wr, ASSOCIATED_RESET rst_n" *)
@@ -88,7 +94,13 @@ module anf_npu_wrapper #(
         .AXI_ADDR_W      (AXI_ADDR_W),
         .AXI_DATA_W      (AXI_DATA_W),
         .AXI_ID_W        (AXI_ID_W),
-        .MAX_OUTSTANDING (MAX_OUTSTANDING)
+        .MAX_OUTSTANDING (MAX_OUTSTANDING),
+        .BUILD_GIT_HI    (BUILD_GIT_HI),
+        .BUILD_GIT_LO    (BUILD_GIT_LO),
+        .BUILD_FREQ_MHZ  (BUILD_FREQ_MHZ),
+        .BUILD_BOARD_ID  (BUILD_BOARD_ID),
+        .BUILD_DUAL_HP   (BUILD_DUAL_HP),
+        .BUILD_USE_MMCM  (BUILD_USE_MMCM)
     ) u_npu (
         .clk            (clk),
         .rst_n          (rst_n),

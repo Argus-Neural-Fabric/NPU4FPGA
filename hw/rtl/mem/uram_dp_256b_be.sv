@@ -79,45 +79,41 @@ module uram_dp_256b_be #(
     parameter int DEPTH  = 16384,
     parameter int ADDR_W = $clog2(DEPTH)
 )(
-    input  wire                clk,
+    input  wire            clk,
     // Port A: 256-bit Read (2-cycle latency)
-    input  wire                en_a,
-    input  wire [ADDR_W-1:0]   addr_a,
-    output logic [255:0]       dout_a,
-
+    anf_wgt_rd_if.slave    rd,
     // Port B: 256-bit Byte-Masked Write
-    input  wire                en_b,
-    input  wire [31:0]         we_b,
-    input  wire [ADDR_W-1:0]   addr_b,
-    input  wire [255:0]        din_b
+    anf_wgt_wr_if.slave    wr
 );
     // Per-lane replicated Port B pipeline stage (eliminates cross-column ADDR_B fanout)
     logic [31:0]       write_mask = '0;
     (* keep = "true" *) logic [ADDR_W-1:0] write_addr [0:3];
     logic [255:0]      write_data;
     always_ff @(posedge clk) begin
-        write_mask <= en_b ? we_b : '0;
+        write_mask <= wr.en ? wr.wstrb : '0;
         for (int l = 0; l < 4; l++)
-            write_addr[l] <= addr_b;
-        write_data <= din_b;
+            write_addr[l] <= wr.waddr;
+        write_data <= wr.data;
     end
 
     genvar lane;
     generate
         for (lane = 0; lane < 4; lane++) begin : g_lane
+            logic [63:0] lane_dout_a;
             uram_lane_64b_be #(
                 .DEPTH  (DEPTH),
                 .ADDR_W (ADDR_W)
             ) u_lane (
                 .clk    (clk),
-                .en_a   (en_a),
-                .addr_a (addr_a),
-                .dout_a (dout_a[lane*64 +: 64]),
+                .en_a   (rd.en),
+                .addr_a (rd.waddr),
+                .dout_a (lane_dout_a),
                 .en_b   (1'b1),
                 .we_b   (write_mask[lane*8 +: 8]),
                 .addr_b (write_addr[lane]),
                 .din_b  (write_data[lane*64 +: 64])
             );
+            assign rd.data[lane*64 +: 64] = lane_dout_a;
         end
     endgenerate
 endmodule

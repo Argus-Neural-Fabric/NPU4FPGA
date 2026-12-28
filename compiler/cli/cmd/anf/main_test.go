@@ -31,6 +31,30 @@ func TestExtractSubcommand(t *testing.T) {
 			wantFlags: []string{"--lang=en-US", "--core-bin", "/x", "--onnx", "a.onnx"},
 		},
 		{
+			name:      "lut-prefetch value flag before and after compile",
+			args:      []string{"--lut-prefetch", "auto", "compile", "--onnx", "a.onnx", "--no-onchip-chain"},
+			wantSub:   "compile",
+			wantFlags: []string{"--lut-prefetch", "auto", "--onnx", "a.onnx", "--no-onchip-chain"},
+		},
+		{
+			name:      "version shortcut flag",
+			args:      []string{"--version"},
+			wantSub:   "version",
+			wantFlags: []string{"--version"},
+		},
+		{
+			name:      "compat subcommand with hw-manifest and ignore-compat",
+			args:      []string{"compat", "--hw-manifest", "hw.json", "--ignore-compat"},
+			wantSub:   "compat",
+			wantFlags: []string{"--hw-manifest", "hw.json", "--ignore-compat"},
+		},
+		{
+			name:      "web subcommand retained for migration notice",
+			args:      []string{"web"},
+			wantSub:   "web",
+			wantFlags: nil,
+		},
+		{
 			name:      "subcommand before global flag",
 			args:      []string{"targets", "--lang", "zh-CN"},
 			wantSub:   "targets",

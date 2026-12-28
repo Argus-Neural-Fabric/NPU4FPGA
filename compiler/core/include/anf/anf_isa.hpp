@@ -17,6 +17,11 @@ constexpr uint8_t ST   = 2;
 constexpr uint8_t CONV = 3;
 constexpr uint8_t VEC  = 4;
 
+constexpr uint8_t ST_COMPACT = 3;
+constexpr uint8_t PIXEL_16B = 0, PIXEL_MULTI_BEAT = 1;
+constexpr uint8_t COMPACT_RESET = 1, COMPACT_YOLO5 = 16;
+constexpr uint32_t COMPACT_LIMIT = 0xfffff0;
+
 // Vector sub-ops
 constexpr uint8_t OP_G_MAXPOOL2D      = 0;
 constexpr uint8_t OP_G_AVGPOOL2D      = 1;
@@ -73,7 +78,9 @@ const std::vector<FieldDef>& field_defs(uint8_t q_class);
 RawWord encode(uint8_t q_class, uint8_t sub_op, const std::map<std::string, uint64_t>& values);
 DecodedCmd decode(const RawWord& raw);
 
+// Address validation reserves the whole buffer; estimates count each strip once.
 uint64_t dma_size(const DecodedCmd& d);
+uint64_t dma_byte_bound(const DecodedCmd& d);
 std::pair<uint64_t, uint64_t> envelope(const DecodedCmd& d);
 
 std::vector<DecodedCmd> validate_stream(const std::vector<uint8_t>& raw,
@@ -82,7 +89,14 @@ std::vector<DecodedCmd> validate_stream(const std::vector<uint8_t>& raw,
 std::vector<Access> accesses(const DecodedCmd& d);
 bool conflicts(const std::vector<Access>& a, const std::vector<Access>& b);
 
+struct ScheduleInput {
+    RawWord raw{};
+    uint64_t id = 0;
+    std::vector<uint64_t> explicit_pred_ids;
+};
+
 std::vector<RawWord> schedule(const std::vector<RawWord>& commands);
+std::vector<RawWord> schedule_with_preds(const std::vector<ScheduleInput>& commands);
 
 JsonValue to_json(const DecodedCmd& d, size_t pc);
 std::string q_class_name(uint8_t q_class);

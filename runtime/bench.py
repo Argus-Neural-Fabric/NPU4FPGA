@@ -18,11 +18,13 @@ def resolve_bundle(base: Path, spec: str) -> Path:
 def resolve_bitstream(base: Path, explicit_bit: str | None) -> Path:
     if explicit_bit:
         return Path(explicit_bit).resolve()
-    hw_dir = base.parent / "build" / "kv260" / "export"
-    bit = hw_dir / "anf_npu_dualhp_250mhz.bit"
-    if bit.is_file():
-        return bit
-    raise FileNotFoundError(f"No v1.0 bitstream found under {hw_dir}")
+    search_dirs = [base.parent / "hw", base.parent / "build" / "kv260" / "export"]
+    for hw_dir in search_dirs:
+        for name in ("anf_npu_dualhp_300mhz.bit", "anf_npu_dualhp_250mhz.bit"):
+            bit = hw_dir / name
+            if bit.is_file():
+                return bit.resolve()
+    raise FileNotFoundError(f"No bitstream found under {search_dirs}")
 
 
 def test_model(
@@ -35,13 +37,18 @@ def test_model(
     cacheable: bool = False,
 ):
     runner.load_bundle(str(folder), cacheable=cacheable)
-    has_heads = (folder / "golden_heads.npz").is_file()
-    if has_heads:
-        with np.load(folder / "golden_heads.npz") as data:
-            expected = {k: data[k] for k in data.files}
-        if raw_nhwc16:
-            # Keep logical golden in NHWC for zero-transpose verification (actual[..., :c] == ref_nhwc)
-            expected = {k: np.ascontiguousarray(v.transpose(0, 2, 3, 1)) for k, v in expected.items()}
+    compact = "compact" in runner.manifest
+    if compact or (folder / "golden_heads.npz").is_file():
+        gold_raw = np.fromfile(folder / "golden.bin", dtype=np.int8)
+        if compact:
+            # Only the valid candidate bytes are compared, even for zero hits.
+            expected = {"output": gold_raw.view(np.uint8)}
+        else:
+            with np.load(folder / "golden_heads.npz") as data:
+                expected = {k: data[k] for k in data.files}
+            if raw_nhwc16:
+                expected = {k: np.ascontiguousarray(v.transpose(0, 2, 3, 1))
+                            for k, v in expected.items()}
         if input_mode == "fp32_nchw":
             sample = np.load(folder / "input_nchw.npy")
             infer_layout = "auto"
@@ -61,8 +68,7 @@ def test_model(
             folder / ("input_nchw.npy" if input_mode == "fp32_nchw" else "sample_input.npy"))
         infer_layout = "auto"
         expected = {"output": np.fromfile(folder / "golden.bin", dtype=np.int8)}
-    gold_raw = (np.fromfile(folder / "golden.bin", dtype=np.int8) if has_heads
-                else np.load(folder / "golden_p16.npy").ravel())
+        gold_raw = np.load(folder / "golden_p16.npy").ravel()
 
     report = {}
     for overlap in (False, True):
@@ -98,6 +104,8 @@ def test_model(
                               perf["execute_us"], perf["output_us"]))
             last_perf = perf
         hw, wall, pack, execute, unpack = np.mean(times, axis=0) / 1000.0
+        if "candidate_bytes" in last_perf:
+            print(f"  Compact output={last_perf['candidate_bytes']} bytes")
         rd_mb = last_perf.get("dma_rd_beats", 0) * 16 / (1024 * 1024)
         wr_mb = last_perf.get("dma_wr_beats", 0) * 16 / (1024 * 1024)
         bw_gbs = ((rd_mb + wr_mb) / 1024.0) / (hw / 1000.0) if hw > 0 else 0.0
@@ -118,6 +126,7 @@ def test_model(
             flush=True,
         )
         report[mode] = dict(
+            candidate_bytes=last_perf.get("candidate_bytes"),
             hw_ms=round(hw, 4), wall_ms=round(wall, 4), fps=round(1000.0 / wall, 3),
             input_ms=round(pack, 4), execute_ms=round(execute, 4), output_ms=round(unpack, 4),
             cycles=last_perf["total"], gemm=last_perf["gemm"], dma=last_perf["dma"],
@@ -143,7 +152,9 @@ def main():
                     help="Unpack outputs from NHWC16 back to NCHW")
     ap.add_argument("--cacheable", action="store_true",
                     help="Allocate cacheable CMA buffer with explicit range flush/invalidate")
-    ap.add_argument("--check", action="store_true", help="Validate files without programming FPGA")
+    ap.add_argument("--check", action="store_true", help="Validate files and compatibility without programming FPGA")
+    ap.add_argument("--ignore-compat", action="store_true",
+                    help="Bypass major/minor/capability compatibility gates (prints loud warnings)")
     ap.add_argument("--no-pad-check", action="store_true", help="Skip raw NHWC16 padding verification")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON report output path")
     args = ap.parse_args()
@@ -153,19 +164,45 @@ def main():
     bit = resolve_bitstream(base, args.bit)
     bundles = [resolve_bundle(base, m) for m in args.models]
 
+    from anf_runtime import (
+        RUNTIME_VERSION,
+        check_bundle_compat,
+        load_hw_manifest,
+        parse_semver,
+    )
+
+    hw_manifest = load_hw_manifest(bit)
+    offline_hw_ver = parse_semver(hw_manifest["hw_version"]) if (hw_manifest and "hw_version" in hw_manifest) else None
+    offline_caps = hw_manifest.get("capabilities") if hw_manifest else None
+    offline_isa_maj = int(hw_manifest.get("isa_major", 1)) if hw_manifest else 1
+    offline_isa_min = int(hw_manifest.get("isa_minor", 0)) if hw_manifest else 0
+
     required = [bit, bit.with_suffix(".hwh"), base / "anf_runtime.py"]
+    empty_allowed = set()
     for folder in bundles:
         manifest = folder / "manifest.json"
         if not manifest.is_file():
             ap.error(f"Missing manifest: {manifest}")
         meta = json.loads(manifest.read_text())
-        samples = ("input_nchw.npy", "golden_heads.npz") if (folder / "golden_heads.npz").is_file() else (
-            "sample_input.npy", "golden.bin")
-        required.extend(folder / name for name in ("ddr_image.bin", "golden.bin", *samples))
-        if meta.get("layout") != "nhwc16" or meta.get("isa") != "ANF-ISA-v1" or meta.get("min_hw_version") != "1.0":
-            raise ValueError(f"Expected v1.0 bundle: {folder}")
+        if "compact" in meta:
+            if args.check and "ST_COMPACT" not in (offline_caps or []):
+                ap.error("Offline compact check requires an ST_COMPACT hardware manifest")
+            if meta.get("golden_size") == 0:
+                empty_allowed.add(folder / "golden.bin")
+        required.extend(folder / name for name in ("ddr_image.bin", "golden.bin"))
+        if "compact" not in meta:
+            heads = folder / "golden_heads.npz"
+            required.append(heads if heads.is_file() else folder / "sample_input.npy")
+        check_bundle_compat(
+            meta,
+            hw_version=offline_hw_ver,
+            hw_caps=offline_caps,
+            isa_major=offline_isa_maj,
+            isa_minor=offline_isa_min,
+            ignore_compat=args.ignore_compat,
+        )
         required.extend([folder / "program.bin", folder / "input_nchw.npy"])
-        if len(meta["outputs"]) == 1:
+        if len(meta["outputs"]) == 1 and "compact" not in meta:
             required.append(folder/"golden_p16.npy")
         program = (folder/"program.bin").read_bytes()
         with (folder/"ddr_image.bin").open("rb") as stream:
@@ -173,10 +210,15 @@ def main():
             if len(program) != 32*meta["num_instructions"] or stream.read(len(program)) != program:
                 raise ValueError(f"Command stream mismatch: {folder}")
     for p in required:
-        if not p.is_file() or not p.stat().st_size:
+        if not p.is_file() or (not p.stat().st_size and p not in empty_allowed):
             ap.error(f"Missing or empty file: {p}")
     if args.check:
-        print(f"OK: {bit} + {bit.with_suffix('.hwh').name}")
+        hm_info = (
+            f" + hw_manifest(v{hw_manifest['hw_version']}, git={hw_manifest.get('git_sha', '?')})"
+            if hw_manifest
+            else " (no hw_manifest.json; legacy offline range check)"
+        )
+        print(f"OK: runtime=v{RUNTIME_VERSION} | {bit} + {bit.with_suffix('.hwh').name}{hm_info}")
         for b in bundles:
             print(f"OK: {b}")
         return
@@ -184,14 +226,25 @@ def main():
     from anf_runtime import ANFGraphRunner, _LAYOUT, _DEFAULT_CLOCK
     print("Layout backend:", "NEON" if _LAYOUT else "NumPy")
     freq_arg = _DEFAULT_CLOCK if args.freq is None else args.freq
-    results = {"bitstream": bit.name, "models": {}}
-    with ANFGraphRunner(str(bit), freq_mhz=freq_arg) as runner:
+    results = {"bitstream": bit.name, "runtime_version": RUNTIME_VERSION, "models": {}}
+    with ANFGraphRunner(str(bit), freq_mhz=freq_arg, ignore_compat=args.ignore_compat) as runner:
+        clk_desc = (
+            f"NPU_CLK={runner.freq_mhz:.3f} MHz (MMCM from PL_CLK0={runner.fclk0_mhz:.3f} MHz)"
+            if runner.uses_mmcm
+            else f"NPU_CLK={runner.freq_mhz:.3f} MHz (direct PL_CLK0)"
+        )
+        caps_desc = "legacy" if runner.hw_info["legacy_v1_0"] else ",".join(runner.hw_capabilities)
         print(
-            f"HW=V{runner.hw_version[0]}.{runner.hw_version[1]} PL_CLK0={runner.freq_mhz:.3f} MHz, "
+            f"HW=v{runner.hw_info['hw_version']} git={runner.hw_info['git_sha']} "
+            f"isa=v{runner.hw_isa_compat[0]}.{runner.hw_isa_compat[1]} caps=[{caps_desc}] "
+            f"runtime=v{RUNTIME_VERSION} {clk_desc}, "
             f"iters={args.iters}, input_mode={args.input_mode}, "
             f"raw_nhwc16={args.raw_nhwc16}, cacheable={args.cacheable}"
         )
+        results["hw_info"] = runner.hw_info
         results["freq_mhz"] = runner.freq_mhz
+        results["fclk0_mhz"] = runner.fclk0_mhz
+        results["uses_mmcm"] = runner.uses_mmcm
         results["input_mode"] = args.input_mode
         results["raw_nhwc16"] = args.raw_nhwc16
         results["cacheable"] = args.cacheable
