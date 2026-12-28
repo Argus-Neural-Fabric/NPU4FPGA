@@ -13,7 +13,7 @@ shift || true
 
 EXTRA_PLUSARGS=()
 for arg in "$@"; do
-    EXTRA_PLUSARGS+=(--testplusarg "$arg")
+    EXTRA_PLUSARGS+=(--testplusarg "${arg%$'\r'}")
 done
 
 if [[ -z "${XILINX_VIVADO:-}" ]]; then
@@ -42,6 +42,7 @@ if [[ "${SKIP_COMPILE:-0}" != "1" ]]; then
         "${RTL_DIR}/frontend/npu_ctrl_csr.sv"
         "${RTL_DIR}/frontend/npu_dae_decode.sv"
         "${RTL_DIR}/frontend/npu_dae_sched.sv"
+        "${RTL_DIR}/axi/nhwc_anchor_compactor.sv"
         "${RTL_DIR}/axi/npu_data_bridge.sv"
         "${RTL_DIR}/frontend/npu_ifetch_ring.sv"
         "${RTL_DIR}/top/anf_npu_top.sv"
@@ -94,4 +95,10 @@ if grep -qE "UVM_ERROR\s*:\s*[1-9]|UVM_FATAL\s*:\s*[1-9]" "${WORK_DIR}/xsim_${TE
     echo "FAIL: UVM_ERROR or UVM_FATAL detected in ${TEST_NAME}" >&2
     exit 1
 fi
+for severity in UVM_ERROR UVM_FATAL; do
+    if ! grep -qE "^${severity}[[:space:]]*:[[:space:]]*0[[:space:]]*$" "${WORK_DIR}/xsim_${TEST_NAME}.log"; then
+        echo "FAIL: missing clean ${severity} summary for ${TEST_NAME}" >&2
+        exit 1
+    fi
+done
 echo "PASS: ${TEST_NAME}"

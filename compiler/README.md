@@ -18,7 +18,7 @@ This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 | Tensor/quantization compute & memory control | Relies on NumPy/Python runtime | Good, less natural for SIMD/DSP packing | Good | **Optimal** (native `-O3`, deterministic IEEE-754 `rint_even`, zero runtime deps) |
 | Standalone Win/Linux distribution | Requires Python + NumPy + ONNX env | Best (`CGO_ENABLED=0` static binary) | Painful cross-OS C/C++ linker & MinGW/glibc ABI | **Clean** (Go cross-compiles statically; C++17 builds with CMake on each OS with zero external libs) |
 | Frontend/core evolution & maintainability | Tightly coupled scripts | Single binary | Tight ABI coupling | **Best** (versioned JSON/NDJSON protocol + self-describing `TargetSchema` + generic `--param key=val`) |
-| SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI, SSH TUI, and embedded offline Web UI) |
+| SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI and SSH TUI) |
 | Compile speed (synthetic ResNet-18) | ~3.8s (NumPy) | — | — | **~1.3s** (deterministic across platforms) |
 
 **Conclusion**: A **zero-CGO two-process architecture** (`anf-cc` C++17 core + `anf` Go frontend communicating over JSON/NDJSON) avoids cross-platform CGO/ABI pain while achieving bit-exact determinism across platforms and supporting both SSH-only terminals and graphical browser workflows.
@@ -88,10 +88,12 @@ anf tui --onnx model.onnx --out bundle_dir
 > [!NOTE]
 > The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.
 
+For supported detection heads, use `--pipeline detection --compact-heads --nms-threshold 0.35`. Classification hides these controls in the TUI. Compact output requires `ST_COMPACT` on the board. See the [compiler manual](../docs/compiler/ANF_COMPILER_MANUAL.md#detection-settings).
+
 ## 4. Multi-Language (`i18n`) & Backend Extensibility
 
-- **Decoupled i18n**: No user-facing text is hardcoded in the TUI or Web UI. All labels, diagnostics (`diag.ANF_E_*`), progress stages (`log.stage.*`), and metric titles live in `cli/locales/zh-CN.json` and `cli/locales/en-US.json`. Add a new language by dropping `<lang>.json` into an external directory and passing `--locales-dir <dir> --lang <lang>`.
-- **Backend Registry (`TargetBackend` / `OpLoweringRegistry`)**: Implement `TargetBackend` in `core/include/anf/target_registry.hpp`, declare its `memory_banks()` and `param_schemas()`, and register it in `register_builtin_targets()`. Both the TUI and Web UI dynamically render the new backend's controls and memory bank gauges without frontend code changes.
+- **Decoupled i18n**: No user-facing text is hardcoded in the TUI. All labels, diagnostics (`diag.ANF_E_*`), progress stages (`log.stage.*`), and metric titles live in `cli/locales/zh-CN.json` and `cli/locales/en-US.json`. Add a new language by dropping `<lang>.json` into an external directory and passing `--locales-dir <dir> --lang <lang>`.
+- **Backend Registry (`TargetBackend` / `OpLoweringRegistry`)**: Implement `TargetBackend` in `core/include/anf/target_registry.hpp`, declare its `memory_banks()` and `param_schemas()`, and register it in `register_builtin_targets()`. The TUI dynamically renders the new backend's controls and memory bank gauges without frontend code changes.
 - **No Dynamic `.so`/`.dll` ABI Plugins (by design)**: To avoid cross-platform ABI fragility while maintaining strong version-evolution maintainability, extensibility uses a versioned JSON/NDJSON schema boundary + internal C++ registry.
 
 ## 5. Verification
@@ -109,17 +111,17 @@ To verify a compiled deployment bundle against its golden outputs using the buil
 anf verify --bundle /path/to/bundle_dir
 ```
 
-## 6. Empirical Verification Summary
+## 6. Empirical Verification Summary (historical, before compact writeback)
 
 ### Cross-Platform Build & Bit-Exact Determinism
 
-All 9 generated binary outputs (`program.bin`, `ddr_image.bin`, `golden.bin` across ResNet-18, VFE-S, and LeNet) produced **100% identical SHA-256 hashes** across all three platforms and matched pre-deployed KV260 reference bundles byte-for-byte (`resnet18`, `vfe-s`):
+For ResNet-18, `program.bin`, `ddr_image.bin` and `golden.bin` had identical SHA-256 hashes across Windows x64, Linux x64 and Linux ARM64.
 
-| Platform | Toolchain & Linkage | Unit Tests | ResNet-18 Compile | VFE-S Compile | LeNet Compile | Web UI Probe |
-| --- | --- | --- | --- | --- | --- | --- |
-| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0 (`-static`) | 6/6 C++ · 100% Go | 1.32s (`143` ins) | 1.94s (`850` ins) | 0.009s (`11` ins) | Pass |
-| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1 (max `GLIBC_2.17`, direct build) | 6/6 C++ | 1.57s (`143` ins) | 2.54s (`850` ins) | 0.005s (`11` ins) | HTTP 200 |
-| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1 (`libm`/`libc` only) | 1/1 CTest | 14.64s (`143` ins) | 24.38s (`850` ins) | 0.038s (`11` ins) | HTTP 200 |
+| Platform | Toolchain & Linkage | Unit Tests | ResNet-18 Compile |
+| --- | --- | --- | --- |
+| Windows 11 `x86_64` | MinGW-w64 GCC 15.2.0 (`-static`) | 6/6 C++ · 100% Go | 1.32s (`143` ins) |
+| CentOS 7.9 `x86_64` | `devtoolset-11` GCC 11.2.1 (max `GLIBC_2.17`, direct build) | 6/6 C++ | 1.57s (`143` ins) |
+| KV260 Ubuntu 22.04 `aarch64` | GCC 11.4.0 + CMake 3.22.1 (`libm`/`libc` only) | 1/1 CTest | 14.64s (`143` ins) |
 
 ### Real 250 MHz KV260 Hardware Verification (`anf_npu_dualhp_250mhz.bit`, `PL_CLK0=249.998 MHz`, NEON layout, `iters=10`)
 
@@ -127,7 +129,3 @@ All 9 generated binary outputs (`program.bin`, `ddr_image.bin`, `golden.bin` acr
 | --- | --- | --- | --- | --- | --- | --- |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |

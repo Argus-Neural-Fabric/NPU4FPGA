@@ -67,8 +67,9 @@ void print_usage() {
         "      --sample <input.npy>        Optional float32 NCHW sample\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
-        "      --no-quant-fusion | --no-onchip-chain\n"
+        "      --no-quant-fusion | --no-onchip-chain | --compact-heads\n"
         "      --lut-prefetch off|k1|k2|auto Default: off\n"
+        "      --nms-threshold <float>    Shared confidence for --compact-heads (0 < p < 1, default 0.10)\n"
         "      --max-halo-overhead <float> Default: 0.18\n"
         "      --freq <mhz>                Default: 250.0\n"
         "      --param <key>=<value>       Generic schema-driven parameter (repeatable)\n"
@@ -84,6 +85,17 @@ bool parse_bool_str(const std::string& val) {
     return val == "1" || val == "true" || val == "TRUE" || val == "True" || val == "yes" || val == "on";
 }
 
+double parse_nms_threshold(const std::string& val) {
+    try {
+        size_t end = 0;
+        double p = std::stod(val, &end);
+        if (end == val.size() && p > 0 && p < 1) return p;
+    } catch (const std::invalid_argument&) {
+    } catch (const std::out_of_range&) {
+    }
+    throw CompilerError("ANF_E_CLI_ARG", "Expected 0 < --nms-threshold < 1");
+}
+
 void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     auto eq = kv.find('=');
     if (eq == std::string::npos || eq == 0) {
@@ -93,6 +105,8 @@ void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     std::string val = kv.substr(eq + 1);
     if (key == "pipeline") opts.pipeline = val;
     else if (key == "sample") opts.sample_path = val;
+    else if (key == "nms_threshold") opts.nms_threshold = parse_nms_threshold(val);
+    else if (key == "compact_heads") opts.compact_heads = parse_bool_str(val);
     else if (key == "dual_bank") opts.dual_bank = parse_bool_str(val);
     else if (key == "opt_clear_tail") opts.opt_clear_tail = parse_bool_str(val);
     else if (key == "opt_concat_fuse") opts.opt_concat_fuse = parse_bool_str(val);
@@ -182,6 +196,8 @@ int main(int argc, char** argv) {
                 else if (a == "--no-strip-fuse") opts.opt_strip_fuse = false;
                 else if (a == "--no-wgt-cache") opts.opt_wgt_cache = false;
                 else if (a == "--no-quant-fusion") opts.opt_quant_fusion = false;
+                else if (a == "--nms-threshold") opts.nms_threshold = parse_nms_threshold(require_val(argc, argv, i));
+                else if (a == "--compact-heads") opts.compact_heads = true;
                 else if (a == "--no-onchip-chain") opts.opt_onchip_chain = false;
                 else if (a == "--lut-prefetch") opts.opt_lut_prefetch = require_val(argc, argv, i);
                 else if (a == "--max-halo-overhead") opts.max_halo_overhead = std::stod(require_val(argc, argv, i));

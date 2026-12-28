@@ -42,7 +42,7 @@ Defined in [`hw/rtl/pkg/anf_version_pkg.sv`](../../hw/rtl/pkg/anf_version_pkg.sv
 | --- | --- | --- | --- |
 | `0x1C` | `REG_SIGNATURE` | Static ASCII magic `"ANF1"` | `0x414E_4631` |
 | `0x24` | `REG_HW_VERSION` | `[31:16]=MAJOR`, `[15:8]=MINOR`, `[7:0]=PATCH` | `0x0001_0100` |
-| `0x28` | `REG_ABI_CAPS` | 32-bit capability bitmask (see below) | `0x0000_002F` |
+| `0x28` | `REG_ABI_CAPS` | 32-bit capability bitmask (see below) | `0x0000_006F` |
 | `0x2C` | `REG_ISA_COMPAT` | `[31:16]=ISA_MAJOR`, `[15:8]=ISA_MINOR`, `[7:0]=MIN_SW_MINOR` | `0x0001_0000` |
 | `0x30` | `REG_BUILD_GIT` | 32-bit Git short SHA (`{BUILD_GIT_HI[15:0], BUILD_GIT_LO[15:0]}`) | `0x0000_0000` |
 | `0x34` | `REG_BUILD_META` | `[31:16]=FREQ_MHZ`, `[15:8]=BOARD_ID` (`1`=KV260), `[1]=USE_MMCM`, `[0]=DUAL_HP` | `0x00FA_0101` |
@@ -57,6 +57,9 @@ Defined in [`hw/rtl/pkg/anf_version_pkg.sv`](../../hw/rtl/pkg/anf_version_pkg.sv
 | 3 | `DUAL_HP` | `0x0000_0008` | Build-time dual AXI HP ports (`HP0` read + `HP1` write) |
 | 4 | `MMCM_CLK` | `0x0000_0010` | Build-time MMCM (`clk_wiz`) clock generation |
 | 5 | `TIMING_300MHZ_ARCH` | `0x0000_0020` | 3-cycle ACT read demux / 300 MHz timing-closed RTL architecture |
+| 6 | `ST_COMPACT` | `0x0000_0040` | Candidate writeback with ST suboperation 3 |
+
+The 300 MHz dual-HP MMCM build reports `0x7F`. Check capability bits even when both sides report ABI 1.1.0. The runner rejects compact bundles on hardware without bit 6 even with `--ignore-compat`. In the TUI, pending means the output bundle or manifest is unavailable. Run `anf compat --bundle PATH --hw-manifest FILE` once both artifacts exist.
 
 ---
 

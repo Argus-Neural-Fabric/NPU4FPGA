@@ -56,6 +56,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-sample":             true,
 		"--target":            true,
 		"-target":             true,
+		"--nms-threshold":     true,
+		"-nms-threshold":      true,
 		"--pipeline":          true,
 		"-pipeline":           true,
 		"--lut-prefetch":      true,
@@ -152,6 +154,8 @@ func main() {
 	noStripFuse := fs.Bool("no-strip-fuse", false, "Disable strip fusion")
 	noWgtCache := fs.Bool("no-wgt-cache", false, "Disable weight ping/pong cache")
 	noQuantFusion := fs.Bool("no-quant-fusion", false, "Disable equivalent rescale fusion")
+	nmsThreshold := fs.Float64("nms-threshold", 0.10, "Shared confidence before NMS with --compact-heads (0 < p < 1)")
+	compactHeads := fs.Bool("compact-heads", false, "Emit compact detection candidates")
 	noOnchipChain := fs.Bool("no-onchip-chain", false, "Disable on-chip Add/Resize/Concat chaining")
 	lutPrefetch := fs.String("lut-prefetch", "off", "LUT prefetch mode: off|k1|k2|auto")
 	maxHalo := fs.Float64("max-halo-overhead", 0.18, "Max halo overhead")
@@ -169,6 +173,12 @@ func main() {
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
+	var threshold *float64
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "nms-threshold" {
+			threshold = nmsThreshold
+		}
+	})
 	if *showVerFlag || *showVerShort {
 		sub = "version"
 	}
@@ -339,6 +349,12 @@ func main() {
 			"freq_mhz":          *freq,
 			"verify":            *verify,
 		}
+		if *compactHeads {
+			params["compact_heads"] = true
+		}
+		if threshold != nil {
+			params["nms_threshold"] = *threshold
+		}
 		overrides, perr := parseParamOverrides(extraParams)
 		if perr != nil {
 			fatal(loc, perr)
@@ -389,6 +405,13 @@ func main() {
 			os.Exit(2)
 		}
 		model := tui.NewModel(client, schema, loc, *onnxPath, *outDir)
+		if *pipeline != "auto" && *pipeline != "classification" && *pipeline != "detection" {
+			fatal(loc, fmt.Errorf("unknown pipeline %q", *pipeline))
+		}
+		if threshold != nil && !(*threshold > 0 && *threshold < 1) {
+			fatal(loc, fmt.Errorf("%s", loc.T("error.nms_threshold")))
+		}
+		model.SetPipelineOptions(*pipeline, *compactHeads, threshold)
 		model.SetIgnoreCompat(*ignoreCompat)
 		p := tea.NewProgram(model, tea.WithAltScreen())
 		if _, err := p.Run(); err != nil {

@@ -110,6 +110,14 @@ Files must be compiled with `pkg/` and `if/` **before** modules that import or c
 
 ---
 
+### Candidate writeback
+
+[`nhwc_anchor_compactor.sv`](axi/nhwc_anchor_compactor.sv) sits in the store path of `npu_data_bridge`. It filters INT8 scores between `st_fifo` and the write DMA and packs whole records. The PS decodes geometry and evaluates IoU. The compiler uses ST suboperation 3 in the existing 256-bit instruction and requires capability bit 6.
+
+- `0x38` bit 8 enables a global signed INT8 override in bits 7–0. Clear it to use per-head compiled thresholds.
+- `0x3C` bits 19–0 count valid 16-byte beats. Discard a frame if bit 31 indicates overflow. A record that would exceed capacity is never partially emitted.
+- The 300 MHz build before the detection format changes used 63,003 LUTs and 70,563 FFs. WNS was 0.000 ns. Setup slack was zero at report precision. Repeat timing sign-off for the current RTL. See [KV260 results](../../verif/README.md#kv260).
+
 ## 3. Vivado 2023.2 Boundary & Synthesis Rules
 
 When modifying `hw/rtl/`, preserve these Vivado 2023.2 constraints (empirically verified in synthesis and full KV260 Block Design):

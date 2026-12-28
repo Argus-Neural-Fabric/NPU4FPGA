@@ -22,6 +22,8 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 
 **NPU4FPGA v1.1.0 (next)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
 
+Detection models write dense tensors by default. With head filtering enabled, the PL screens INT8 scores and keeps all class scores for each candidate. The PS applies the exact confidence cutoff, decodes boxes and runs NMS.
+
 > [!IMPORTANT]
 > This source release requires a compatible ONNX model and a bitstream built with Vivado 2023.2. Follow the steps below to build the overlay and compile your model.
 
@@ -35,23 +37,19 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 | On-chip memory | 1 MiB of dual-bank activation memory with four true dual-port subbanks per bank, 512 KiB of weight memory, 48 URAM288s in total and a 512-entry instruction ring |
 | Data path | NHWC16, four 128-bit subbanks, 128-bit AXI4 on HP0 for reads and HP1 for writes, separate read IDs for instructions and data |
 | Clock and peak throughput | 300 MHz via `clk_wiz_0` MMCM from PS `pl_clk0` (99.999 MHz → 299.997 MHz measured on board), 614.4 GOPS theoretical peak (250 MHz zero-MMCM mode still supported) |
-| Reference build | Vivado 2023.2 (300 MHz), WNS +0.007 ns, WHS +0.010 ns, WPWS +0.167 ns, 668 DSPs, 48 URAMs, 52 BRAM tiles, 60,774 LUTs, 69,950 FFs, 140,813 routed nets, zero DRC errors or critical warnings |
+| Reference build | Vivado 2023.2 · [Resource utilization](#resource-utilization) |
 | Control | AXI4-Lite (with 4-slot hardware fingerprint CSRs `0x24–0x34`), 256-bit ANF-ISA v1 instructions, four DAE queues, AXI fault draining and timeout protection |
 
-### End-to-end latency by input mode (OVERLAP, 300 MHz KV260)
+### Historical dense baseline · End-to-end latency by input mode (OVERLAP, 300 MHz KV260)
 
-Measured on KV260 at **299.997 MHz** (`raw_nhwc16=True`, NEON layout backend, `iters=10`, full NHWC16 padding check, `mismatches=0`, built-in deterministic calibration inputs `synthetic_seed42` / `synthetic_seed31`):
+Measured on KV260 at **299.997 MHz** over 10 iterations for ResNet-18 and 20 for YOLOv5s CrowdHuman. Both used `raw_nhwc16=True` with `mismatches=0`. Dense YOLOv5s measurements are available only for zero-copy input. Wall time excludes decoding and NMS.
 
 | Model | Input mode | HW (ms) | Wall (ms) | FPS |
 | --- | --- | ---: | ---: | ---: |
 | ResNet-18 | FP32 NCHW | 8.166 | 17.478 | 57.21 |
 | ResNet-18 | INT8 NHWC16 | 8.165 | 8.762 | 114.12 |
 | ResNet-18 | Zero-copy CMA | 8.165 | **8.479** | **117.94** |
-| VFE-S | FP32 NCHW | 24.033 | 51.116 | 19.56 |
-| VFE-S | INT8 NHWC16 | 24.032 | 27.339 | 36.58 |
-| VFE-S | Zero-copy CMA | 24.032 | **25.003** | **39.99** |
-| LeNet | INT8 NHWC16 | 0.096 | 0.570 | 1,752.97 |
-| LeNet | Zero-copy CMA | 0.096 | **0.404** | **2,477.79** |
+| YOLOv5s CrowdHuman | Zero-copy CMA | 42.335 | **43.067** | **23.22** |
 
 
 ## Architecture
@@ -68,7 +66,7 @@ Both DDR4 bars represent the same memory. The four squares in each activation ba
 - **Board runtime** — ANF-Runner checks the ISA, hardware ABI and layout, loads the DDR image into contiguous CMA memory, and programs the stream offset and length over AXI4-Lite. The optional AArch64 NEON/OpenMP helper supports FP64 quantization and layout conversion. The runner also accepts prepacked INT8 NHWC16 and zero-copy CMA input.
 - **PL accelerator** — A 512-entry ring feeds four 16-entry queues for LD, ST, CONV and VEC. The systolic array and 64-lane epilogue handle convolution and GEMM. Eight resident 256-entry LUT pages, a 64-byte vector engine and the NHWC16 repack engine handle activation, pooling, elementwise operations, resizing, slicing, concatenation and DepthToSpace.
 - **Scheduling** — SERIAL issues instructions in order. OVERLAP checks dependencies, memory ranges and resource conflicts before issuing work concurrently. AXI faults trigger draining or a lock if a bus timeout prevents recovery.
-- **Storage** — Each 512 KiB activation bank supports four-pixel stride-2 reads in one cycle when read-only. Weight memory has two 256 KiB halves. ResNet-18 keeps intermediate activations on chip. VFE-S and VFE-M use URAM strips within convolution chains and exchange data through DDR between chains.
+- **Storage** — Each 512 KiB activation bank supports four-pixel stride-2 reads in one cycle when read-only. Weight memory has two 256 KiB halves. ResNet-18 keeps intermediate activations on chip. Larger detection models use URAM strips within convolution chains and exchange data through DDR between chains.
 
 <details>
 <summary>Compiler URAM address map</summary>
@@ -103,10 +101,21 @@ Build [ANF-Compiler](docs/compiler/ANF_COMPILER_MANUAL.md) and put `anf` and `an
 
 ```bash
 anf inspect --onnx path/to/resnet18.onnx
-anf compile --onnx path/to/resnet18.onnx  --out models/resnet18 --verify
+anf compile --onnx path/to/resnet18.onnx --out models/resnet18 --verify
 ```
 
-The [user manual](docs/compiler/ANF_COMPILER_MANUAL.md) covers builds, standalone packages, the interactive TUI, version/compatibility checks and localization. Detection models use both banks by default. Pass `--sample` to supply a calibration input. The manifest declares `isa: "ANF-ISA-v1"` and `min_hw_version: "1.0"`.
+The [user manual](docs/compiler/ANF_COMPILER_MANUAL.md) covers builds, standalone packages, the interactive TUI, version/compatibility checks and localization. Detection models use both banks by default. Pass `--sample` to supply a calibration input. Dense bundles declare `min_hw_version: "1.0"`. Compact bundles require `1.1.0` and `ST_COMPACT`. Both use ANF-ISA v1.
+
+#### Optional example · YOLOv5s CrowdHuman
+
+Use a single-class model with three raw detection heads. Supply your own ONNX weights and test image. Skip this step for classification.
+
+```bash
+anf compile --onnx yolov5s_crowdhuman_best.onnx --out models/crowd --pipeline detection --freq 300 --compact-heads --nms-threshold 0.35 --verify
+anf compat --bundle models/crowd --hw-manifest build/kv260/export/anf_npu_dualhp_300mhz.hw_manifest.json
+```
+
+Compact bundles require `ST_COMPACT`. In `anf tui`, select detection under Parameters and enable head filtering to set one confidence cutoff for all classes. Lowering it generally retains more candidates.
 
 ### 3. Deploy and run on the KV260
 
@@ -122,37 +131,44 @@ NPU4FPGA/
     ├── run.sh
     ├── bench.py
     ├── anf_runtime.py
+    ├── compact.py
+    ├── detection.py
+    ├── build_postproc.sh
+    ├── postproc_neon.cpp
     ├── layout_neon.c
     ├── layout_neon.so    # optional, built on the board
     └── models/
-        ├── resnet18/
+        └── resnet18/
 ```
 
 Run the file check and benchmark from the board project root. List only the models you deployed. The file check runs without programming the FPGA.
 
 ```bash
 chmod +x runtime/run.sh
-./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s --check
-sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 vfe_s
+./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18 --check
+sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit resnet18
 ```
 
 For optional NEON acceleration, run `gcc -O3 -fPIC -shared -fopenmp runtime/layout_neon.c -o runtime/layout_neon.so -lm` on the board. The runner uses NumPy when the shared library is unavailable.
 
-### 300 MHz implementation results
+For detection, copy `models/crowd` to `runtime/models/crowd` on the board. Use a shell with XRT, PYNQ, device access, a C++17 compiler and OpenCV.
 
-The `clk_wiz_0` MMCM output `clk_out1` period is 3.333 ns (300.000 MHz).
+```bash
+bash runtime/build_postproc.sh
+python3 runtime/detection.py --bit hw/anf_npu_dualhp_300mhz.bit --model runtime/models/crowd --image crowd.jpg --no-preview --no-save
+```
 
-| Metric | Result |
-| --- | ---: |
-| WNS / TNS | +0.007 ns / 0.000 ns |
-| WHS / THS | +0.010 ns / 0.000 ns |
-| WPWS / TPWS | +0.167 ns / 0.000 ns |
-| Failing setup, hold and pulse-width endpoints | 0 / 0 / 0 (262,755 endpoints) |
-| Unconstrained internal endpoints | 0 |
-| Routed nets | 140,813 / 140,813 |
-| DRC errors / critical warnings | 0 / 0 |
-| CLB LUTs / registers | 60,774 / 69,950 |
-| BRAM36 equivalents / URAM288s / DSP48E2s | 52 / 48 / 668 |
+### Resource utilization
+
+The table shows resource use for the dual-HP KV260 design built with Vivado 2023.2 at 300 MHz before the detection format changes.
+
+| Resource | Used | Available | Utilization |
+| --- | ---: | ---: | ---: |
+| CLB LUT | 63,003 | 117,120 | 53.79% |
+| CLB FF | 70,563 | 234,240 | 30.12% |
+| BRAM (36 Kb) | 52 | 144 | 36.11% |
+| URAM288 | 48 | 64 | 75.00% |
+| DSP48E2 | 668 | 1,248 | 53.53% |
 
 ## Supported operators
 
@@ -199,12 +215,16 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 
 ## Verification
 
+The implementation, simulation and board results below predate the detection format changes. The current RTL still needs a new Vivado build, XSim regression and board validation.
+
 | Level | Coverage |
 | --- | --- |
-| Vivado at 300 MHz | Zero setup, hold and pulse-width violations (`WNS +0.007 ns`, `WHS +0.010 ns`, `WPWS +0.167 ns`), 140,813 fully routed nets and zero DRC errors or critical warnings |
-| XSim UVM 1.2 | 18/18 regression tests PASS (0 `UVM_ERROR` / `UVM_FATAL`), including 8 micro-ISA bundles and hardware fingerprint CSR checks |
-| KV260 board (300 MHz) | At 299.997 MHz: all 6 live CSRs matched `hw_manifest.json`; 8 micro-ISA bundles passed 16/16 (`SERIAL` / `OVERLAP`, 0 mismatches); LeNet, ResNet-18 and VFE-S passed 18/18 (`int8_nhwc16` / `fp32_nchw` / `zero_copy` × `SERIAL` / `OVERLAP`, 0 mismatches, full NHWC16 padding check) |
-| ANF-Compiler & CI | 22/22 C++17 core tests, Go race/vet/tests, `scripts/check_compat.py`, `runtime/test_compat.py` (10/10), GitHub Actions 9/9 green (Windows static, Linux x86-64 `glibc 2.17`, Linux AArch64 `glibc 2.17`), and 3-platform 12/12 bit-exact SHA-256 parity across LeNet, ResNet-18 and VFE-S |
+| Vivado implementation | All 143,504 nets routed with zero DRC errors or critical warnings |
+| XSim UVM 1.2 | 24 built-in tests passed, plus five synthetic heads under both schedules |
+| KV260 | Dense and compact boxes matched within tolerance on a YOLOv5s CrowdHuman image |
+| Local software checks | CTest, Go tests, contract synchronization, runtime compatibility and postprocessing tests |
+
+These board checks do not establish dataset accuracy. See [KV260 measurements](verif/README.md#kv260).
 
 ## License
 

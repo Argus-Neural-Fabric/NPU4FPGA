@@ -13,7 +13,7 @@ ANF-Compiler 采用解耦的 **无 CGO 双进程架构**：
 | 组件 | 可执行文件 | 语言与依赖 | 核心职责 |
 | --- | --- | --- | --- |
 | **编译器核心** | `anf-cc` / `anf-cc.exe` | C++17（零第三方库） | ONNX Protobuf 线协议解析、静态形状推导、全图算子兼容性预检、匹配 NumPy 的 IEEE-754 偶舍入（`rint_even`）对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 调度、算力/DDR/URAM/4-Queue DAE 延时分析，以及内置虚拟机校验 |
-| **统一前端** | `anf` / `anf.exe` | 纯 Go（`CGO_ENABLED=0`） | 单文件同时提供脚本化 **CLI**、适配 SSH 的交互式 **TUI**，以及离线零 CDN 内嵌 **Web UI**，并内置解耦 JSON 多语言词典（`zh-CN`、`en-US`，支持 `--locales-dir` 外部覆盖扩展） |
+| **统一前端** | `anf` / `anf.exe` | 纯 Go（`CGO_ENABLED=0`） | 单文件同时提供脚本化 **CLI**、适配 SSH 的交互式 **TUI**，并内置解耦 JSON 多语言词典（`zh-CN`、`en-US`，支持 `--locales-dir` 外部覆盖扩展） |
 
 前端通过 `anf-cc targets --json` 动态获取硬件目标、片上存储 Bank、支持算子和可调参数 Schema，并通过通用 `--param <id>=<value>` 透传编译选项（版本化 JSON/NDJSON 协议）。后续演进硬件版本或新增参数时，无需修改 Go 前端代码。
 
@@ -51,7 +51,7 @@ cd anf-compiler-v1.0.0-windows-amd64
 ```
 
 压缩包目录结构：
-- `anf` / `anf.exe` — 统一 CLI / TUI / Web UI 前端
+- `anf` / `anf.exe` — 统一 CLI / TUI 前端
 - `anf-cc` / `anf-cc.exe` — 原生 C++17 编译器核心（按 `--core-bin` → `ANF_CORE_BIN` → 同目录 → `../core/build/` → `PATH` 顺序自动查找）
 - `locales/zh-CN.json`、`locales/en-US.json` — 外部多语言词典（二进制内已通过 `go:embed` 内嵌一份）
 - `ANF_COMPILER_MANUAL.md`、`ANF_COMPILER_MANUAL.zh-CN.md` — 离线中英双语手册
@@ -96,19 +96,19 @@ powershell -File compiler/cli/scripts/build.ps1
 2. **编译生成 ANF 部署包，并使用内置虚拟机校验物理输出：**
 
    ```bash
-   # 图像分类（如 ResNet-18、LeNet）
+   # ResNet-18
    anf compile --onnx resnet18.onnx --pipeline classification --out ./models/resnet18 --verify
 
-   # 目标检测（如 VFE-S、VFE-M），可选传入校准样本 .npy
-   anf compile --onnx vfe_s.onnx --pipeline detection --sample input_nchw.npy --out ./models/vfe_s --verify
+   # YOLOv5s CrowdHuman
+   anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --sample input_nchw.npy --out ./models/yolov5s_crowdhuman --verify
    ```
 
 3. **拷贝部署包至 KV260 并在 250 MHz 硬件上验收：**
 
    ```bash
    # 在 KV260 板端执行
-   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s
-   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/vfe_s --iters 30
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman --iters 30
    ```
 
 ---
@@ -147,6 +147,8 @@ powershell -File compiler/cli/scripts/build.ps1
 | `--out <dir>` | *（必填）* | 输出 ANF 部署包目录 |
 | `--target <id>` | `kv260` | 目标硬件后端 ID |
 | `--pipeline <mode>` | `auto` | `auto` \| `classification` \| `detection` |
+| `--compact-heads` | `false` | 对支持的检测头开启写回筛选 |
+| `--nms-threshold <p>` | `0.10` | NMS 前各类别共用置信度，0 < p < 1。需要同时开启 `--compact-heads` |
 | `--sample <path>` | *（合成样本）* | 可选 `float32` NCHW `.npy` 校准输入样本 |
 | `--freq <MHz>` | `250.0` | 用于延时评估的目标 PL 时钟频率 |
 | `--single-bank` | `false` | 禁用 `ACT_BANK1`（仅使用单个激活 Bank） |
@@ -191,17 +193,30 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **响应式 Hero 艺术字顶栏：** 当终端宽度 ≥ 92 列且高度 ≥ 28 行时，左侧显示青蓝渐变 `ANF / Compiler` ASCII 艺术字，右侧显示圆角信息卡（目标硬件、核心版本、语言胶囊与实时算子兼容性徽章）；更小的终端窗口会自动折叠为紧凑单行标题栏。
-- **四个工作台页签：**
+- **五个工作台页签：**
   1. **模型编译**：切换目标后端、编辑 `.onnx` 路径与输出目录、查看模型摘要与全图算子兼容性体检报告（含问题节点编号、名称、原因与 `→` 改图建议）。
   2. **参数配置**：根据后端 `TargetSchema` 动态渲染所有基础与高级编译选项。
   3. **进度与日志**：实时显示彩色进度条、时间戳阶段日志以及编译拦截时的完整不兼容节点清单。
   4. **性能分析**：展示逻辑/物理 MACs、指令数、CJK 对齐的 URAM/WGT/LUT 水位条、DDR 流量、4-Queue DAE `SERIAL` 与 `OVERLAP` 预估延时及算子分布。
+  5. **软件与兼容** — 按 `a` 刷新版本契约。输出包或清单尚未生成时显示“待验证”，编译完成后自动刷新。版本不匹配或缺少必需能力时显示“不兼容”。显式执行 `anf compat --bundle PATH` 仍严格检查路径和清单。
+
+### 检测模式与阈值
+
+自动模式根据 ONNX 解析结果选择模型模式，也可手动选择目标检测。分类模式隐藏检测专用选项，编译时不会传入这些参数。开启“检测头筛选”后可设置“NMS 置信度阈值”。以下命令适用于受支持的 CrowdHuman 导出布局。
+
+```bash
+anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --compact-heads --nms-threshold 0.35 --freq 300 --out models/crowd --verify
+```
+
+编译器按每个检测头的量化比例分别换算同一概率。可在 `manifest.json` 中核对 `compact.confidence`。如果仍输出稠密张量，检查 `compact_fallback`。DDR 按全部命中预留，降低阈值通常会增加实际写回量。
+
+在板端执行 `bash runtime/build_postproc.sh` 构建解码库。CrowdHuman 示例 `runtime/detection.py` 默认读取筛选包的置信度，稠密包默认使用 0.35。`--conf` 覆盖本次运行的置信度，`--iou` 独立控制重叠抑制，默认 0.45。自定义解码时，在推理前调用 `runner.set_compact_thresholds(p)` 并向 PS 解码器传入相同概率。调用 `runner.set_compact_thresholds()` 恢复编译值。详见[KV260 验收记录](../verif/README.zh-CN.md#kv260)。
 
 ### 快捷键一览
 
 | 按键 | 功能 |
 | --- | --- |
-| `Tab` / `Shift+Tab` 或 `1`–`4` | 切换页签 |
+| `Tab` / `Shift+Tab` 或 `1`–`5` | 切换页签 |
 | `↑` / `↓`（`k` / `j`） | 上下移动光标 |
 | `Enter` / `Space` | 编辑路径/数值、开关布尔项或循环切换枚举/目标 |
 | `Esc` | 取消当前行内编辑 |
@@ -284,11 +299,12 @@ Go 前端无硬编码界面文字。所有标签、错误诊断（`diag.*`）、
 
 | 文件 | 说明 |
 | --- | --- |
-| `manifest.json` | ABI 元数据（`isa: "ANF-ISA-v1"`、`min_hw_version: "1.0"`、`layout: "nhwc16"`）、张量偏移、量化系数与指令段信息 |
+| `manifest.json` | ABI 元数据（`isa: "ANF-ISA-v1"`、`min_hw_version`（稠密包 `1.0`，筛选包 `1.1.0`）、`layout: "nhwc16"`）、张量偏移、量化系数与指令段信息 |
 | `program.bin` | 连续 256-bit `ANF-ISA v1` 指令流 |
 | `ddr_image.bin` | 初始打包 DDR4 镜像（权重、LUT、内嵌指令流与缓冲布局） |
-| `golden.bin`、`golden.npy` | 期望物理 INT8 NHWC16 输出 |
-| `golden_p16.npy`（分类）/ `golden_heads.npz`（检测） | 期望逻辑输出（VFE 检测模型包含 `cls`、`box`、`dir`） |
+| `golden.bin`、`golden.npy` | 参考输出。筛选包保存有效候选字节，零命中时 `golden.bin` 可以为空 |
+| `golden_p16.npy`（分类）/ `golden_heads.npz`（检测） | 分类的补齐结果或检测头的逻辑参考张量 |
+| `schedule_report.json` | 编译器调度报告 |
 | `sample_input.npy`、`input_nchw.npy` | 量化后 NHWC16 与原始 float32 NCHW 校验样本 |
 
 KV260 上 `runtime/run.sh` 支持 `--input-mode int8_nhwc16`、`fp32_nchw`、`zero_copy` 以及 `--iters <N>`、`--json <report.json>`。若硬件触发 `AXI_HUNG_LOCK`，运行时会保留 CMA 缓冲区并需执行系统级复位。
@@ -310,15 +326,9 @@ KV260 上 `runtime/run.sh` 支持 `--input-mode int8_nhwc16`、`fp32_nchw`、`ze
 
 ### 实测验证结果
 
-ResNet-18、VFE-S 与 LeNet 三个真实模型的全部 9 个二进制文件（`program.bin`、`ddr_image.bin`、`golden.bin`）在 Windows 11 `x86_64`、CentOS 7.9 `x86_64`（`glibc 2.17`）与 KV260 Ubuntu 22.04 `aarch64` 三个平台上生成的 **SHA-256 100% 完全一致**，且 `resnet18`、`vfe-s` 与 KV260 板上预置 KV260 参考包逐字节 0 差异。
+ResNet-18 的 `program.bin`、`ddr_image.bin` 和 `golden.bin` 在 Windows x64、Linux x64 和 Linux ARM64 上生成的 SHA-256 均一致。
 
 | 模型 | 模式 | 249.998 MHz 实板 Mismatches | HW (ms) | Wall (ms) | FPS | Cycles |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
-| VFE-S (`cls,box,dir`) | SERIAL | **0** | 40.754 | 45.196 | 22.13 | 10,188,473 |
-| VFE-S (`cls,box,dir`) | OVERLAP | **0** | 31.855 | 36.307 | 27.54 | 7,963,441 |
-| LeNet (`cnn2x_lenet_bench`) | SERIAL | **0** | 0.117 | 0.573 | 1745.84 | 29,354 |
-| LeNet (`cnn2x_lenet_bench`) | OVERLAP | **0** | 0.113 | 0.579 | 1726.01 | 28,346 |
-
-*VFE-M 说明：* 本地未提供真实 `vfe_m.onnx`，真实模型实测以 `vfe_s.onnx` 替代；宽通道多 chunk VFE-M 编译已通过合成模型完成功能校验。

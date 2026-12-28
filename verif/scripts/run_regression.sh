@@ -32,6 +32,9 @@ MICRO_BUNDLES=(
     micro_lut_reload
     micro_add_post_lut
     micro_lut_prefetch
+    micro_compact
+    micro_compact_overflow
+    micro_compact_empty
 )
 
 for b in "${MICRO_BUNDLES[@]}"; do
@@ -52,6 +55,7 @@ for b in "${MICRO_BUNDLES[@]}"; do
         "NUM_INS=${NUM_INS}" \
         "OUT_OFF=${OUT_OFF}" \
         "OUT_LEN=${OUT_LEN}" \
+        "COMPACT_STATUS=${COMPACT_STATUS:-0}" \
         "GOLDEN_OFF=${OUT_OFF}" \
         "OVERLAP=1" \
         "STRESS=1"
@@ -65,12 +69,13 @@ for b in "${MICRO_BUNDLES[@]}"; do
         "NUM_INS=${NUM_INS}" \
         "OUT_OFF=${OUT_OFF}" \
         "OUT_LEN=${OUT_LEN}" \
+        "COMPACT_STATUS=${COMPACT_STATUS:-0}" \
         "GOLDEN_OFF=${OUT_OFF}" \
         "OVERLAP=0" \
         "STRESS=0"
 done
 
-# 4. Optional compiled real ONNX bundle (e.g., LeNet from anf-cc --verify)
+# 4. Optional compiled real ONNX bundle (e.g., ResNet-18 from anf-cc --verify)
 if [[ -n "${MODEL_DIR}" && -f "${MODEL_DIR}/meta.env" ]]; then
     # shellcheck disable=SC1090
     source "${MODEL_DIR}/meta.env"

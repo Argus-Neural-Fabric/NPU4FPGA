@@ -291,3 +291,117 @@ func TestHeroVersionsAndCompatTab(t *testing.T) {
 		t.Fatalf("expected [WARN*] when ignoreCompat enabled, got:\n%s", tabWarn)
 	}
 }
+
+func TestDetectionParamsFollowPipeline(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := testSchema()
+	target := &schema.Targets[0]
+	target.Params[1].Choices = append(target.Params[1].Choices, coreclient.ParamChoice{Value: "classification", LabelKey: "choice.pipeline.classification"})
+	target.Params = append(target.Params,
+		coreclient.ParamSchema{ID: "compact_heads", Type: "bool", GroupKey: "group.detection", LabelKey: "param.compact.label", Default: false},
+		coreclient.ParamSchema{ID: "nms_threshold", Type: "number", GroupKey: "group.detection", LabelKey: "param.nms_threshold.label", Default: 0.1},
+		coreclient.ParamSchema{ID: "opt_concat_fuse", Type: "bool", GroupKey: "group.detection", Default: true},
+		coreclient.ParamSchema{ID: "verify", Type: "bool", Default: true})
+	m := NewModel(nil, schema, loc, "model.onnx", "")
+	m.activeTab = tabParams
+	update := func(msg tea.Msg) {
+		next, _ := m.Update(msg)
+		m = next.(Model)
+	}
+	inspect := func(mode string) {
+		update(inspectDoneMsg{path: "model.onnx", info: map[string]any{"suggested_pipeline": mode}})
+	}
+	checkHidden := func() {
+		t.Helper()
+		if m.listLenForTab() != 3 || strings.Contains(m.renderParamsTab(90), "检测头筛选") {
+			t.Fatal("unexpected detection controls", m.renderParamsTab(90))
+		}
+		submitted := m.compileParams()
+		for _, id := range []string{"compact_heads", "nms_threshold", "opt_concat_fuse"} {
+			if _, ok := submitted[id]; ok {
+				t.Fatal("hidden setting submitted", id)
+			}
+		}
+	}
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	checkHidden()
+	inspect("detection")
+	if m.listLenForTab() != 5 || !strings.Contains(m.renderParamsTab(90), "检测头筛选") {
+		t.Fatal(m.renderParamsTab(90))
+	}
+	m.cursor = 2
+	update(enter)
+	if m.listLenForTab() != 6 || m.compileParams()["nms_threshold"] != 0.1 {
+		t.Fatal(m.compileParams())
+	}
+	update(tea.KeyMsg{Type: tea.KeyDown})
+	for _, value := range []string{"0", "1", "-1", "NaN", "bad", "0.35"} {
+		update(enter)
+		update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(value)})
+		update(enter)
+		if value != "0.35" && (m.lastErr == "" || m.params["nms_threshold"] != 0.1) {
+			t.Fatalf("invalid confidence %q was accepted", value)
+		}
+	}
+	if m.compileParams()["nms_threshold"] != 0.35 || m.lastErr != "" {
+		t.Fatal(m.compileParams())
+	}
+	m.cursor = 1
+	update(enter) // auto -> detection
+	inspect("classification")
+	if m.compileParams()["nms_threshold"] != 0.35 {
+		t.Fatal("automatic result overrode manual mode")
+	}
+	update(enter) // detection -> classification
+	checkHidden()
+	update(enter) // classification -> auto
+	checkHidden()
+	m.cursor = 2
+	update(enter)
+	if m.compileParams()["verify"] != false {
+		t.Fatal("wrong cursor mapping after filtering")
+	}
+	inspect("detection")
+	if m.compileParams()["nms_threshold"] != 0.35 {
+		t.Fatal("lost detection setting")
+	}
+	m.cursor = 2
+	update(enter)
+	if _, ok := m.compileParams()["nms_threshold"]; ok {
+		t.Fatal("threshold active with filter off")
+	}
+}
+
+func TestContractBadgeAfterCompilation(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	m := NewModel(nil, testSchema(), loc, "", out)
+	m.activeTab = tabCompat
+	if view := m.View(); !strings.Contains(view, "○ 待验证") || !strings.Contains(view, "[待验证]") || strings.Contains(view, "[FAIL]") {
+		t.Fatal(view)
+	}
+	manifest := []byte(`{"layout":"nhwc16","isa":"ANF-ISA-v1","bundle_schema":1,"min_hw_version":"1.0"}`)
+	if err := os.WriteFile(filepath.Join(out, "manifest.json"), manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := m.Update(compileDoneMsg{})
+	m = next.(Model)
+	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "版本兼容") {
+		t.Fatal(badge)
+	}
+	m.activeTab, m.cursor, m.editBuf = tabCompat, 0, ""
+	m.commitEdit()
+	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "待验证") {
+		t.Fatal(badge)
+	}
+	m.loc.CycleLocale()
+	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "Pending") {
+		t.Fatal(badge)
+	}
+}

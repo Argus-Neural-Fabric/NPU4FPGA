@@ -5,7 +5,6 @@ import shutil
 import sys
 import time
 
-import cv2
 import numpy as np
 
 RUNTIME_DIR = Path(__file__).resolve().parent
@@ -40,6 +39,7 @@ def box_color_bgr(idx: int) -> tuple[int, int, int]:
 
 
 def letterbox(img: np.ndarray, size: int = 640):
+    import cv2
     h, w = img.shape[:2]
     r = min(size / h, size / w)
     nh, nw = int(round(h * r)), int(round(w * r))
@@ -139,6 +139,7 @@ def decode_yolov5(
 
 
 def draw_detections(img: np.ndarray, boxes: np.ndarray, scores: np.ndarray, cls_ids: np.ndarray) -> np.ndarray:
+    import cv2
     vis = img.copy()
     for i, ((x1, y1, x2, y2), sc, cid) in enumerate(zip(boxes, scores, cls_ids)):
         col = box_color_bgr(i)
@@ -161,6 +162,7 @@ def render_truecolor_detection(img_bgr: np.ndarray, boxes: np.ndarray, width: in
     px_h = max(4, int(round(cols * (h / float(w)))))
     if px_h % 2 == 1:
         px_h += 1
+    import cv2
     small = cv2.resize(img_bgr, (cols, px_h), interpolation=cv2.INTER_AREA)
 
     sx = cols / float(w)
@@ -184,12 +186,13 @@ def render_truecolor_detection(img_bgr: np.ndarray, boxes: np.ndarray, width: in
 
 
 def main():
+    import cv2
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, default=ROOT / "images/crowd.jpg")
     parser.add_argument("--model", type=Path, default=ROOT / "models/yolov5s_crowdhuman_best")
     parser.add_argument("--out", type=Path, default=ROOT / "images/detection_out.jpg")
     parser.add_argument("--bit", type=str, default=None, help="Optional bitstream path")
-    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold")
+    parser.add_argument("--conf", type=float, help="Override bundle confidence (dense default 0.35)")
     parser.add_argument("--iou", type=float, default=0.45, help="NMS IoU threshold")
     parser.add_argument("--iters", type=int, default=20, help="Benchmark iterations")
     parser.add_argument("--no-save", action="store_true", help="Do not save annotated output image")
@@ -200,6 +203,8 @@ def main():
     parser.add_argument("--preview-width", type=int, default=0,
                         help="Terminal preview width in columns (0 = auto)")
     args = parser.parse_args()
+    if args.conf is not None and not 0 < args.conf < 1:
+        parser.error("--conf must be between 0 and 1")
     if args.iters < 1:
         parser.error("--iters must be positive")
 
@@ -212,7 +217,19 @@ def main():
     bundle = args.model.resolve()
     with ANFGraphRunner(str(bit)) as runner:
         runner.load_bundle(str(bundle))
+        decoder = None
+        if "compact" in runner.manifest:
+            from compact import CompactDecoder
+            decoder = CompactDecoder(runner.manifest, {
+                k: {"stride": stride, "anchors": a}
+                for k, stride, a in zip(HEAD_NAMES, STRIDES, ANCHORS)})
         raw_out, _ = runner.infer(x, dequantize=False, raw_nhwc16=False)
+        if decoder is not None:
+            raw_out = raw_out.copy()
+            if args.conf is not None:
+                runner.set_compact_thresholds(args.conf)
+        if args.conf is None:
+            args.conf = runner.manifest.get("compact", {}).get("confidence", 0.35)
         hw_ms = []
         t0 = time.perf_counter()
         deq_out = None
@@ -220,9 +237,20 @@ def main():
             deq_out, perf = runner.infer(x, dequantize=True, raw_nhwc16=False)
             hw_ms.append(perf["hw_us"] / 1000.0)
         wall_ms = (time.perf_counter() - t0) * 1000.0 / args.iters
+        if decoder is not None:
+            deq_out = deq_out.copy()  # detach before closing the CMA allocation
 
     t_post0 = time.perf_counter()
-    boxes, scores, cls_ids = decode_yolov5(deq_out, img.shape[:2], ratio, pad, args.conf, args.iou)
+    if decoder is None:
+        boxes, scores, cls_ids = decode_yolov5(deq_out, img.shape[:2], ratio, pad, args.conf, args.iou)
+    else:
+        det = decoder(deq_out, args.conf, args.iou)
+        half = det[:, 3:5] * .5
+        boxes = np.concatenate((det[:, :2] - half, det[:, :2] + half), axis=1)
+        for axis in (0, 1):
+            boxes[:, axis::2] = np.clip((boxes[:, axis::2] - pad[axis]) / ratio,
+                                        0., img.shape[1-axis] - 1.)
+        scores, cls_ids = det[:, 7], det[:, 8].astype(np.int64)
     post_ms = (time.perf_counter() - t_post0) * 1000.0
 
     if args.preview:
@@ -249,6 +277,10 @@ def main():
     ref_in = bundle / "input_nchw.npy"
     ref_heads = bundle / "golden_heads.npz"
     if ref_in.is_file() and ref_heads.is_file() and np.array_equal(x, np.load(ref_in)):
+        if decoder is not None:
+            np.testing.assert_array_equal(raw_out, np.fromfile(bundle / "golden.bin", np.uint8))
+            print("Calibration image: compact output matches compiler golden.")
+            return
         with np.load(ref_heads) as g:
             for k in HEAD_NAMES:
                 np.testing.assert_array_equal(raw_out[k], g[k])

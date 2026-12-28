@@ -600,7 +600,7 @@ const FinalizedSchedule& ProgramBuilder::finalize_in_memory(int axi_latency_cycl
     for (const auto& d : decoded) {
         uint8_t q = d.q_class();
         if (q == isa::LD || q == isa::ST) {
-            ddr_total += isa::dma_size(d);
+            ddr_total += isa::dma_byte_bound(d);
         }
     }
 

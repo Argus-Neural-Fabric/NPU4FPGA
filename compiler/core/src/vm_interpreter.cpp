@@ -1,5 +1,6 @@
 #include "anf/vm_interpreter.hpp"
 #include "anf/anf_isa.hpp"
+#include "anf/compact.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/npy_npz.hpp"
 
@@ -42,6 +43,9 @@ public:
           act(2ULL * 8192ULL * 4ULL * 16ULL, static_cast<int8_t>(-91)),
           wgt(524288ULL, 0) {}
 
+    uint64_t compact_bytes = 0;
+    bool compact_overflow = false;
+
     void execute(const std::vector<isa::DecodedCmd>& cmds) {
         for (size_t pc = 0; pc < cmds.size(); ++pc) {
             const auto& d = cmds[pc];
@@ -63,6 +67,30 @@ private:
     }
 
     void exec_dma(const isa::DecodedCmd& d) {
+        if (d.q_class() == isa::ST && d.sub_op() == isa::ST_COMPACT) {
+            if (d.get("op_flags") & isa::COMPACT_RESET) {
+                compact_bytes = 0;
+                compact_overflow = false;
+            }
+            const auto cb = d.get("cb"), w = d.get("w");
+            int8_t pixel[256];
+            for (unsigned y=0; y<d.get("count"); ++y) {
+                for (unsigned x=0; x<w; ++x) {
+                    const auto word = d.get("sram_addr")/64 + (y*((w+3)/4) + x/4)*cb;
+                    for (unsigned b=0; b<cb; ++b)
+                        std::copy_n(&act_at(d.get("space")/2, word+b, x%4, 0), 16, pixel+16*b);
+                    compact::pack(d, y+d.get("y0"), x, pixel, [&](const int8_t* record, unsigned bytes) {
+                        if (compact_bytes+bytes > d.get("xfer_bytes")) {
+                            compact_overflow = true;
+                            return;
+                        }
+                        std::copy_n(record, bytes, ddr.data()+d.get("ddr_offset")+compact_bytes);
+                        compact_bytes += bytes;
+                    });
+                }
+            }
+            return;
+        }
         uint64_t size = d.get("xfer_bytes");
         if (size == 0) return;
         uint64_t local = d.get("sram_addr");
@@ -393,7 +421,7 @@ JsonValue verify_bundle_vm(const std::string& bundle_dir) {
 
     std::vector<int8_t> expected;
     auto p16_path = fs::path(bundle_dir) / "golden_p16.npy";
-    if (fs::exists(p16_path)) {
+    if (!manifest.contains("compact") && fs::exists(p16_path)) {
         auto arr = read_npy(p16_path.string());
         expected.resize(arr.data.size());
         std::memcpy(expected.data(), arr.data.data(), arr.data.size());
@@ -410,6 +438,13 @@ JsonValue verify_bundle_vm(const std::string& bundle_dir) {
         uint64_t start = static_cast<uint64_t>(o.at("ddr_offset").as_int());
         size_t sz = 1;
         for (const auto& dim : o.at("storage_shape").as_array()) sz *= static_cast<size_t>(dim.as_int());
+        if (manifest.contains("compact")) {
+            if (vm.compact_overflow || vm.compact_bytes > sz || vm.compact_bytes != expected.size())
+                throw CompilerError("ANF_E_VERIFY_SIZE", "Compact output overflow or incorrect length");
+            sz = vm.compact_bytes;
+        }
+        if (start > ddr.size() || sz > ddr.size()-start || base+sz > expected.size())
+            throw CompilerError("ANF_E_VERIFY_SIZE", "Invalid output or golden range");
         size_t bad = 0;
         for (size_t i = 0; i < sz; ++i) {
             if (ddr[start + i] != expected[base + i]) ++bad;

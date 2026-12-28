@@ -78,7 +78,7 @@ JsonValue analyze_bundle(const std::string& bundle_dir,
         op_counts[isa::sub_op_name(q, op, flags)]++;
 
         if (q == isa::LD || q == isa::ST) {
-            uint64_t sz = isa::dma_size(d);
+            uint64_t sz = isa::dma_byte_bound(d);
             uint64_t space = d.get("space");
             if (q == isa::LD) {
                 if (space == 1) {
@@ -207,6 +207,10 @@ JsonValue analyze_bundle(const std::string& bundle_dir,
     ddr.set("lut_rd_bytes", lut_rd_bytes);
     ddr.set("lut_rd_bytes_known", lut_rd_known);
     ddr.set("act_rd_bytes", act_rd_bytes);
+    if (manifest.contains("compact")) {
+        ddr.set("write_estimate", "all_candidates_upper_bound");
+        ddr.set("compact_sample_bytes", manifest.at("golden_size"));
+    }
     ddr.set("act_wr_bytes", act_wr_bytes);
     ddr.set("total_rd_bytes", total_rd);
     ddr.set("total_wr_bytes", total_wr);

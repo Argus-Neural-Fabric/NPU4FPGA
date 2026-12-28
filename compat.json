@@ -31,7 +31,8 @@
     "DYN_LUT_8PAGE": 2,
     "DUAL_HP": 3,
     "MMCM_CLK": 4,
-    "TIMING_300MHZ_ARCH": 5
+    "TIMING_300MHZ_ARCH": 5,
+    "ST_COMPACT": 6
   },
   "components": {
     "rtl_hw": {
