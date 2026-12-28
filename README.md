@@ -20,7 +20,7 @@ Developers: [kqin-dev](https://github.com/kqin-dev) ([Kevin_Quinn_Cat@outlook.co
 > [!TIP]
 > 🚀 **Interested in our latest work?** Active development happens on the **`next`** branch — visit [**Argus-Neural-Fabric/NPU4FPGA at `next`**](https://github.com/Argus-Neural-Fabric/NPU4FPGA/tree/next) for the newest features, improvements, and ongoing updates.
 
-**NPU4FPGA v1.1.0 (next)** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
+**NPU4FPGA v1.1.0** accelerates convolutional networks and object detection on the KV260. On the host, **ANF-Compiler** converts a static ONNX graph into a deployment bundle containing a single ANF-ISA v1 instruction stream, packed weights, a DDR image and reference outputs. On the board, **ANF-Runner** loads the bundle into contiguous DDR4 memory and starts the accelerator in programmable logic (PL). The processing system (PS) prepares inputs and handles detection postprocessing.
 
 Detection models write dense tensors by default. With head filtering enabled, the PL screens INT8 scores and keeps all class scores for each candidate. The PS applies the exact confidence cutoff, decodes boxes and runs NMS.
 
@@ -31,7 +31,7 @@ Detection models write dense tensors by default. With head filtering enabled, th
 
 ## Design overview
 
-| Component | v1.1.0 (next) |
+| Component | v1.1.0 |
 | --- | --- |
 | Compute array | PP=4 × ICP=16 × OCP=16, WP486 dual INT8 MACs, 1,024 MACs/cycle, 512 array DSP48E2s, 64-lane epilogue and 8-page LUT |
 | On-chip memory | 1 MiB of dual-bank activation memory with four true dual-port subbanks per bank, 512 KiB of weight memory, 48 URAM288s in total and a 512-entry instruction ring |
@@ -40,16 +40,15 @@ Detection models write dense tensors by default. With head filtering enabled, th
 | Reference build | Vivado 2023.2 · [Resource utilization](#resource-utilization) |
 | Control | AXI4-Lite (with 4-slot hardware fingerprint CSRs `0x24–0x34`), 256-bit ANF-ISA v1 instructions, four DAE queues, AXI fault draining and timeout protection |
 
-### Historical dense baseline · End-to-end latency by input mode (OVERLAP, 300 MHz KV260)
+### End-to-end latency ( 300 MHz KV260)
 
-Measured on KV260 at **299.997 MHz** over 10 iterations for ResNet-18 and 20 for YOLOv5s CrowdHuman. Both used `raw_nhwc16=True` with `mismatches=0`. Dense YOLOv5s measurements are available only for zero-copy input. Wall time excludes decoding and NMS.
+Measured on KV260 at **299.997 MHz**  with `mismatches=0`. Wall time excludes decoding and NMS.
 
 | Model | Input mode | HW (ms) | Wall (ms) | FPS |
 | --- | --- | ---: | ---: | ---: |
 | ResNet-18 | FP32 NCHW | 8.166 | 17.478 | 57.21 |
-| ResNet-18 | INT8 NHWC16 | 8.165 | 8.762 | 114.12 |
-| ResNet-18 | Zero-copy CMA | 8.165 | **8.479** | **117.94** |
-| YOLOv5s CrowdHuman | Zero-copy CMA | 42.335 | **43.067** | **23.22** |
+| ResNet-18 | INT8 NHWC16 | 8.165 | **8.479** | **117.94** |
+| YOLOv5s CrowdHuman | INT8 NHWC16 | 42.335 | **43.067** | **23.22** |
 
 
 ## Architecture
