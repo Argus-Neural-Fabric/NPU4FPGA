@@ -155,6 +155,7 @@ if { $use_mmcm } {
             CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $dsp_freq_mhz \
             CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
             CONFIG.CLKOUT1_DRIVES {No_buffer} \
+            CONFIG.JITTER_SEL {Min_O_Jitter} \
             CONFIG.USE_RESET {false} \
             CONFIG.USE_LOCKED {true} \
         ]
@@ -200,6 +201,7 @@ if { $use_mmcm } {
             CONFIG.PRIM_IN_FREQ $pl0_mhz \
             CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $freq_mhz \
             CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
+            CONFIG.JITTER_SEL {Min_O_Jitter} \
             CONFIG.USE_RESET {false} \
             CONFIG.USE_LOCKED {true} \
         ]
