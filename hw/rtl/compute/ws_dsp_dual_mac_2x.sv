@@ -62,33 +62,48 @@ module ws_dsp_dual_mac_col_2x #(
     output logic signed [31:0]         p1_b_out
 );
     // =========================================================================
-    // Local Phase Recovery (per-segment toggle + per-row/tail phase FFs -> fo<=8)
+    // Local Phase Recovery (per-segment toggle + per-row/tail scalar phase FFs)
     //   phase_* == 0 during first half of 1x clk cycle (2k, 2k+1)
     //   phase_* == 1 during second half of 1x clk cycle (2k+1, 2k+2)
+    //   Scalar registers inside generate loops with (* dont_touch *) prevent
+    //   Vivado synthesis from merging all 16 rows back into 1 high-fanout flop.
     // =========================================================================
-    (* equivalent_register_removal = "no" *) logic tog_1x_seg    [0:NUM_SEGS-1];
-    (* equivalent_register_removal = "no" *) logic tog_2x_d1     [0:NUM_SEGS-1];
-    (* equivalent_register_removal = "no" *) logic tog_2x_d2     [0:NUM_SEGS-1];
-    (* equivalent_register_removal = "no", max_fanout = 16 *) logic phase_row    [0:ROWS-1];
-    (* equivalent_register_removal = "no", max_fanout = 16 *) logic phase_tail_a [0:NUM_SEGS-1];
-    (* equivalent_register_removal = "no", max_fanout = 16 *) logic phase_tail_b [0:NUM_SEGS-1];
+    logic phase_row    [0:ROWS-1];
+    logic phase_tail_a [0:NUM_SEGS-1];
+    logic phase_tail_b [0:NUM_SEGS-1];
 
-    always_ff @(posedge clk) begin
-        for (int s = 0; s < NUM_SEGS; s++)
-            tog_1x_seg[s] <= clk1x_tog;
-    end
+    genvar gs, gk;
+    generate
+        for (gs = 0; gs < NUM_SEGS; gs++) begin : g_ph_seg
+            (* dont_touch = "yes" *) logic tog_1x_s;
+            (* dont_touch = "yes" *) logic tog_2x_d1_s;
+            (* dont_touch = "yes" *) logic tog_2x_d2_s;
+            (* dont_touch = "yes" *) logic ph_tail_a_s;
+            (* dont_touch = "yes" *) logic ph_tail_b_s;
 
-    always_ff @(posedge clk_2x) begin
-        for (int s = 0; s < NUM_SEGS; s++) begin
-            tog_2x_d1[s]    <= tog_1x_seg[s];
-            tog_2x_d2[s]    <= tog_2x_d1[s];
-            phase_tail_a[s] <= (tog_2x_d1[s] == tog_2x_d2[s]);
-            phase_tail_b[s] <= (tog_2x_d1[s] == tog_2x_d2[s]);
-            for (int k = 0; k < SEG_ROWS; k++) begin
-                phase_row[s * SEG_ROWS + k] <= (tog_2x_d1[s] == tog_2x_d2[s]);
+            always_ff @(posedge clk) begin
+                tog_1x_s <= clk1x_tog;
+            end
+
+            always_ff @(posedge clk_2x) begin
+                tog_2x_d1_s <= tog_1x_s;
+                tog_2x_d2_s <= tog_2x_d1_s;
+                ph_tail_a_s <= (tog_2x_d1_s == tog_2x_d2_s);
+                ph_tail_b_s <= (tog_2x_d1_s == tog_2x_d2_s);
+            end
+
+            assign phase_tail_a[gs] = ph_tail_a_s;
+            assign phase_tail_b[gs] = ph_tail_b_s;
+
+            for (gk = 0; gk < SEG_ROWS; gk++) begin : g_ph_row
+                (* dont_touch = "yes" *) logic ph_r;
+                always_ff @(posedge clk_2x) begin
+                    ph_r <= (tog_2x_d1_s == tog_2x_d2_s);
+                end
+                assign phase_row[gs * SEG_ROWS + gk] = ph_r;
             end
         end
-    end
+    endgenerate
 
     // =========================================================================
     // 1x Domain: Double-Buffered Dual-Phase INT8 Weights + Systolic East Regs
@@ -114,13 +129,49 @@ module ws_dsp_dual_mac_col_2x #(
     logic signed [19:0] p0_merge_a, p1_merge_a;
     logic signed [19:0] p0_merge_b, p1_merge_b;
 
-    // 2x Domain: Local capture FFs, odd-row half-cycle align FFs, DSP48E2 cascade
-    (* keep = "true" *) logic signed [7:0] a0_2x     [0:ROWS-1];
-    (* keep = "true" *) logic signed [7:0] a1_2x     [0:ROWS-1];
-    (* keep = "true" *) logic signed [7:0] w_2x      [0:ROWS-1];
-    (* keep = "true" *) logic signed [7:0] a0_2x_odd [0:ROWS-1];
-    (* keep = "true" *) logic signed [7:0] a1_2x_odd [0:ROWS-1];
-    (* keep = "true" *) logic signed [7:0] w_2x_odd  [0:ROWS-1];
+    // 2x Domain: Scalar capture FFs per row with (* dont_touch *) so Vivado
+    // NEVER absorbs a0_2x/a1_2x into DSP48E2 A1/A2 across the 1x->2x boundary!
+    logic signed [7:0] a0_2x     [0:ROWS-1];
+    logic signed [7:0] a1_2x     [0:ROWS-1];
+    logic signed [7:0] w_2x      [0:ROWS-1];
+    logic signed [7:0] a0_2x_odd [0:ROWS-1];
+    logic signed [7:0] a1_2x_odd [0:ROWS-1];
+    logic signed [7:0] w_2x_odd  [0:ROWS-1];
+
+    genvar gr;
+    generate
+        for (gr = 0; gr < ROWS; gr++) begin : g_cap2x
+            (* dont_touch = "yes" *) logic signed [7:0] a0_cap_r;
+            (* dont_touch = "yes" *) logic signed [7:0] a1_cap_r;
+            (* dont_touch = "yes" *) logic signed [7:0] w_cap_r;
+            always_ff @(posedge clk_2x) begin
+                a0_cap_r <= a0_out[gr];
+                a1_cap_r <= a1_out[gr];
+                w_cap_r  <= phase_row[gr] ? selected_w_b[gr] : selected_w_a[gr];
+            end
+            assign a0_2x[gr] = a0_cap_r;
+            assign a1_2x[gr] = a1_cap_r;
+            assign w_2x[gr]  = w_cap_r;
+
+            if (((gr % SEG_ROWS) & 1) != 0) begin : g_odd
+                (* dont_touch = "yes" *) logic signed [7:0] a0_odd_r;
+                (* dont_touch = "yes" *) logic signed [7:0] a1_odd_r;
+                (* dont_touch = "yes" *) logic signed [7:0] w_odd_r;
+                always_ff @(posedge clk_2x) begin
+                    a0_odd_r <= a0_cap_r;
+                    a1_odd_r <= a1_cap_r;
+                    w_odd_r  <= w_cap_r;
+                end
+                assign a0_2x_odd[gr] = a0_odd_r;
+                assign a1_2x_odd[gr] = a1_odd_r;
+                assign w_2x_odd[gr]  = w_odd_r;
+            end else begin : g_even
+                assign a0_2x_odd[gr] = 8'sd0;
+                assign a1_2x_odd[gr] = 8'sd0;
+                assign w_2x_odd[gr]  = 8'sd0;
+            end
+        end
+    endgenerate
 
     // DSP48E2 internal pipeline registers (pure DSP48E2 inference, no reset)
     (* use_dsp = "yes" *) logic signed [26:0] a_r1   [0:ROWS-1];
@@ -215,22 +266,14 @@ module ws_dsp_dual_mac_col_2x #(
     end
 
     // -------------------------------------------------------------------------
-    // 2x Sequential Block: Local Capture + Odd-Row Align + 2x8 DSP48E2 Cascade
+    // 2x Sequential Block: 2x8 DSP48E2 Hard Cascade + Tail Capture
     // -------------------------------------------------------------------------
     always_ff @(posedge clk_2x) begin
         for (int s = 0; s < NUM_SEGS; s++) begin
             for (int k = 0; k < SEG_ROWS; k++) begin
                 automatic int r = s * SEG_ROWS + k;
-                // Capture 1x operands & phase-muxed weight into local 2x fabric FFs
-                a0_2x[r] <= a0_out[r];
-                a1_2x[r] <= a1_out[r];
-                w_2x[r]  <= phase_row[r] ? selected_w_b[r] : selected_w_a[r];
 
                 if ((k & 1) != 0) begin
-                    a0_2x_odd[r] <= a0_2x[r];
-                    a1_2x_odd[r] <= a1_2x[r];
-                    w_2x_odd[r]  <= w_2x[r];
-
                     a_r1[r] <= {{19{a0_2x_odd[r][7]}}, a0_2x_odd[r]};
                     d_r1[r] <= {a1_2x_odd[r][7], a1_2x_odd[r], 18'd0};
                     b_r1[r] <= {{10{w_2x_odd[r][7]}}, w_2x_odd[r]};

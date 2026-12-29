@@ -245,12 +245,10 @@ set_property top anf_kv260_bd_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 
 if { $enable_2x } {
-    # Match 1x and 2x clock tree roots/delays via CLOCK_DELAY_GROUP for low inter-clock skew
+    # Match 1x and 2x clock tree roots/delays via CLOCK_DELAY_GROUP (pure XDC, no Tcl if!)
     set cdg_xdc [file join $proj_dir "npu_2x_clocks.xdc"]
     set xfh [open $cdg_xdc w]
-    puts $xfh {set c1_nets [get_nets -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out1}]]}
-    puts $xfh {set c2_nets [get_nets -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out2}]]}
-    puts $xfh {if {[llength $c1_nets] > 0 && [llength $c2_nets] > 0} { set_property CLOCK_DELAY_GROUP npu_2x_clk_grp [concat $c1_nets $c2_nets] }}
+    puts $xfh {set_property CLOCK_DELAY_GROUP npu_2x_clk_grp [get_nets -of_objects [get_pins -hierarchical -filter {NAME =~ *clk_wiz_0/inst/clkout1_buf/O || NAME =~ *clk_wiz_0/inst/clkout2_buf/O}]]}
     close $xfh
     add_files -fileset constrs_1 -norecurse $cdg_xdc
 }
