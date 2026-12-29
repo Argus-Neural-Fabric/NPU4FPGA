@@ -49,10 +49,15 @@ if [[ "${SKIP_COMPILE:-0}" != "1" ]]; then
         "${RTL_DIR}/mem/uram_act_4subbank.sv"
         "${RTL_DIR}/mem/uram_dp_256b_be.sv"
         "${RTL_DIR}/compute/ws_conv_engine.sv"
+        "${RTL_DIR}/compute/ws_conv_engine_2x.sv"
         "${RTL_DIR}/compute/ws_dsp_dual_mac.sv"
+        "${RTL_DIR}/compute/ws_dsp_dual_mac_2x.sv"
         "${RTL_DIR}/postproc/ws_epilogue_64lane.sv"
+        "${RTL_DIR}/postproc/ws_epilogue_64lane_2x.sv"
         "${RTL_DIR}/compute/ws_systolic_pp2_16x16.sv"
+        "${RTL_DIR}/compute/ws_systolic_pp2_16x16_2x.sv"
         "${RTL_DIR}/compute/ws_systolic_pp4_16x16.sv"
+        "${RTL_DIR}/compute/ws_systolic_pp4_16x16_2x.sv"
     )
 
     # Include any additional RTL packages/interfaces if present
@@ -63,7 +68,13 @@ if [[ "${SKIP_COMPILE:-0}" != "1" ]]; then
         fi
     done
 
+    XVLOG_DEFINES=()
+    if [[ "${ENABLE_2X:-0}" != "0" ]]; then
+        XVLOG_DEFINES+=(-d "ANF_ENABLE_2X=1")
+    fi
+
     xvlog -sv -L uvm -L xpm \
+        "${XVLOG_DEFINES[@]}" \
         -i "${VERIF_DIR}/uvm" \
         "${RTL_DIR}/pkg/anf_isa_pkg.sv" \
         "${EXTRA_RTL_PKGS[@]}" \

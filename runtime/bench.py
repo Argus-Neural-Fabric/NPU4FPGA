@@ -1,5 +1,6 @@
 """KV260 v1.0 universal on-board golden comparison (logical NCHW + NHWC16 padding) & latency."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import numpy as np
@@ -35,6 +36,8 @@ def test_model(
     input_mode: str = "int8_nhwc16",
     raw_nhwc16: bool = True,
     cacheable: bool = False,
+    warmup: int = 1,
+    csv_rows: list | None = None,
 ):
     runner.load_bundle(str(folder), cacheable=cacheable)
     compact = "compact" in runner.manifest
@@ -74,8 +77,9 @@ def test_model(
     for overlap in (False, True):
         mode = "OVERLAP" if overlap else "SERIAL"
         times = []
+        hw_ms_list = []
         last_perf = None
-        for i in range(iterations + 1):
+        for i in range(iterations + warmup):
             output, perf = runner.infer(
                 input_data=sample, overlap=overlap,
                 clear_output=(i == 0), timeout_s=15.0,
@@ -85,6 +89,7 @@ def test_model(
                 output = {"output": output.reshape(-1)}
             if set(output.keys()) != set(expected.keys()):
                 raise RuntimeError(f"Unexpected outputs {list(output)} vs {list(expected)}")
+            mismatches = 0
             for name, ref in expected.items():
                 actual = output[name]
                 if raw_nhwc16 and actual.ndim == 4 and ref.ndim == 4:
@@ -92,6 +97,7 @@ def test_model(
                 if actual.shape != ref.shape:
                     raise RuntimeError(f"{name} shape {actual.shape} != {ref.shape}")
                 errors = int(np.count_nonzero(actual != ref))
+                mismatches += errors
                 if errors:
                     raise RuntimeError(f"{folder.name} {mode} run={i} {name} mismatches={errors}")
             if i == 0 and check_padding:
@@ -99,11 +105,47 @@ def test_model(
                 pad_err = int(np.count_nonzero(raw_span != gold_raw))
                 if pad_err:
                     raise RuntimeError(f"{folder.name} {mode} NHWC16 raw/padding mismatches={pad_err}")
-            if i:
+            if i >= warmup:
                 times.append((perf["hw_us"], perf["wall_us"], perf["input_us"],
                               perf["execute_us"], perf["output_us"]))
+                hw_ms_val = perf["hw_us"] / 1000.0
+                hw_ms_list.append(hw_ms_val)
+                if csv_rows is not None:
+                    csv_rows.append({
+                        "model": folder.name,
+                        "mode": mode,
+                        "iter": i - warmup,
+                        "freq_mhz": round(runner.freq_mhz, 4),
+                        "enable_2x": int("DUAL_CLK_2X" in runner.hw_capabilities),
+                        "hw_ms": round(hw_ms_val, 6),
+                        "wall_ms": round(perf["wall_us"] / 1000.0, 6),
+                        "input_ms": round(perf["input_us"] / 1000.0, 6),
+                        "execute_ms": round(perf["execute_us"] / 1000.0, 6),
+                        "output_ms": round(perf["output_us"] / 1000.0, 6),
+                        "mismatches": mismatches,
+                        "total": perf["total"],
+                        "compute": perf["compute"],
+                        "gemm": perf["gemm"],
+                        "ew": perf["ew"],
+                        "dma": perf["dma"],
+                        "overlap": perf["overlap"],
+                        "tri_overlap": perf.get("tri_overlap", 0),
+                        "dma_exposed": perf["dma_exposed"],
+                        "idle_gap": perf["idle_gap"],
+                        "stall_conv": perf.get("stall_conv", 0),
+                        "dma_rd_beats": perf["dma_rd_beats"],
+                        "dma_wr_beats": perf["dma_wr_beats"],
+                        "ifetch_beats": perf["ifetch_beats"],
+                        "conv_dual_issue": perf.get("conv_dual_issue", 0),
+                        "conv_single_issue": perf.get("conv_single_issue", 0),
+                        "conv_wgt_wait": perf.get("conv_wgt_wait", 0),
+                        "conv_drain_cyc": perf.get("conv_drain_cyc", 0),
+                    })
             last_perf = perf
         hw, wall, pack, execute, unpack = np.mean(times, axis=0) / 1000.0
+        hw_p50 = float(np.percentile(hw_ms_list, 50))
+        hw_p95 = float(np.percentile(hw_ms_list, 95))
+        hw_max = float(np.max(hw_ms_list))
         if "candidate_bytes" in last_perf:
             print(f"  Compact output={last_perf['candidate_bytes']} bytes")
         rd_mb = last_perf.get("dma_rd_beats", 0) * 16 / (1024 * 1024)
@@ -111,13 +153,15 @@ def test_model(
         bw_gbs = ((rd_mb + wr_mb) / 1024.0) / (hw / 1000.0) if hw > 0 else 0.0
         print(
             f"{folder.name} {mode} {','.join(expected)} mismatches=0 "
-            f"HW={hw:.3f} ms Wall={wall:.3f} ms FPS={1000.0/wall:.2f}",
+            f"HW={hw:.3f} ms (P50={hw_p50:.3f} P95={hw_p95:.3f} Max={hw_max:.3f}, N={len(hw_ms_list)}) "
+            f"Wall={wall:.3f} ms FPS={1000.0/wall:.2f}",
             flush=True,
         )
         print(
-            f"  Cycles={last_perf['total']} gemm={last_perf['gemm']} dma={last_perf['dma']} "
+            f"  Cycles={last_perf['total']} gemm={last_perf['gemm']} ew={last_perf.get('ew',0)} dma={last_perf['dma']} "
             f"ovl={last_perf['overlap']} tri={last_perf.get('tri_overlap',0)} "
-            f"dma_exp={last_perf.get('dma_exposed',0)} idle_gap={last_perf['idle_gap']}",
+            f"dma_exp={last_perf.get('dma_exposed',0)} idle_gap={last_perf['idle_gap']} "
+            f"dual={last_perf.get('conv_dual_issue',0)} single={last_perf.get('conv_single_issue',0)}",
             flush=True,
         )
         print(
@@ -127,12 +171,20 @@ def test_model(
         )
         report[mode] = dict(
             candidate_bytes=last_perf.get("candidate_bytes"),
-            hw_ms=round(hw, 4), wall_ms=round(wall, 4), fps=round(1000.0 / wall, 3),
+            samples=len(hw_ms_list),
+            hw_ms=round(hw, 4), hw_p50_ms=round(hw_p50, 4), hw_p95_ms=round(hw_p95, 4), hw_max_ms=round(hw_max, 4),
+            wall_ms=round(wall, 4), fps=round(1000.0 / wall, 3),
             input_ms=round(pack, 4), execute_ms=round(execute, 4), output_ms=round(unpack, 4),
-            cycles=last_perf["total"], gemm=last_perf["gemm"], dma=last_perf["dma"],
+            cycles=last_perf["total"], compute=last_perf.get("compute", 0), gemm=last_perf["gemm"],
+            ew=last_perf.get("ew", 0), dma=last_perf["dma"],
             overlap=last_perf["overlap"], tri_overlap=last_perf.get("tri_overlap", 0),
-            dma_exposed=last_perf.get("dma_exposed", 0), idle_gap=last_perf["idle_gap"], ifetch_beats=last_perf["ifetch_beats"],
+            dma_exposed=last_perf.get("dma_exposed", 0), idle_gap=last_perf["idle_gap"],
+            stall_conv=last_perf.get("stall_conv", 0), ifetch_beats=last_perf["ifetch_beats"],
             dma_rd_beats=last_perf.get("dma_rd_beats", 0), dma_wr_beats=last_perf.get("dma_wr_beats", 0),
+            conv_dual_issue=last_perf.get("conv_dual_issue", 0),
+            conv_single_issue=last_perf.get("conv_single_issue", 0),
+            conv_wgt_wait=last_perf.get("conv_wgt_wait", 0),
+            conv_drain_cyc=last_perf.get("conv_drain_cyc", 0),
         )
     return report
 
@@ -143,6 +195,8 @@ def main():
     ap.add_argument("--bit", type=str, default=None, help="Optional explicit bitstream path")
     ap.add_argument("--freq", type=float, default=None, help="Optional PL clock override in MHz")
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--warmup", type=int, default=1, help="Number of untimed warmup iterations per mode")
+    ap.add_argument("--csv", type=Path, default=None, help="Optional per-iteration CSV log path")
     ap.add_argument("--input-mode", choices=("fp32_nchw", "int8_nhwc16", "zero_copy"),
                     default="int8_nhwc16",
                     help="Input preprocessing path: int8_nhwc16 (default, upstream INT8 NHWC16 copy), zero_copy (in-place CMA), fp32_nchw")
@@ -227,6 +281,7 @@ def main():
     print("Layout backend:", "NEON" if _LAYOUT else "NumPy")
     freq_arg = _DEFAULT_CLOCK if args.freq is None else args.freq
     results = {"bitstream": bit.name, "runtime_version": RUNTIME_VERSION, "models": {}}
+    csv_rows = [] if args.csv else None
     with ANFGraphRunner(str(bit), freq_mhz=freq_arg, ignore_compat=args.ignore_compat) as runner:
         clk_desc = (
             f"NPU_CLK={runner.freq_mhz:.3f} MHz (MMCM from PL_CLK0={runner.fclk0_mhz:.3f} MHz)"
@@ -238,7 +293,7 @@ def main():
             f"HW=v{runner.hw_info['hw_version']} git={runner.hw_info['git_sha']} "
             f"isa=v{runner.hw_isa_compat[0]}.{runner.hw_isa_compat[1]} caps=[{caps_desc}] "
             f"runtime=v{RUNTIME_VERSION} {clk_desc}, "
-            f"iters={args.iters}, input_mode={args.input_mode}, "
+            f"iters={args.iters}, warmup={args.warmup}, input_mode={args.input_mode}, "
             f"raw_nhwc16={args.raw_nhwc16}, cacheable={args.cacheable}"
         )
         results["hw_info"] = runner.hw_info
@@ -254,7 +309,15 @@ def main():
                 input_mode=args.input_mode,
                 raw_nhwc16=args.raw_nhwc16,
                 cacheable=args.cacheable,
+                warmup=args.warmup,
+                csv_rows=csv_rows,
             )
+    if args.csv and csv_rows:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.csv.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(csv_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(csv_rows)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(results, indent=2) + "\n")

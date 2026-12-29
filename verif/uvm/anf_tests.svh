@@ -168,7 +168,11 @@ class anf_smoke_test extends anf_base_test;
         end
 
         begin
-            bit [31:0] exp_caps = ANF_BASE_ABI_CAPS | ANF_CAP_DUAL_HP;
+            bit [31:0] exp_caps = ANF_BASE_ABI_CAPS | ANF_CAP_DUAL_HP
+`ifdef ANF_ENABLE_2X
+                | (`ANF_ENABLE_2X ? ANF_CAP_DUAL_CLK_2X : 32'd0)
+`endif
+                ;
             csr_read(CSR_ABI_CAPS, val);
             if (val !== exp_caps) begin
                 `uvm_error("SMOKE_CSR", $sformatf("ABI_CAPS mismatch: got 0x%08h exp 0x%08h", val, exp_caps))
@@ -192,7 +196,14 @@ class anf_smoke_test extends anf_base_test;
         end
 
         begin
-            bit [31:0] exp_meta = {16'd250, ANF_BOARD_ID_KV260, 6'd0, 1'b0, 1'b1};
+            bit        exp_2x;
+            bit [31:0] exp_meta;
+`ifdef ANF_ENABLE_2X
+            exp_2x = (`ANF_ENABLE_2X != 0);
+`else
+            exp_2x = 1'b0;
+`endif
+            exp_meta = {16'd250, ANF_BOARD_ID_KV260, 5'd0, exp_2x, 1'b0, 1'b1};
             csr_read(CSR_BUILD_META, val);
             if (val !== exp_meta) begin
                 `uvm_error("SMOKE_CSR", $sformatf("BUILD_META mismatch: got 0x%08h exp 0x%08h", val, exp_meta))

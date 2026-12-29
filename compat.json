@@ -32,7 +32,8 @@
     "DUAL_HP": 3,
     "MMCM_CLK": 4,
     "TIMING_300MHZ_ARCH": 5,
-    "ST_COMPACT": 6
+    "ST_COMPACT": 6,
+    "DUAL_CLK_2X": 7
   },
   "components": {
     "rtl_hw": {

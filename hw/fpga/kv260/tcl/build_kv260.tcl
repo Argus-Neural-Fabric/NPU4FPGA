@@ -3,24 +3,28 @@
 #   PP=4 x ICP=16 x OCP=16 WP486 Dual-MAC (512 DSP48E2) + 64-Lane
 #   Epilogue + 48-URAM 4-SubBank TDP + Dual Multi-Outstanding AXI (HP0 + HP1)
 # Usage:
-#   vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs [FREQ_MHZ] [DUAL_HP]
+#   vivado -mode batch -source hw/fpga/kv260/tcl/build_kv260.tcl -tclargs [FREQ_MHZ] [DUAL_HP] [ATTEMPT] [ENABLE_2X]
 # ==============================================================================
-set freq_mhz 250
-set dual_hp  1
-if { $argc >= 1 } { set freq_mhz [lindex $argv 0] }
-if { $argc >= 2 } { set dual_hp  [lindex $argv 1] }
+set freq_mhz  250
+set dual_hp   1
+set enable_2x 0
+if { $argc >= 1 } { set freq_mhz  [lindex $argv 0] }
+if { $argc >= 2 } { set dual_hp   [lindex $argv 1] }
 set attempt ""
-if { $argc >= 3 } {
+if { $argc >= 3 && [lindex $argv 2] ne "" && [lindex $argv 2] ne "-" } {
     set attempt "_[lindex $argv 2]"
     if {![regexp {^_[A-Za-z0-9_]+$} $attempt]} { error "Invalid attempt label" }
 }
+if { $argc >= 4 } { set enable_2x [lindex $argv 3] }
 set hp_tag [expr {$dual_hp ? "dualhp" : "singlehp"}]
-puts "=== Building NPU4FPGA (WP486 PP4x16x16 + 48-URAM TDP, ${hp_tag}) @ ${freq_mhz} MHz ==="
+set mode_tag [expr {$enable_2x ? "2x_" : ""}]
+set dsp_freq_mhz [expr {$enable_2x ? (2 * $freq_mhz) : $freq_mhz}]
+puts "=== Building NPU4FPGA (WP486 PP4x16x[expr {$enable_2x ? 32 : 16}] + 48-URAM TDP, ${hp_tag}, 2x=${enable_2x}) @ ${freq_mhz}/${dsp_freq_mhz} MHz ==="
 
 set script_dir [file dirname [file normalize [info script]]]
 set root_dir   [file normalize "${script_dir}/../../../.."]
 set build_dir  [file normalize [file join $root_dir build kv260]]
-set proj_dir   [file join $build_dir "project_${hp_tag}_${freq_mhz}mhz${attempt}"]
+set proj_dir   [file join $build_dir "project_${mode_tag}${hp_tag}_${freq_mhz}mhz${attempt}"]
 set out_dir    [file join $build_dir "export${attempt}"]
 file mkdir $out_dir
 
@@ -66,10 +70,10 @@ if {![catch {exec git -C $root_dir status --porcelain} gstat_out]} {
 scan [string range $git_sha 0 3] %x git_hi
 scan [string range $git_sha 4 7] %x git_lo
 set board_id 1
-set use_mmcm [expr {$freq_mhz != 100 && $freq_mhz != 125 && $freq_mhz != 200 && $freq_mhz != 250 ? 1 : 0}]
+set use_mmcm [expr {$enable_2x || ($freq_mhz != 100 && $freq_mhz != 125 && $freq_mhz != 200 && $freq_mhz != 250) ? 1 : 0}]
 set hw_ver_u32 [expr {($hw_maj << 16) | ($hw_min << 8) | $hw_pat}]
 set isa_compat_u32 [expr {($isa_maj << 16) | ($isa_min << 8) | $isa_min_sw}]
-set build_meta_u32 [expr {($freq_mhz << 16) | ($board_id << 8) | ($use_mmcm ? 2 : 0) | ($dual_hp ? 1 : 0)}]
+set build_meta_u32 [expr {($freq_mhz << 16) | ($board_id << 8) | ($enable_2x ? 4 : 0) | ($use_mmcm ? 2 : 0) | ($dual_hp ? 1 : 0)}]
 set abi_caps_u32 0
 set active_caps {}
 foreach cname {CAPS_VALID DUAL_ACT_BANK DYN_LUT_8PAGE TIMING_300MHZ_ARCH ST_COMPACT} {
@@ -85,6 +89,10 @@ if {$dual_hp && [info exists cap_bits(DUAL_HP)]} {
 if {$use_mmcm && [info exists cap_bits(MMCM_CLK)]} {
     set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits(MMCM_CLK))}]
     lappend active_caps "MMCM_CLK"
+}
+if {$enable_2x && [info exists cap_bits(DUAL_CLK_2X)]} {
+    set abi_caps_u32 [expr {$abi_caps_u32 | (1 << $cap_bits(DUAL_CLK_2X))}]
+    lappend active_caps "DUAL_CLK_2X"
 }
 puts "=== HW Fingerprint: ABI=${hw_maj}.${hw_min}.${hw_pat} ISA=${isa_name} GIT=${git_sha} (dirty=${git_dirty}) CAPS=[format 0x%08x $abi_caps_u32] META=[format 0x%08x $build_meta_u32] ==="
 cd $build_dir
@@ -122,33 +130,44 @@ set_property -dict $ps_cfg [get_bd_cells zynq_ultra_ps_e_0]
 
 create_bd_cell -type module -reference anf_npu_wrapper npu_0
 set_property -dict [list \
-    CONFIG.BUILD_GIT_HI   $git_hi \
-    CONFIG.BUILD_GIT_LO   $git_lo \
-    CONFIG.BUILD_FREQ_MHZ $freq_mhz \
-    CONFIG.BUILD_BOARD_ID $board_id \
-    CONFIG.BUILD_DUAL_HP  $dual_hp \
-    CONFIG.BUILD_USE_MMCM $use_mmcm \
+    CONFIG.BUILD_GIT_HI    $git_hi \
+    CONFIG.BUILD_GIT_LO    $git_lo \
+    CONFIG.BUILD_FREQ_MHZ  $freq_mhz \
+    CONFIG.BUILD_BOARD_ID  $board_id \
+    CONFIG.BUILD_DUAL_HP   $dual_hp \
+    CONFIG.BUILD_USE_MMCM  $use_mmcm \
+    CONFIG.BUILD_ENABLE_2X $enable_2x \
 ] [get_bd_cells npu_0]
 
 create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps8_0
 if { $use_mmcm } {
-    puts "=== Using MMCM clk_wiz_0: pl_clk0 (99.999 MHz) -> ${freq_mhz} MHz ==="
+    puts "=== Using MMCM clk_wiz_0: pl_clk0 (99.999 MHz) -> ${freq_mhz} MHz (2x=${enable_2x}: ${dsp_freq_mhz} MHz) ==="
     set pl0_hz [get_property CONFIG.FREQ_HZ [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]]
     set pl0_mhz [format "%.6f" [expr {$pl0_hz / 1.0e6}]]
     create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 clk_wiz_0
-    set_property -dict [list \
+    set cw_cfg [list \
         CONFIG.PRIMITIVE {MMCM} \
         CONFIG.PRIM_SOURCE {No_buffer} \
         CONFIG.PRIM_IN_FREQ $pl0_mhz \
         CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $freq_mhz \
+        CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
         CONFIG.USE_RESET {false} \
         CONFIG.USE_LOCKED {true} \
-    ] [get_bd_cells clk_wiz_0]
+    ]
+    if { $enable_2x } {
+        lappend cw_cfg \
+            CONFIG.CLKOUT2_USED {true} \
+            CONFIG.CLKOUT2_REQUESTED_OUT_FREQ $dsp_freq_mhz \
+            CONFIG.CLKOUT2_REQUESTED_PHASE {0.000}
+    }
+    set_property -dict $cw_cfg [get_bd_cells clk_wiz_0]
     connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins clk_wiz_0/clk_in1]
     connect_bd_net [get_bd_pins clk_wiz_0/locked] [get_bd_pins rst_ps8_0/dcm_locked]
     set sys_clk [get_bd_pins clk_wiz_0/clk_out1]
+    set dsp_clk [expr {$enable_2x ? [get_bd_pins clk_wiz_0/clk_out2] : $sys_clk}]
 } else {
     set sys_clk [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]
+    set dsp_clk $sys_clk
 }
 
 connect_bd_net $sys_clk \
@@ -156,6 +175,7 @@ connect_bd_net $sys_clk \
     [get_bd_pins zynq_ultra_ps_e_0/saxihp0_fpd_aclk] \
     [get_bd_pins rst_ps8_0/slowest_sync_clk] \
     [get_bd_pins npu_0/clk]
+connect_bd_net $dsp_clk [get_bd_pins npu_0/clk_2x]
 if { $dual_hp } {
     connect_bd_net $sys_clk [get_bd_pins zynq_ultra_ps_e_0/saxihp1_fpd_aclk]
 }
@@ -224,6 +244,17 @@ add_files -norecurse "${proj_dir}/anf_kv260.gen/sources_1/bd/anf_kv260_bd/hdl/an
 set_property top anf_kv260_bd_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 
+if { $enable_2x } {
+    # Match 1x and 2x clock tree roots/delays via CLOCK_DELAY_GROUP for low inter-clock skew
+    set cdg_xdc [file join $proj_dir "npu_2x_clocks.xdc"]
+    set xfh [open $cdg_xdc w]
+    puts $xfh {set c1_nets [get_nets -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out1}]]}
+    puts $xfh {set c2_nets [get_nets -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out2}]]}
+    puts $xfh {if {[llength $c1_nets] > 0 && [llength $c2_nets] > 0} { set_property CLOCK_DELAY_GROUP npu_2x_clk_grp [concat $c1_nets $c2_nets] }}
+    close $xfh
+    add_files -fileset constrs_1 -norecurse $cdg_xdc
+}
+
 set_param general.maxThreads 1
 set pre_tcl [file join $script_dir synth_pre.tcl]
 if { [file exists $pre_tcl] } {
@@ -248,13 +279,25 @@ if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
 }
 
 open_run impl_1
-set tag "${hp_tag}_${freq_mhz}mhz"
+set tag "${mode_tag}${hp_tag}_${freq_mhz}mhz"
 report_utilization -hierarchical -file "${out_dir}/hier_${tag}.rpt"
 report_route_status -file "${out_dir}/route_${tag}.rpt"
 report_timing -max_paths 100 -file "${out_dir}/paths_${tag}.rpt"
 report_utilization -file "${out_dir}/utilization_${tag}.rpt"
 report_timing_summary -file "${out_dir}/timing_summary_${tag}.rpt"
+report_pulse_width -all_violators -file "${out_dir}/pulse_width_${tag}.rpt"
+check_timing -verbose -file "${out_dir}/check_timing_${tag}.rpt"
 report_drc -file "${out_dir}/drc_${tag}.rpt"
+if { $enable_2x } {
+    set clk1 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out1}]]
+    set clk2 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out2}]]
+    if {[llength $clk1] > 0 && [llength $clk2] > 0} {
+        report_timing -from $clk1 -to $clk1 -max_paths 20 -file "${out_dir}/paths_1x_1x_${tag}.rpt"
+        report_timing -from $clk2 -to $clk2 -max_paths 20 -file "${out_dir}/paths_2x_2x_${tag}.rpt"
+        report_timing -from $clk1 -to $clk2 -max_paths 20 -file "${out_dir}/paths_1x_2x_${tag}.rpt"
+        report_timing -from $clk2 -to $clk1 -max_paths 20 -file "${out_dir}/paths_2x_1x_${tag}.rpt"
+    }
+}
 
 file copy -force "${proj_dir}/anf_kv260.runs/impl_1/anf_kv260_bd_wrapper.bit" "${out_dir}/anf_npu_${tag}.bit"
 file copy -force "${proj_dir}/anf_kv260.gen/sources_1/bd/anf_kv260_bd/hw_handoff/anf_kv260_bd.hwh" "${out_dir}/anf_npu_${tag}.hwh"
@@ -288,6 +331,8 @@ puts $hmf "  \"build_meta_hex\": \"[format 0x%08x $build_meta_u32]\","
 puts $hmf "  \"board\": \"kv260\","
 puts $hmf "  \"board_id\": ${board_id},"
 puts $hmf "  \"target_freq_mhz\": ${freq_mhz},"
+puts $hmf "  \"target_dsp_freq_mhz\": ${dsp_freq_mhz},"
+puts $hmf "  \"enable_2x\": [expr {$enable_2x ? "true" : "false"}],"
 puts $hmf "  \"dual_hp\": [expr {$dual_hp ? "true" : "false"}],"
 puts $hmf "  \"use_mmcm\": [expr {$use_mmcm ? "true" : "false"}],"
 puts $hmf "  \"vivado_version\": \"${vivado_ver}\","

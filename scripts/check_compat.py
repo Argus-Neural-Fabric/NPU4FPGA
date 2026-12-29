@@ -68,6 +68,7 @@ def check_rtl_version_pkg(root: Path, compat: dict, errors: list) -> None:
         "MMCM_CLK": "ANF_CAP_MMCM_CLK",
         "TIMING_300MHZ_ARCH": "ANF_CAP_TIMING_300MHZ",
         "ST_COMPACT": "ANF_CAP_ST_COMPACT",
+        "DUAL_CLK_2X": "ANF_CAP_DUAL_CLK_2X",
     }
     for cname, bit in compat["hw_capabilities"].items():
         sv_name = sv_cap_names.get(cname)

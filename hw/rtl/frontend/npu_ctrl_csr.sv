@@ -5,9 +5,10 @@ module npu_ctrl_csr
     parameter int BUILD_GIT_HI   = 0,
     parameter int BUILD_GIT_LO   = 0,
     parameter int BUILD_FREQ_MHZ = 250,
-    parameter int BUILD_BOARD_ID = 1,
-    parameter int BUILD_DUAL_HP  = 1,
-    parameter int BUILD_USE_MMCM = 0
+    parameter int BUILD_BOARD_ID  = 1,
+    parameter int BUILD_DUAL_HP   = 1,
+    parameter int BUILD_USE_MMCM  = 0,
+    parameter int BUILD_ENABLE_2X = 0
 )(
     input logic clk, rst_n,
     input logic [31:0] s_axil_awaddr, s_axil_wdata, s_axil_araddr,
@@ -18,6 +19,7 @@ module npu_ctrl_csr
     output logic [31:0] s_axil_rdata,
     input logic [31:0] status,
     input logic [31:0] perf [0:15],
+    input logic [31:0] perf_2x [0:3],
     input logic [31:0] compact_status,
     output logic [31:0] compact_threshold,
     output logic start, cancel, overlap,
@@ -27,15 +29,17 @@ module npu_ctrl_csr
     // Compile-time read-only hardware fingerprint CSRs (zero timing impact)
     localparam logic [31:0] REG_ABI_CAPS_VAL =
         ANF_BASE_ABI_CAPS |
-        ((BUILD_DUAL_HP  != 0) ? ANF_CAP_DUAL_HP  : 32'd0) |
-        ((BUILD_USE_MMCM != 0) ? ANF_CAP_MMCM_CLK : 32'd0);
+        ((BUILD_DUAL_HP   != 0) ? ANF_CAP_DUAL_HP     : 32'd0) |
+        ((BUILD_USE_MMCM  != 0) ? ANF_CAP_MMCM_CLK    : 32'd0) |
+        ((BUILD_ENABLE_2X != 0) ? ANF_CAP_DUAL_CLK_2X : 32'd0);
     localparam logic [31:0] REG_BUILD_GIT_VAL = {16'(BUILD_GIT_HI), 16'(BUILD_GIT_LO)};
     localparam logic [31:0] REG_BUILD_META_VAL = {
         16'(BUILD_FREQ_MHZ),
         8'(BUILD_BOARD_ID),
-        6'd0,
-        (BUILD_USE_MMCM != 0) ? 1'b1 : 1'b0,
-        (BUILD_DUAL_HP  != 0) ? 1'b1 : 1'b0
+        5'd0,
+        (BUILD_ENABLE_2X != 0) ? 1'b1 : 1'b0,
+        (BUILD_USE_MMCM  != 0) ? 1'b1 : 1'b0,
+        (BUILD_DUAL_HP   != 0) ? 1'b1 : 1'b0
     };
     logic have_addr, have_data;
     logic [7:0] offset;
@@ -111,6 +115,10 @@ module npu_ctrl_csr
                     8'h38: s_axil_rdata <= compact_threshold;
                     8'h3c: s_axil_rdata <= compact_status;
                     8'h34: s_axil_rdata <= REG_BUILD_META_VAL;
+                    8'h80: s_axil_rdata <= perf_2x[0];
+                    8'h84: s_axil_rdata <= perf_2x[1];
+                    8'h88: s_axil_rdata <= perf_2x[2];
+                    8'h8c: s_axil_rdata <= perf_2x[3];
                     default: s_axil_rdata <= s_axil_araddr[7:6] == 1 ? perf[s_axil_araddr[5:2]] : 0;
                 endcase
             end

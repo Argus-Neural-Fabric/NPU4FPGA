@@ -15,11 +15,15 @@ module anf_npu_wrapper #(
     parameter integer BUILD_FREQ_MHZ  = 250,
     parameter integer BUILD_BOARD_ID  = 1,
     parameter integer BUILD_DUAL_HP   = 1,
-    parameter integer BUILD_USE_MMCM  = 0
+    parameter integer BUILD_USE_MMCM  = 0,
+    parameter integer BUILD_ENABLE_2X = 0
 )(
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axil:m_axi_rd:m_axi_wr, ASSOCIATED_RESET rst_n" *)
     input  wire                     clk,
+
+    (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk_2x CLK" *)
+    input  wire                     clk_2x,
 
     (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 rst_n RST" *)
     (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_LOW" *)
@@ -100,9 +104,11 @@ module anf_npu_wrapper #(
         .BUILD_FREQ_MHZ  (BUILD_FREQ_MHZ),
         .BUILD_BOARD_ID  (BUILD_BOARD_ID),
         .BUILD_DUAL_HP   (BUILD_DUAL_HP),
-        .BUILD_USE_MMCM  (BUILD_USE_MMCM)
+        .BUILD_USE_MMCM  (BUILD_USE_MMCM),
+        .BUILD_ENABLE_2X (BUILD_ENABLE_2X)
     ) u_npu (
         .clk            (clk),
+        .clk_2x         (clk_2x),
         .rst_n          (rst_n),
         .s_axil_awaddr  (s_axil_awaddr),
         .s_axil_awvalid (s_axil_awvalid),

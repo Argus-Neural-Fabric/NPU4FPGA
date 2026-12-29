@@ -5,10 +5,24 @@ module tb_anf_npu_top;
     `include "uvm_macros.svh"
     import anf_uvm_pkg::*;
 
-    logic clk;
-    initial begin
-        clk = 1'b0;
-        forever #2.0 clk = ~clk; // 250 MHz nominal period (4 ns)
+    `ifndef ANF_ENABLE_2X
+        `define ANF_ENABLE_2X 0
+    `endif
+    localparam int TB_ENABLE_2X = `ANF_ENABLE_2X;
+
+    // Coincident MMCM-style 1x (250 MHz, 4 ns) & 2x (500 MHz, 2 ns) clocks
+    logic clk    = 1'b0;
+    logic clk_2x = 1'b0;
+    int   clk_tick = 0;
+    always begin
+        #1.0;
+        clk_tick++;
+        case (clk_tick & 3)
+            0: begin clk = 1'b0; clk_2x = 1'b0; end
+            1: begin clk = 1'b1; clk_2x = 1'b1; end
+            2: begin clk = 1'b1; clk_2x = 1'b0; end
+            3: begin clk = 1'b0; clk_2x = 1'b1; end
+        endcase
     end
 
     anf_ctrl_if   ctrl_if (.clk(clk));
@@ -22,9 +36,11 @@ module tb_anf_npu_top;
         .AXI_ID_W        (4),
         .SB_DEPTH        (8192),
         .WGT_DEPTH       (16384),
-        .MAX_OUTSTANDING (8)
+        .MAX_OUTSTANDING (8),
+        .BUILD_ENABLE_2X (TB_ENABLE_2X)
     ) dut (
         .clk             (clk),
+        .clk_2x          (clk_2x),
         .rst_n           (ctrl_if.rst_n),
 
         // AXI4-Lite Slave

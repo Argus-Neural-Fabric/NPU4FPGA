@@ -31,6 +31,7 @@ CAP_BITS = {
     "MMCM_CLK": 4,
     "TIMING_300MHZ_ARCH": 5,
     "ST_COMPACT": 6,
+    "DUAL_CLK_2X": 7,
 }
 
 REG_CTRL        = 0x00  # [0]=START, [1]=CANCEL
@@ -67,6 +68,13 @@ PERF_REGS = {
     "stall_st":     0x74,
     "stall_conv":   0x78,
     "stall_vec":    0x7C,
+}
+
+PERF_2X_REGS = {
+    "conv_dual_issue":   0x80,
+    "conv_single_issue": 0x84,
+    "conv_wgt_wait":     0x88,
+    "conv_drain_cyc":    0x8C,
 }
 
 HW_SIGNATURE = 0x414E4631
@@ -142,6 +150,7 @@ def decode_build_meta(reg: int) -> dict:
     return {
         "freq_mhz": (r >> 16) & 0xFFFF,
         "board_id": (r >> 8) & 0xFF,
+        "enable_2x": bool(r & 0x4),
         "use_mmcm": bool(r & 0x2),
         "dual_hp": bool(r & 0x1),
     }
@@ -825,8 +834,13 @@ class ANFGraphRunner:
         if read_perf:
             for k, off in PERF_REGS.items():
                 perf[k] = int(self.mmio.read(off))
+            has_2x = "DUAL_CLK_2X" in self.hw_capabilities
+            for k, off in PERF_2X_REGS.items():
+                perf[k] = int(self.mmio.read(off)) if has_2x else 0
             if perf["dma"] != perf["overlap"] + perf["dma_exposed"]:
                 raise RuntimeError("Inconsistent DMA counters")
+            if perf["total"] != perf["compute"] + perf["dma_exposed"] + perf["idle_gap"]:
+                raise RuntimeError("Inconsistent total cycle breakdown")
             if perf["ifetch_beats"] != 2*self.manifest["num_instructions"]:
                 raise RuntimeError("Instruction fetch count mismatch")
             perf["hw_us"] = perf["total"] / self.freq_mhz

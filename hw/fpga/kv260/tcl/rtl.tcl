@@ -23,10 +23,15 @@ foreach name {
     mem/uram_act_4subbank.sv
     mem/uram_dp_256b_be.sv
     compute/ws_conv_engine.sv
+    compute/ws_conv_engine_2x.sv
     compute/ws_dsp_dual_mac.sv
+    compute/ws_dsp_dual_mac_2x.sv
     postproc/ws_epilogue_64lane.sv
+    postproc/ws_epilogue_64lane_2x.sv
     compute/ws_systolic_pp2_16x16.sv
+    compute/ws_systolic_pp2_16x16_2x.sv
     compute/ws_systolic_pp4_16x16.sv
+    compute/ws_systolic_pp4_16x16_2x.sv
 } {
     set path [file join $rtl_dir $name]
     if {![file isfile $path]} { error "Missing RTL source: $path" }

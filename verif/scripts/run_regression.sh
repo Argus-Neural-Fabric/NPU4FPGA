@@ -35,6 +35,9 @@ MICRO_BUNDLES=(
     micro_compact
     micro_compact_overflow
     micro_compact_empty
+    micro_conv_2x_oc_odd_even
+    micro_conv_2x_short_tile_s2
+    micro_conv_2x_multitile
 )
 
 for b in "${MICRO_BUNDLES[@]}"; do

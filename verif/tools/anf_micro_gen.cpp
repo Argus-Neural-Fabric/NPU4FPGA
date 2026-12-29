@@ -783,6 +783,192 @@ void gen_compact(const fs::path& dir) {
     }
 }
 
+// 9. 2x Verification: OC=48 (odd+even), OC=64 (2x paired, non-per-ch bias), OC=16 (single), W%4!=0
+void gen_micro_conv_2x_oc_odd_even(const fs::path& out_dir) {
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+    const uint64_t H = 6, W = 13; // out_wq = 4, W%4 = 1 (tail pixel mask!)
+    const uint64_t C0 = 2, C1 = 3, C2 = 4, C3 = 1;
+    const uint64_t in_bytes = H * W * C0 * 16;
+    const uint64_t w1_bytes = C1 * 3 * 3 * C0 * 256; // 13824
+    const uint64_t b1_bytes = C1 * 96;               // 288
+    const uint64_t w2_bytes = C2 * 1 * 1 * C1 * 256; // 3072
+    const uint64_t b2_bytes = C2 * 32;               // 128 (INT8 non-per-ch bias: 1 word/OC16)
+    const uint64_t w3_bytes = C3 * 1 * 1 * C2 * 256; // 1024
+    const uint64_t out_bytes = H * W * C3 * 16;
+
+    fill_rand_i8(ddr, 0x0000, in_bytes, 901, -128, 127);
+    fill_rand_i8(ddr, 0x4000, w1_bytes, 902, -127, 127);
+    fill_rand_i8(ddr, 0x8000, w2_bytes, 903, -127, 127);
+    fill_rand_i8(ddr, 0x9000, w3_bytes, 904, -127, 127);
+
+    std::mt19937 rng(905);
+    for (uint64_t ob = 0; ob < C1; ++ob) {
+        size_t base = 0xA000 + ob * 96;
+        for (int c = 0; c < 16; ++c) {
+            int32_t b = static_cast<int32_t>((rng() % 2048) - 1024);
+            std::memcpy(ddr.data() + base + c * 4, &b, 4);
+            ddr[base + 64 + c] = static_cast<int8_t>(static_cast<uint8_t>(16 + (ob * 17 + c * 7) % 100));
+        }
+    }
+    for (uint64_t ob = 0; ob < C2; ++ob) {
+        size_t base = 0xA400 + ob * 32;
+        for (int c = 0; c < 16; ++c)
+            ddr[base + c] = static_cast<int8_t>((int(rng() % 61)) - 30);
+    }
+
+    std::vector<isa::RawWord> cmds;
+    cmds.push_back(ld_2d(0x0000, 0, 0, H, W, C0));
+    cmds.push_back(ld_wgt(0x4000, 0x0000, w1_bytes));
+    cmds.push_back(ld_wgt(0x8000, 0x4000, w2_bytes));
+    cmds.push_back(ld_wgt(0x9000, 0x5000, w3_bytes));
+    cmds.push_back(ld_wgt(0xA000, 0x6000, b1_bytes));
+    cmds.push_back(ld_wgt(0xA400, 0x6400, b2_bytes));
+    // Layer 1: 3x3 CO=3 (OC=48: paired OC32 + single OC16), per-ch bias+scale+ReLU
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_BIAS_EN | isa::FLAG_REQUANT | isa::FLAG_RELU | isa::FLAG_PER_CH},
+        {"src0_bank", 0}, {"dst_bank", 1},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0x0000 / 32}, {"bias_wbase", 0x6000 / 32},
+        {"cin_blks", C0}, {"cout_blks", C1}, {"dst_c_blks", C1},
+        {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+        {"kh", 3}, {"kw", 3}, {"sh", 1}, {"sw", 1},
+        {"pad_top", 1}, {"pad_left", 1},
+        {"shift", 14}, {"scale", 64},
+        {"src0_span", act_span(H, W, C0)}, {"dst_span", act_span(H, W, C1)},
+    }));
+    // Layer 2: 1x1 CO=4 (OC=64: 2x paired OC32), non-per-ch INT8 bias + requant (no ReLU)
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_BIAS_EN | isa::FLAG_REQUANT},
+        {"src0_bank", 1}, {"dst_bank", 0},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0x4000 / 32}, {"bias_wbase", 0x6400 / 32},
+        {"cin_blks", C1}, {"cout_blks", C2}, {"dst_c_blks", C2},
+        {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+        {"kh", 1}, {"kw", 1}, {"sh", 1}, {"sw", 1},
+        {"pad_top", 0}, {"pad_left", 0},
+        {"shift", 12}, {"scale", 45},
+        {"src0_span", act_span(H, W, C1)}, {"dst_span", act_span(H, W, C2)},
+    }));
+    // Layer 3: 1x1 CO=1 (OC=16 single odd block), no bias + ReLU
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_REQUANT | isa::FLAG_RELU},
+        {"src0_bank", 0}, {"dst_bank", 1},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0x5000 / 32}, {"bias_wbase", 0},
+        {"cin_blks", C2}, {"cout_blks", C3}, {"dst_c_blks", C3},
+        {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+        {"kh", 1}, {"kw", 1}, {"sh", 1}, {"sw", 1},
+        {"pad_top", 0}, {"pad_left", 0},
+        {"shift", 12}, {"scale", 50},
+        {"src0_span", act_span(H, W, C2)}, {"dst_span", act_span(H, W, C3)},
+    }));
+    cmds.push_back(st_2d(0x10000, 2, 0, H, W, C3));
+    emit_bundle(out_dir, "micro_conv_2x_oc_odd_even", ddr, cmds, 0x10000, out_bytes);
+}
+
+// 10. 2x Verification: Short tiles (M<16), K=1 paired, stride=2 cross-bank TDP & same-bank fallback
+void gen_micro_conv_2x_short_tile_s2(const fs::path& out_dir) {
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+    const uint64_t H0 = 6, W0 = 7, C0 = 1;
+    const uint64_t H1 = 3, W1 = 4, C1 = 2; // m_tile_grp = 3 (<16!), paired OC32
+    const uint64_t H2 = 2, W2 = 2, C2 = 3; // m_tile_grp = 2 (<16!), same-bank s2 fallback, OC=48
+
+    fill_rand_i8(ddr, 0x0000, H0 * W0 * C0 * 16, 1001, -128, 127);
+    fill_rand_i8(ddr, 0x2000, C1 * 3 * 3 * C0 * 256, 1002, -127, 127); // Conv1 s2 TDP
+    fill_rand_i8(ddr, 0x4000, C1 * 1 * 1 * C1 * 256, 1003, -127, 127); // Conv2 1x1 K=2 paired
+    fill_rand_i8(ddr, 0x5000, C2 * 3 * 3 * C1 * 256, 1004, -127, 127); // Conv3 s2 fallback CO=3
+
+    std::vector<isa::RawWord> cmds;
+    cmds.push_back(ld_2d(0x0000, 0, 0, H0, W0, C0));
+    cmds.push_back(ld_wgt(0x2000, 0x0000, C1 * 3 * 3 * C0 * 256));
+    cmds.push_back(ld_wgt(0x4000, 0x2000, C1 * 1 * 1 * C1 * 256));
+    cmds.push_back(ld_wgt(0x5000, 0x3000, C2 * 3 * 3 * C1 * 256));
+    // Conv1: stride=2 cross-bank TDP, CO=2 paired, M=3
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_REQUANT},
+        {"src0_bank", 0}, {"dst_bank", 1},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0x0000 / 32}, {"bias_wbase", 0},
+        {"cin_blks", C0}, {"cout_blks", C1}, {"dst_c_blks", C1},
+        {"in_h", H0}, {"in_w", W0}, {"out_h", H1}, {"out_w", W1},
+        {"kh", 3}, {"kw", 3}, {"sh", 2}, {"sw", 2},
+        {"pad_top", 1}, {"pad_left", 1},
+        {"shift", 13}, {"scale", 48},
+        {"src0_span", act_span(H0, W0, C0)}, {"dst_span", act_span(H1, W1, C1)},
+    }));
+    // Conv2: 1x1 K=2, CO=2 paired, M=3 (short tile!)
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_REQUANT | isa::FLAG_RELU},
+        {"src0_bank", 1}, {"dst_bank", 0},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0x2000 / 32}, {"bias_wbase", 0},
+        {"cin_blks", C1}, {"cout_blks", C1}, {"dst_c_blks", C1},
+        {"in_h", H1}, {"in_w", W1}, {"out_h", H1}, {"out_w", W1},
+        {"kh", 1}, {"kw", 1}, {"sh", 1}, {"sw", 1},
+        {"pad_top", 0}, {"pad_left", 0},
+        {"shift", 11}, {"scale", 52},
+        {"src0_span", act_span(H1, W1, C1)}, {"dst_span", act_span(H1, W1, C1)},
+    }));
+    // Conv3: stride=2 SAME-BANK fallback (bank 0 -> bank 0@200), CO=3 (OC=48), M=2
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_REQUANT},
+        {"src0_bank", 0}, {"dst_bank", 0},
+        {"src0_sbase", 0}, {"dst_sbase", 200},
+        {"wgt_wbase", 0x3000 / 32}, {"bias_wbase", 0},
+        {"cin_blks", C1}, {"cout_blks", C2}, {"dst_c_blks", C2},
+        {"in_h", H1}, {"in_w", W1}, {"out_h", H2}, {"out_w", W2},
+        {"kh", 3}, {"kw", 3}, {"sh", 2}, {"sw", 2},
+        {"pad_top", 1}, {"pad_left", 1},
+        {"shift", 13}, {"scale", 55},
+        {"src0_span", act_span(H1, W1, C1)}, {"dst_span", act_span(H2, W2, C2)},
+    }));
+    cmds.push_back(st_2d(0x10000, 0, 200, H2, W2, C2));
+    emit_bundle(out_dir, "micro_conv_2x_short_tile_s2", ddr, cmds, 0x10000, H2 * W2 * C2 * 16);
+}
+
+// 11. 2x Verification: Multi-tile strip (h_tile=30 -> m_tile_grp=510, wb_target=1020 + last tile h=2)
+void gen_micro_conv_2x_multitile(const fs::path& out_dir) {
+    std::vector<int8_t> ddr(DDR_SIZE, 0);
+    // W=68 -> out_wq=17 -> r_tile_max_h=30 (bucket <=20 gives 512/20=25 -> tile0=25*17=425, tile1=7*17=119)
+    // Use W=64 -> out_wq=16 -> r_tile_max_h=32 -> tile0=32*16=512 (EXACT MAX_M_TILE_GRP! wb_target=1024!), tile1=2*16=32!
+    const uint64_t H = 34, W = 64, CI = 1, CO = 2;
+    const uint64_t in_bytes  = H * W * CI * 16;          // 34816
+    const uint64_t wgt_bytes = CO * 3 * 3 * CI * 256;    // 4608
+    const uint64_t b_bytes   = CO * 96;                  // 192
+    const uint64_t out_bytes = H * W * CO * 16;          // 69632
+
+    fill_rand_i8(ddr, 0x0000, in_bytes, 1101, -90, 90);
+    fill_rand_i8(ddr, 0xA000, wgt_bytes, 1102, -60, 60);
+    std::mt19937 rng(1103);
+    for (uint64_t ob = 0; ob < CO; ++ob) {
+        size_t base = 0xC000 + ob * 96;
+        for (int c = 0; c < 16; ++c) {
+            int32_t b = static_cast<int32_t>((rng() % 1024) - 512);
+            std::memcpy(ddr.data() + base + c * 4, &b, 4);
+            ddr[base + 64 + c] = static_cast<int8_t>(static_cast<uint8_t>(30 + c * 3 + ob * 11));
+        }
+    }
+
+    std::vector<isa::RawWord> cmds;
+    cmds.push_back(ld_2d(0x0000, 0, 0, H, W, CI));
+    cmds.push_back(ld_wgt(0xA000, 0x0000, wgt_bytes));
+    cmds.push_back(ld_wgt(0xC000, 0x2000, b_bytes));
+    cmds.push_back(isa::encode(isa::CONV, 0, {
+        {"op_flags", isa::FLAG_BIAS_EN | isa::FLAG_REQUANT | isa::FLAG_RELU | isa::FLAG_PER_CH},
+        {"src0_bank", 0}, {"dst_bank", 1},
+        {"src0_sbase", 0}, {"dst_sbase", 0},
+        {"wgt_wbase", 0}, {"bias_wbase", 0x2000 / 32},
+        {"cin_blks", CI}, {"cout_blks", CO}, {"dst_c_blks", CO},
+        {"in_h", H}, {"in_w", W}, {"out_h", H}, {"out_w", W},
+        {"kh", 3}, {"kw", 3}, {"sh", 1}, {"sw", 1},
+        {"pad_top", 1}, {"pad_left", 1},
+        {"shift", 13}, {"scale", 64},
+        {"src0_span", act_span(H, W, CI)}, {"dst_span", act_span(H, W, CO)},
+    }));
+    cmds.push_back(st_2d(0x10000, 2, 0, H, W, CO));
+    emit_bundle(out_dir, "micro_conv_2x_multitile", ddr, cmds, 0x10000, out_bytes);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -802,6 +988,9 @@ int main(int argc, char** argv) {
         gen_micro_add_post_lut(out_dir);
         gen_micro_lut_prefetch(out_dir);
         gen_compact(out_dir);
+        gen_micro_conv_2x_oc_odd_even(out_dir);
+        gen_micro_conv_2x_short_tile_s2(out_dir);
+        gen_micro_conv_2x_multitile(out_dir);
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << "\n";
         return 1;

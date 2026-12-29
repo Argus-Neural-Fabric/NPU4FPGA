@@ -16,9 +16,11 @@ module anf_npu_top
     parameter int BUILD_FREQ_MHZ  = 250,
     parameter int BUILD_BOARD_ID  = 1,
     parameter int BUILD_DUAL_HP   = 1,
-    parameter int BUILD_USE_MMCM  = 0
+    parameter int BUILD_USE_MMCM  = 0,
+    parameter int BUILD_ENABLE_2X = 0
 )(
     input  wire                     clk,
+    input  wire                     clk_2x,
     input  wire                     rst_n,
 
     // AXI4-Lite Slave (Control Plane)
@@ -153,6 +155,8 @@ module anf_npu_top
     logic [39:0] reg_ddr_base;
     logic [31:0] count, stream_off, ddr_limit, position;
     logic [31:0] perf [0:15];
+    logic [31:0] perf_2x [0:3];
+    logic        tlm_dual_issue, tlm_single_issue, tlm_wgt_wait, tlm_drain_cyc;
     logic [7:0]  cause, decode_error, failure;
     logic [23:0] watchdog;
     wire  [31:0] status = {16'd0, cause, 4'd0, locked, (!busy && |cause), busy, completed};
@@ -160,12 +164,13 @@ module anf_npu_top
 
     logic [31:0] compact_threshold, compact_status;
     npu_ctrl_csr #(
-        .BUILD_GIT_HI   (BUILD_GIT_HI),
-        .BUILD_GIT_LO   (BUILD_GIT_LO),
-        .BUILD_FREQ_MHZ (BUILD_FREQ_MHZ),
-        .BUILD_BOARD_ID (BUILD_BOARD_ID),
-        .BUILD_DUAL_HP  (BUILD_DUAL_HP),
-        .BUILD_USE_MMCM (BUILD_USE_MMCM)
+        .BUILD_GIT_HI    (BUILD_GIT_HI),
+        .BUILD_GIT_LO    (BUILD_GIT_LO),
+        .BUILD_FREQ_MHZ  (BUILD_FREQ_MHZ),
+        .BUILD_BOARD_ID  (BUILD_BOARD_ID),
+        .BUILD_DUAL_HP   (BUILD_DUAL_HP),
+        .BUILD_USE_MMCM  (BUILD_USE_MMCM),
+        .BUILD_ENABLE_2X (BUILD_ENABLE_2X)
     ) csr (.*);
 
     // AXI-Lite writes complete before the next doorbell can be accepted.
@@ -389,6 +394,7 @@ module anf_npu_top
     always_ff @(posedge clk) begin
         if (!rst_n || start) begin
             for (int j = 0; j < 16; j++) perf[j] <= 0;
+            for (int j = 0; j < 4;  j++) perf_2x[j] <= 0;
         end else if (running) begin
             perf[0] <= perf[0] + 1;
             if (active[2])           perf[1]  <= perf[1] + 1;
@@ -403,6 +409,10 @@ module anf_npu_top
             if (active[3])           perf[10] <= perf[10] + 1;
             if (dma && compute)      perf[11] <= perf[11] + 1;
             for (int j = 0; j < 4; j++) if (stalled[j]) perf[12+j] <= perf[12+j] + 1;
+            if (tlm_dual_issue)      perf_2x[0] <= perf_2x[0] + 1;
+            if (tlm_single_issue)    perf_2x[1] <= perf_2x[1] + 1;
+            if (tlm_wgt_wait)        perf_2x[2] <= perf_2x[2] + 1;
+            if (tlm_drain_cyc)       perf_2x[3] <= perf_2x[3] + 1;
         end
     end
 
@@ -525,32 +535,78 @@ module anf_npu_top
     end
 
     // =========================================================================
-    // Compute Engines: Conv + Repack + Vec/Pool
+    // Compute Engines: Conv (1x or 2x dual-clock) + Repack + Vec/Pool
     // =========================================================================
-    ws_conv_engine #(
-        .SB_AW          (SB_AW),
-        .WGT_AW         (WGT_AW),
-        .MAX_M_TILE_GRP (512)
-    ) u_ws_conv (
-        .clk             (clk),
-        .rst_n           (rst_conv_n),
-        .cmd_valid       (conv_cmd_valid),
-        .cmd             (conv_cmd),
-        .act_rd0         (cv_rd0_if.master),
-        .act_rd1         (cv_rd1_if.master),
-        .wgt_rd          (cv_wgt_rd_if.master),
-        .act_wr          (cv_wr_if.master),
-        .lut_page        (active[3] ? vc.lut_slot : cv.lut_slot),
-        .lut_load_start  (vec_cmd_valid && loading),
-        .lut_load_base   (vec_lut_wbase),
-        .lut_wgt_rd_en   (lut_wgt_rd_en),
-        .lut_wgt_rd_addr (lut_wgt_rd_addr),
-        .lut_load_done   (lut_load_done),
-        .ext_lut         (ext_lut_if.slave),
-        .busy            (conv_busy),
-        .done            (conv_done),
-        .w_illegal_err   (conv_w_illegal_err)
-    );
+    // Master 1x toggle for 2x DSP phase recovery (reset ONLY on top-level MMCM-locked rst_n)
+    logic clk1x_tog;
+    always_ff @(posedge clk) begin
+        if (!rst_n) clk1x_tog <= 1'b0;
+        else        clk1x_tog <= ~clk1x_tog;
+    end
+
+    generate
+        if (BUILD_ENABLE_2X != 0) begin : g_conv_2x
+            ws_conv_engine_2x #(
+                .SB_AW          (SB_AW),
+                .WGT_AW         (WGT_AW),
+                .MAX_M_TILE_GRP (512)
+            ) u_ws_conv (
+                .clk              (clk),
+                .clk_2x           (clk_2x),
+                .clk1x_tog        (clk1x_tog),
+                .rst_n            (rst_conv_n),
+                .cmd_valid        (conv_cmd_valid),
+                .cmd              (conv_cmd),
+                .act_rd0          (cv_rd0_if.master),
+                .act_rd1          (cv_rd1_if.master),
+                .wgt_rd           (cv_wgt_rd_if.master),
+                .act_wr           (cv_wr_if.master),
+                .lut_page         (active[3] ? vc.lut_slot : cv.lut_slot),
+                .lut_load_start   (vec_cmd_valid && loading),
+                .lut_load_base    (vec_lut_wbase),
+                .lut_wgt_rd_en    (lut_wgt_rd_en),
+                .lut_wgt_rd_addr  (lut_wgt_rd_addr),
+                .lut_load_done    (lut_load_done),
+                .ext_lut          (ext_lut_if.slave),
+                .tlm_dual_issue   (tlm_dual_issue),
+                .tlm_single_issue (tlm_single_issue),
+                .tlm_wgt_wait     (tlm_wgt_wait),
+                .tlm_drain_cyc    (tlm_drain_cyc),
+                .busy             (conv_busy),
+                .done             (conv_done),
+                .w_illegal_err    (conv_w_illegal_err)
+            );
+        end else begin : g_conv_1x
+            assign tlm_dual_issue   = 1'b0;
+            assign tlm_single_issue = 1'b0;
+            assign tlm_wgt_wait     = 1'b0;
+            assign tlm_drain_cyc    = 1'b0;
+            ws_conv_engine #(
+                .SB_AW          (SB_AW),
+                .WGT_AW         (WGT_AW),
+                .MAX_M_TILE_GRP (512)
+            ) u_ws_conv (
+                .clk             (clk),
+                .rst_n           (rst_conv_n),
+                .cmd_valid       (conv_cmd_valid),
+                .cmd             (conv_cmd),
+                .act_rd0         (cv_rd0_if.master),
+                .act_rd1         (cv_rd1_if.master),
+                .wgt_rd          (cv_wgt_rd_if.master),
+                .act_wr          (cv_wr_if.master),
+                .lut_page        (active[3] ? vc.lut_slot : cv.lut_slot),
+                .lut_load_start  (vec_cmd_valid && loading),
+                .lut_load_base   (vec_lut_wbase),
+                .lut_wgt_rd_en   (lut_wgt_rd_en),
+                .lut_wgt_rd_addr (lut_wgt_rd_addr),
+                .lut_load_done   (lut_load_done),
+                .ext_lut         (ext_lut_if.slave),
+                .busy            (conv_busy),
+                .done            (conv_done),
+                .w_illegal_err   (conv_w_illegal_err)
+            );
+        end
+    endgenerate
 
     nhwc_repack #(.SB_AW(SB_AW)) u_repack (
         .clk    (clk),
