@@ -69,6 +69,8 @@ module nhwc_repack
     // =========================================================================
     logic [31:0]      r_total_grps;     // h * in_wq (for 4-pix fast copy)
     logic [31:0]      r_last_grp;       // r_total_grps - 1 (cuts 32b add+cmp!)
+    logic [7:0]       r_g_last, r_sx_last, r_sy_last;
+    logic [15:0]      r_w_last, r_h_last;
     (* dont_touch = "yes" *) logic busy_r;
 
     // 4-pixel fast loop counters
@@ -164,6 +166,11 @@ module nhwc_repack
             st               <= RP_IDLE;
             busy_r           <= 1'b0;
             r_last_grp       <= '0;
+            r_g_last         <= '0;
+            r_sx_last        <= '0;
+            r_sy_last        <= '0;
+            r_w_last         <= '0;
+            r_h_last         <= '0;
             r_mode           <= '0;
             r_src_bank       <= 1'b0; r_dst_bank <= 1'b0;
             r_src_sbase      <= '0;   r_dst_sbase <= '0;
@@ -262,6 +269,11 @@ module nhwc_repack
                 RP_SETUP3: begin
                     r_out_row_stride <= SB_AW'(r_out_wq) * SB_AW'(r_dst_step);
                     r_last_grp       <= r_total_grps - 32'd1;
+                    r_g_last         <= r_groups - 8'd1;
+                    r_sx_last        <= r_sx - 8'd1;
+                    r_sy_last        <= r_sy - 8'd1;
+                    r_w_last         <= r_w - 16'd1;
+                    r_h_last         <= r_h - 16'd1;
 
                     fp_grp_idx     <= 32'd0;
                     fp_g           <= 8'd0;
@@ -286,7 +298,7 @@ module nhwc_repack
                 end
 
                 RP_RUN_4P: begin
-                    if (fp_g + 8'd1 < r_groups) begin
+                    if (fp_g != r_g_last) begin
                         fp_g <= fp_g + 8'd1;
                     end else begin
                         fp_g <= 8'd0;
@@ -302,7 +314,7 @@ module nhwc_repack
                 end
 
                 RP_RUN_1P: begin
-                    if (p_g + 8'd1 < r_groups) begin
+                    if (p_g != r_g_last) begin
                         p_g <= p_g + 8'd1;
                     end else begin
                         p_g <= 8'd0;
@@ -311,13 +323,13 @@ module nhwc_repack
                         if (p_dst_sb == 2'd3)
                             p_dst_grp_base <= p_dst_grp_base + SB_AW'(r_dst_step);
 
-                        if (p_rx + 8'd1 < r_sx) begin
+                        if (p_rx != r_sx_last) begin
                             p_rx        <= p_rx + 8'd1;
                             p_cur_phase <= p_cur_phase + r_groups;
                         end else begin
                             p_rx        <= 8'd0;
                             p_cur_phase <= p_row_phase;
-                            if (p_x + 16'd1 < r_w) begin
+                            if (p_x != r_w_last) begin
                                 p_x <= p_x + 16'd1;
                                 if (p_x[1:0] == 2'd3)
                                     p_src_grp_base <= p_src_grp_base + SB_AW'(r_src_step);
@@ -328,7 +340,7 @@ module nhwc_repack
                                 p_dst_row_base <= p_dst_row_base + r_out_row_stride;
                                 p_dst_grp_base <= p_dst_row_base + r_out_row_stride;
 
-                                if (p_ry + 8'd1 < r_sy) begin
+                                if (p_ry != r_sy_last) begin
                                     p_ry           <= p_ry + 8'd1;
                                     p_row_phase    <= p_row_phase + r_row_phase_step;
                                     p_cur_phase    <= p_row_phase + r_row_phase_step;
@@ -339,7 +351,7 @@ module nhwc_repack
                                     p_cur_phase    <= 8'd0;
                                     p_src_row_base <= p_src_row_base + r_in_row_stride;
                                     p_src_grp_base <= p_src_row_base + r_in_row_stride;
-                                    if (p_y + 16'd1 < r_h) begin
+                                    if (p_y != r_h_last) begin
                                         p_y <= p_y + 16'd1;
                                     end else begin
                                         drain_cnt <= 3'd5;

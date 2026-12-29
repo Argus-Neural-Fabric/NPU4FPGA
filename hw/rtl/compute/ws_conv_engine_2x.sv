@@ -80,6 +80,7 @@ module ws_conv_engine_2x
 
     // Registered command parameters
     logic                r_src0_bank, r_dst_bank, r_dp_rd_avail;
+    (* max_fanout = 24 *) logic r_src0_bank_rd0, r_src0_bank_rd1, r_dst_bank_wr;
     logic [SB_AW-1:0]    r_src0_sbase, r_dst_sbase;
     logic [WGT_AW-1:0]   r_wgt_wbase, r_bias_wbase;
     logic [7:0]          r_cin_blks, r_cout_blks, r_dst_c_blks;
@@ -225,8 +226,8 @@ module ws_conv_engine_2x
     logic [127:0]     fetch_rd0_data [0:3], fetch_rd1_data [0:3];
 
     always_comb begin
-        act_rd0.bank = r_src0_bank;
-        act_rd1.bank = r_src0_bank;
+        act_rd0.bank = r_src0_bank_rd0;
+        act_rd1.bank = r_src0_bank_rd1;
         act_rd0.en   = fetch_rd0_en;
         act_rd1.en   = fetch_rd1_en;
         for (int sb = 0; sb < 4; sb++) begin
@@ -397,7 +398,7 @@ module ws_conv_engine_2x
 
     wire wb_fire = ((state == ST_RUN) || (state == ST_DRAIN)) && wb_valid;
     always_comb begin
-        act_wr.bank = r_dst_bank;
+        act_wr.bank = r_dst_bank_wr;
         for (int sb = 0; sb < 4; sb++) begin
             act_wr.en[sb]    = wb_fire && wb_pix_valid[sb];
             act_wr.wstrb[sb] = 16'hFFFF;
@@ -435,6 +436,9 @@ module ws_conv_engine_2x
             busy_r          <= 1'b0;
             r_src0_bank     <= 1'b0;
             r_dst_bank      <= 1'b0;
+            r_src0_bank_rd0 <= 1'b0;
+            r_src0_bank_rd1 <= 1'b0;
+            r_dst_bank_wr   <= 1'b0;
             r_dp_rd_avail   <= 1'b0;
             r_src0_sbase    <= '0;
             r_wgt_wbase     <= '0;
@@ -567,8 +571,11 @@ module ws_conv_engine_2x
                     if (cmd_valid) begin
                         automatic logic [15:0] in_wq_t  = (cmd.in_w  + 16'd3) >> 2;
                         automatic logic [15:0] out_wq_t = (cmd.out_w + 16'd3) >> 2;
-                        r_src0_bank   <= cmd.src0_bank;
-                        r_dst_bank    <= cmd.dst_bank;
+                        r_src0_bank     <= cmd.src0_bank;
+                        r_dst_bank      <= cmd.dst_bank;
+                        r_src0_bank_rd0 <= cmd.src0_bank;
+                        r_src0_bank_rd1 <= cmd.src0_bank;
+                        r_dst_bank_wr   <= cmd.dst_bank;
                         r_dp_rd_avail <= cmd.dp_rd_avail;
                         r_src0_sbase  <= cmd.src0_sbase;
                         r_wgt_wbase   <= cmd.wgt_wbase;

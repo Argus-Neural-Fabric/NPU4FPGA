@@ -55,6 +55,8 @@ module nhwc16_subbank_addrgen #(
     logic [7:0]        r_cb, r_cb_start, r_cb_end;
     logic [SB_AW-1:0]  r_row_stride; // Wq * Cb
     logic [31:0]       rem_words;
+    logic              rem_eq1;
+    (* dont_touch = "yes" *) logic active_r;
 
     logic [15:0]       cur_x;
     logic [7:0]        cur_cb;
@@ -74,8 +76,9 @@ module nhwc16_subbank_addrgen #(
     logic [SB_AW-1:0]  s_x0_grp;
     logic [SB_AW-1:0]  s_y0_off;
 
-    assign ready    = (st == AG_RUN);
-    assign active   = (st == AG_RUN) && (rem_words != 32'd0);
+    // Registered active flag eliminates 32-bit rem_words != 0 comparator on AXI rready path
+    assign ready    = active_r;
+    assign active   = active_r;
     assign out_bank = cur_bank;
     assign out_addr = cur_addr;
 
@@ -88,6 +91,8 @@ module nhwc16_subbank_addrgen #(
             r_cb_end     <= '0;
             r_row_stride <= '0;
             rem_words    <= '0;
+            rem_eq1      <= 1'b0;
+            active_r     <= 1'b0;
             cur_x        <= '0;
             cur_cb       <= '0;
             cur_bank     <= '0;
@@ -141,6 +146,8 @@ module nhwc16_subbank_addrgen #(
                     r_cb_end     <= s_cb_end;
                     r_row_stride <= s_row_stride_w;
                     rem_words    <= s_num;
+                    rem_eq1      <= (s_num == 32'd1);
+                    active_r     <= 1'b1;
                     cur_x        <= s_x0;
                     cur_cb       <= s_cb0;
                     cur_bank     <= s_x0[1:0];
@@ -151,12 +158,15 @@ module nhwc16_subbank_addrgen #(
                 end
 
                 AG_RUN: begin
-                    if (step && rem_words != 32'd0) begin
-                        if (rem_words == 32'd1) begin
+                    if (step) begin
+                        if (rem_eq1) begin
                             rem_words <= 32'd0;
+                            rem_eq1   <= 1'b0;
+                            active_r  <= 1'b0;
                             st        <= AG_IDLE;
                         end else begin
                             rem_words <= rem_words - 32'd1;
+                            rem_eq1   <= (rem_words == 32'd2);
                             if (cur_cb + 8'd1 < r_cb_end) begin
                                 cur_cb   <= cur_cb + 8'd1;
                                 cur_addr <= cur_addr + SB_AW'(1);

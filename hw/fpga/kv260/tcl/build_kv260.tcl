@@ -290,6 +290,11 @@ add_files -norecurse "${proj_dir}/anf_kv260.gen/sources_1/bd/anf_kv260_bd/hdl/an
 set_property top anf_kv260_bd_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 
+# Generate BD targets and IP runs up front so Flow_PerfOptimized_high + retiming
+# applies to both synth_1 and the OOC npu_0 synthesis run.
+generate_target all $bd_file
+catch { create_ip_run [get_files -of_objects [get_fileset sources_1] anf_kv260_bd.bd] }
+
 if { $enable_2x } {
     # Match 1x and 2x clock tree roots/delays via CLOCK_DELAY_GROUP (pure XDC, no Tcl if!)
     set cdg_xdc [file join $proj_dir "npu_2x_clocks.xdc"]
@@ -300,11 +305,20 @@ if { $enable_2x } {
 }
 
 set_param general.maxThreads 1
+set_property strategy Flow_PerfOptimized_high [get_runs synth_1]
+catch { set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true [get_runs synth_1] }
 set pre_tcl [file join $script_dir synth_pre.tcl]
 if { [file exists $pre_tcl] } {
     set_property STEPS.SYNTH_DESIGN.TCL.PRE $pre_tcl [get_runs synth_1]
-    foreach r [get_runs *_synth_1] {
+}
+foreach r [get_runs *_synth_1] {
+    if { [file exists $pre_tcl] } {
         catch { set_property STEPS.SYNTH_DESIGN.TCL.PRE $pre_tcl $r }
+    }
+    if { [string match "*npu_0*" $r] } {
+        catch { set_property strategy Flow_PerfOptimized_high $r }
+        catch { set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true $r }
+        catch { set_property STEPS.SYNTH_DESIGN.ARGS.FANOUT_LIMIT 100 $r }
     }
 }
 
@@ -315,15 +329,41 @@ if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
 }
 
 set_param general.maxThreads 2
-set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
-launch_runs impl_1 -to_step write_bitstream -jobs 1
+set_property strategy Performance_ExtraTimingOpt [get_runs impl_1]
+catch { set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1] }
+catch { set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1] }
+catch { set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1] }
+launch_runs impl_1 -jobs 1
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
-    error "ERROR: Implementation / write_bitstream failed!"
+    error "ERROR: Implementation failed!"
 }
 
 open_run impl_1
+set_param general.maxThreads 2
+set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]
+set whs [get_property SLACK [get_timing_paths -max_paths 1 -hold]]
+puts "=== Post-impl_1 timing: WNS=${wns} ns, WHS=${whs} ns ==="
+set cl_iter 1
+while {($wns < 0.0 || $whs < 0.0) && $cl_iter <= 2} {
+    puts "=== Post-route closure pass ${cl_iter} (WNS=${wns}, WHS=${whs}) ==="
+    if {$whs < 0.0} {
+        phys_opt_design -directive ExploreWithHoldFix
+    }
+    route_design -tns_cleanup
+    if {$cl_iter == 1} {
+        phys_opt_design -directive AggressiveExplore
+    } else {
+        phys_opt_design -directive AggressiveFanoutOpt
+    }
+    set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]
+    set whs [get_property SLACK [get_timing_paths -max_paths 1 -hold]]
+    puts "=== After closure pass ${cl_iter}: WNS=${wns} ns, WHS=${whs} ns ==="
+    incr cl_iter
+}
+
 set tag "${mode_tag}${hp_tag}_${freq_mhz}mhz"
+write_bitstream -force "${out_dir}/anf_npu_${tag}.bit"
 report_utilization -hierarchical -file "${out_dir}/hier_${tag}.rpt"
 report_route_status -file "${out_dir}/route_${tag}.rpt"
 report_timing -max_paths 100 -file "${out_dir}/paths_${tag}.rpt"
@@ -343,7 +383,6 @@ if { $enable_2x } {
     }
 }
 
-file copy -force "${proj_dir}/anf_kv260.runs/impl_1/anf_kv260_bd_wrapper.bit" "${out_dir}/anf_npu_${tag}.bit"
 file copy -force "${proj_dir}/anf_kv260.gen/sources_1/bd/anf_kv260_bd/hw_handoff/anf_kv260_bd.hwh" "${out_dir}/anf_npu_${tag}.hwh"
 
 # Compute SHA-256 checksums and export companion hardware fingerprint manifest
