@@ -201,6 +201,11 @@ module ws_epilogue_64lane_2x #(
             logic signed [41:0] rounding_local;
             logic signed [8:0]  ep_scale_s2;
 
+            // Local per-column copies of static OC-pair quantization params (breaks cross-chip fanout!)
+            logic signed [31:0] ch_bias_a_loc, ch_bias_b_loc;
+            logic [7:0]         ch_scale_a_loc, ch_scale_b_loc;
+            logic signed [7:0]  r_bias_a_loc, r_bias_b_loc;
+
             // 4-pixel parallel requant pipeline (10 cycles)
             logic signed [31:0] ep_acc     [0:3];
             logic signed [32:0] ep_sum     [0:3];
@@ -243,7 +248,14 @@ module ws_epilogue_64lane_2x #(
                 if (acc_wr_en_b_q)
                     acc_mem_b[acc_wr_pidx_q] <= {acc_wb_b[3], acc_wb_b[2], acc_wb_b[1], acc_wb_b[0]};
 
-                // Column-shared requant controls
+                // Column-shared requant controls & local static OC-pair param copies
+                ch_bias_a_loc  <= ch_bias_a[c];
+                ch_bias_b_loc  <= ch_bias_b[c];
+                ch_scale_a_loc <= ch_scale_a[c];
+                ch_scale_b_loc <= ch_scale_b[c];
+                r_bias_a_loc   <= r_bias_a[c];
+                r_bias_b_loc   <= r_bias_b[c];
+
                 per_ch_local   <= c_per_ch_w;
                 bias_en_local  <= c_bias_en_w;
                 relu_en_local  <= c_relu_en_w;
@@ -253,7 +265,7 @@ module ws_epilogue_64lane_2x #(
                                 ? (42'sd1 <<< (c_shift_w - 6'd1)) : 42'sd0;
 
                 // Stage 2 per-phase scale aligned with ep_sum
-                ep_scale_s2 <= $signed({1'b0, per_ch_local ? (phB_pipe[0] ? ch_scale_b[c] : ch_scale_a[c]) : scale_local});
+                ep_scale_s2 <= $signed({1'b0, per_ch_local ? (phB_pipe[0] ? ch_scale_b_loc : ch_scale_a_loc) : scale_local});
 
                 for (int p = 0; p < 4; p++) begin
                     automatic logic signed [7:0] qv;
@@ -264,7 +276,7 @@ module ws_epilogue_64lane_2x #(
                     // Stage 1: mux Phase A or held Phase B
                     ep_acc[p]     <= phB_pend ? ep_acc_b_hold[p] : sum_val_a[p];
                     // Stage 2: add per-phase bias
-                    ep_sum[p]     <= 33'(ep_acc[p]) + (per_ch_local ? 33'(phB_pipe[0] ? ch_bias_b[c] : ch_bias_a[c]) : 33'sd0);
+                    ep_sum[p]     <= 33'(ep_acc[p]) + (per_ch_local ? 33'(phB_pipe[0] ? ch_bias_b_loc : ch_bias_a_loc) : 33'sd0);
                     // Stages 3..9: bit-exact 33x9 multiply + rounding + shift + sat
                     prod_hi[p]    <= $signed(ep_sum[p][32:16]) * ep_scale_s2;
                     prod_lo[p]    <= $signed({1'b0, ep_sum[p][15:0]}) * ep_scale_s2;
@@ -281,7 +293,7 @@ module ws_epilogue_64lane_2x #(
 
                     // Stage 10: per-phase non-per-channel INT8 bias + ReLU
                     qv = (bias_en_local && !per_ch_local)
-                         ? sat_add_i8(ep_sat[p], phB_pipe[8] ? r_bias_b[c] : r_bias_a[c])
+                         ? sat_add_i8(ep_sat[p], phB_pipe[8] ? r_bias_b_loc : r_bias_a_loc)
                          : ep_sat[p];
                     ep_out[p] <= (relu_en_local && qv[7]) ? 8'sd0 : qv;
                 end

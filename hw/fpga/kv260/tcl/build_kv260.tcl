@@ -145,26 +145,70 @@ if { $use_mmcm } {
     set pl0_hz [get_property CONFIG.FREQ_HZ [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]]
     set pl0_mhz [format "%.6f" [expr {$pl0_hz / 1.0e6}]]
     create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz:6.0 clk_wiz_0
-    set cw_cfg [list \
-        CONFIG.PRIMITIVE {MMCM} \
-        CONFIG.PRIM_SOURCE {No_buffer} \
-        CONFIG.PRIM_IN_FREQ $pl0_mhz \
-        CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $freq_mhz \
-        CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
-        CONFIG.USE_RESET {false} \
-        CONFIG.USE_LOCKED {true} \
-    ]
     if { $enable_2x } {
-        lappend cw_cfg \
-            CONFIG.CLKOUT2_USED {true} \
-            CONFIG.CLKOUT2_REQUESTED_OUT_FREQ $dsp_freq_mhz \
-            CONFIG.CLKOUT2_REQUESTED_PHASE {0.000}
+        # Drive matched BUFGCE_DIV(1) + BUFGCE_DIV(2) from a single MMCM CLKOUT0 (No_buffer)
+        # per UG949 to eliminate MMCM inter-output Phase Error (PE=0) and buffer skew.
+        set cw_cfg [list \
+            CONFIG.PRIMITIVE {MMCM} \
+            CONFIG.PRIM_SOURCE {No_buffer} \
+            CONFIG.PRIM_IN_FREQ $pl0_mhz \
+            CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $dsp_freq_mhz \
+            CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
+            CONFIG.CLKOUT1_DRIVES {No_buffer} \
+            CONFIG.USE_RESET {false} \
+            CONFIG.USE_LOCKED {true} \
+        ]
+        set_property -dict $cw_cfg [get_bd_cells clk_wiz_0]
+        connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins clk_wiz_0/clk_in1]
+        connect_bd_net [get_bd_pins clk_wiz_0/locked] [get_bd_pins rst_ps8_0/dcm_locked]
+
+        set clk2x_hz [get_property CONFIG.FREQ_HZ [get_bd_pins clk_wiz_0/clk_out1]]
+        set clk1x_hz [expr {int($clk2x_hz / 2)}]
+        set div_v [file join $proj_dir "anf_clk_div2.v"]
+        set dfh [open $div_v w]
+        puts $dfh "`timescale 1ns / 1ps"
+        puts $dfh "module anf_clk_div2 ("
+        puts $dfh "    (* X_INTERFACE_INFO = \"xilinx.com:signal:clock:1.0 clk_in CLK\" *)"
+        puts $dfh "    (* X_INTERFACE_PARAMETER = \"FREQ_HZ ${clk2x_hz}\" *)"
+        puts $dfh "    input  wire clk_in,"
+        puts $dfh "    (* X_INTERFACE_INFO = \"xilinx.com:signal:clock:1.0 clk_1x CLK\" *)"
+        puts $dfh "    (* X_INTERFACE_PARAMETER = \"FREQ_HZ ${clk1x_hz}\" *)"
+        puts $dfh "    output wire clk_1x,"
+        puts $dfh "    (* X_INTERFACE_INFO = \"xilinx.com:signal:clock:1.0 clk_2x CLK\" *)"
+        puts $dfh "    (* X_INTERFACE_PARAMETER = \"FREQ_HZ ${clk2x_hz}\" *)"
+        puts $dfh "    output wire clk_2x"
+        puts $dfh ");"
+        puts $dfh "    BUFGCE_DIV #(.BUFGCE_DIVIDE(1), .CE_TYPE(\"SYNC\")) u_bufg_2x ("
+        puts $dfh "        .I(clk_in), .CE(1'b1), .CLR(1'b0), .O(clk_2x)"
+        puts $dfh "    );"
+        puts $dfh "    BUFGCE_DIV #(.BUFGCE_DIVIDE(2), .CE_TYPE(\"SYNC\")) u_bufg_1x ("
+        puts $dfh "        .I(clk_in), .CE(1'b1), .CLR(1'b0), .O(clk_1x)"
+        puts $dfh "    );"
+        puts $dfh "endmodule"
+        close $dfh
+        add_files -norecurse $div_v
+        update_compile_order -fileset sources_1
+
+        create_bd_cell -type module -reference anf_clk_div2 clk_div2_0
+        connect_bd_net [get_bd_pins clk_wiz_0/clk_out1] [get_bd_pins clk_div2_0/clk_in]
+        set sys_clk [get_bd_pins clk_div2_0/clk_1x]
+        set dsp_clk [get_bd_pins clk_div2_0/clk_2x]
+    } else {
+        set cw_cfg [list \
+            CONFIG.PRIMITIVE {MMCM} \
+            CONFIG.PRIM_SOURCE {No_buffer} \
+            CONFIG.PRIM_IN_FREQ $pl0_mhz \
+            CONFIG.CLKOUT1_REQUESTED_OUT_FREQ $freq_mhz \
+            CONFIG.CLKOUT1_REQUESTED_PHASE {0.000} \
+            CONFIG.USE_RESET {false} \
+            CONFIG.USE_LOCKED {true} \
+        ]
+        set_property -dict $cw_cfg [get_bd_cells clk_wiz_0]
+        connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins clk_wiz_0/clk_in1]
+        connect_bd_net [get_bd_pins clk_wiz_0/locked] [get_bd_pins rst_ps8_0/dcm_locked]
+        set sys_clk [get_bd_pins clk_wiz_0/clk_out1]
+        set dsp_clk $sys_clk
     }
-    set_property -dict $cw_cfg [get_bd_cells clk_wiz_0]
-    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins clk_wiz_0/clk_in1]
-    connect_bd_net [get_bd_pins clk_wiz_0/locked] [get_bd_pins rst_ps8_0/dcm_locked]
-    set sys_clk [get_bd_pins clk_wiz_0/clk_out1]
-    set dsp_clk [expr {$enable_2x ? [get_bd_pins clk_wiz_0/clk_out2] : $sys_clk}]
 } else {
     set sys_clk [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]
     set dsp_clk $sys_clk
@@ -248,7 +292,7 @@ if { $enable_2x } {
     # Match 1x and 2x clock tree roots/delays via CLOCK_DELAY_GROUP (pure XDC, no Tcl if!)
     set cdg_xdc [file join $proj_dir "npu_2x_clocks.xdc"]
     set xfh [open $cdg_xdc w]
-    puts $xfh {set_property CLOCK_DELAY_GROUP npu_2x_clk_grp [get_nets -of_objects [get_pins -hierarchical -filter {NAME =~ *clk_wiz_0/inst/clkout1_buf/O || NAME =~ *clk_wiz_0/inst/clkout2_buf/O}]]}
+    puts $xfh {set_property CLOCK_DELAY_GROUP npu_2x_clk_grp [get_nets -of_objects [get_pins -hierarchical -filter {NAME =~ *clk_div2_0/inst/u_bufg_1x/O || NAME =~ *clk_div2_0/inst/u_bufg_2x/O}]]}
     close $xfh
     add_files -fileset constrs_1 -norecurse $cdg_xdc
 }
@@ -287,8 +331,8 @@ report_pulse_width -all_violators -file "${out_dir}/pulse_width_${tag}.rpt"
 check_timing -verbose -file "${out_dir}/check_timing_${tag}.rpt"
 report_drc -file "${out_dir}/drc_${tag}.rpt"
 if { $enable_2x } {
-    set clk1 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out1}]]
-    set clk2 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_wiz_0*clk_out2}]]
+    set clk1 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_div2_0/inst/u_bufg_1x/O}]]
+    set clk2 [get_clocks -quiet -of_objects [get_pins -quiet -hierarchical -filter {NAME =~ *clk_div2_0/inst/u_bufg_2x/O}]]
     if {[llength $clk1] > 0 && [llength $clk2] > 0} {
         report_timing -from $clk1 -to $clk1 -max_paths 20 -file "${out_dir}/paths_1x_1x_${tag}.rpt"
         report_timing -from $clk2 -to $clk2 -max_paths 20 -file "${out_dir}/paths_2x_2x_${tag}.rpt"
