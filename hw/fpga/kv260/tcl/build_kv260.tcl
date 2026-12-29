@@ -305,8 +305,6 @@ if { $enable_2x } {
 }
 
 set_param general.maxThreads 1
-set_property strategy Flow_PerfOptimized_high [get_runs synth_1]
-catch { set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true [get_runs synth_1] }
 set pre_tcl [file join $script_dir synth_pre.tcl]
 if { [file exists $pre_tcl] } {
     set_property STEPS.SYNTH_DESIGN.TCL.PRE $pre_tcl [get_runs synth_1]
@@ -314,11 +312,6 @@ if { [file exists $pre_tcl] } {
 foreach r [get_runs *_synth_1] {
     if { [file exists $pre_tcl] } {
         catch { set_property STEPS.SYNTH_DESIGN.TCL.PRE $pre_tcl $r }
-    }
-    if { [string match "*npu_0*" $r] } {
-        catch { set_property strategy Flow_PerfOptimized_high $r }
-        catch { set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true $r }
-        catch { set_property STEPS.SYNTH_DESIGN.ARGS.FANOUT_LIMIT 100 $r }
     }
 }
 
@@ -329,10 +322,7 @@ if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
 }
 
 set_param general.maxThreads 2
-set_property strategy Performance_ExtraTimingOpt [get_runs impl_1]
-catch { set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1] }
-catch { set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1] }
-catch { set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1] }
+set_property strategy Performance_ExplorePostRoutePhysOpt [get_runs impl_1]
 launch_runs impl_1 -jobs 1
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
@@ -344,21 +334,32 @@ set_param general.maxThreads 2
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]
 set whs [get_property SLACK [get_timing_paths -max_paths 1 -hold]]
 puts "=== Post-impl_1 timing: WNS=${wns} ns, WHS=${whs} ns ==="
+if {$wns < 0.0 || $whs < 0.0} {
+    puts "=== Post-route closure stage 1: AlternateFlowWithRetiming + MoreGlobalIterations ==="
+    phys_opt_design -directive AlternateFlowWithRetiming
+    route_design -directive MoreGlobalIterations
+    phys_opt_design -directive AggressiveExplore
+    set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]
+    set whs [get_property SLACK [get_timing_paths -max_paths 1 -hold]]
+    puts "=== After stage 1: WNS=${wns} ns, WHS=${whs} ns ==="
+}
 set cl_iter 1
-while {($wns < 0.0 || $whs < 0.0) && $cl_iter <= 2} {
-    puts "=== Post-route closure pass ${cl_iter} (WNS=${wns}, WHS=${whs}) ==="
+while {($wns < 0.0 || $whs < 0.0) && $cl_iter <= 3} {
+    puts "=== Post-route closure iter ${cl_iter} (WNS=${wns}, WHS=${whs}) ==="
     if {$whs < 0.0} {
         phys_opt_design -directive ExploreWithHoldFix
     }
     route_design -tns_cleanup
     if {$cl_iter == 1} {
         phys_opt_design -directive AggressiveExplore
-    } else {
+    } elseif {$cl_iter == 2} {
         phys_opt_design -directive AggressiveFanoutOpt
+    } else {
+        phys_opt_design -directive ExploreWithHoldFix
     }
     set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]
     set whs [get_property SLACK [get_timing_paths -max_paths 1 -hold]]
-    puts "=== After closure pass ${cl_iter}: WNS=${wns} ns, WHS=${whs} ns ==="
+    puts "=== After iter ${cl_iter}: WNS=${wns} ns, WHS=${whs} ns ==="
     incr cl_iter
 }
 
