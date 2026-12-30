@@ -11,6 +11,8 @@ option(ANF_BUILD_TESTS "Build native core unit tests" ON)
 set(ANF_CORE_SOURCES
     src/anf_isa.cpp
     src/math_quant.cpp
+    src/calib_loader.cpp
+    src/quant_engine.cpp
     src/onnx_ir.cpp
     src/cost_model.cpp
     src/dma_planner.cpp
