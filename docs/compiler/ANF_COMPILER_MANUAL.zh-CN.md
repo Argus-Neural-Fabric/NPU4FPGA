@@ -135,9 +135,47 @@ powershell -File compiler/cli/scripts/build.ps1
 | `compat` | 分析前端、核心、可选 `--bundle` 与 `--hw-manifest` 的兼容性及建议（支持 `--ignore-compat`、`--json`） |
 | `targets` | 输出硬件后端、存储 Bank、支持算子与参数 Schema JSON |
 | `inspect` | 解析 ONNX 图结构，输出形状、Opset、参数量、推荐流水线与全图 `compatibility` 体检报告 |
-| `compile` | 执行编译前全图体检、编译生成 ANF 部署包、输出分析报告并可选执行 VM 校验 |
+| `quantize` | 执行多样本 PTQ 校准、QDQ 导入、CLE/偏差校正/敏感度扫描，产出 `quant_profile.json`、`quant_report.{json,md,html}` 与可选 `--dump-outputs` `.npz` |
+| `compile` | 执行编译前全图体检、编译 ONNX（或消费冻结 `--quant-profile`）生成 ANF 部署包、输出分析报告并可选执行 VM 校验 |
 | `analyze` | 分析已有部署包的 MACs、DDR 读写流量、URAM/LUT 峰值与 4-Queue DAE 延时 |
 | `verify` | 在内置 ANF-ISA v1 虚拟机上逐字节核对物理 NHWC16 输出与 `golden*` |
+
+### 4.3A `anf quantize` 参数与两阶段量化工程工作流
+
+通过先运行 `anf quantize` 审阅 `quant_report.{json,md,html}`（或在 `anf tui` 第 6 页签交互调优），再向 `anf compile` 传入 `--quant-profile`，将量化校准与硬件调度解耦：
+
+```bash
+# 1. 直接基于真实 JPG/PNG 图片目录校准 YOLOv5s，启用 Percentile + Bias Correction + 敏感度扫描
+anf quantize --onnx yolov5s_det_640.onnx --calib ./calib_imgs --preset yolo --max-samples 16 \
+  --method percentile --percentile 99.99 --bias-correction --sensitivity --out ./q_yolo
+
+# 2. 对敏感层做逐层策略覆写，并与上一轮报告做 Diff 对比，同时导出反量化浮点预测供外部 mAP 脚本评测
+anf quantize --onnx yolov5s_det_640.onnx --calib ./calib_imgs --preset yolo --max-samples 16 \
+  --method percentile --layer-override "*head*:method=minmax,bias_correction=on" \
+  --compare ./q_yolo/quant_report.json --dump-outputs ./q_yolo_v2/eval_out.npz --out ./q_yolo_v2
+
+# 3. 复用冻结的 quant_profile.json 执行确定性编译并通过内置虚拟机校验
+anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profile.json \
+  --calib ./calib_imgs --preset yolo --max-samples 1 --out ./bundle_yolo --verify
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--calib <path>` | *（合成样本）* | `.npy`（单样本或 `[N,C,H,W]` 批次）、`.npz`、`.npy` 目录、`.txt`/`.json` 清单或 JPG/PNG 图片目录 |
+| `--preset <name>` | `auto` | 纯 Go 图像预处理预设：`auto`（检测选 `yolo` / 分类选 `imagenet`）、`yolo`、`imagenet`、`raw-01`、`custom` |
+| `--method <m>` | `minmax` | 激活范围校准算法：`minmax` \| `percentile` \| `entropy`（KL 散度）\| `mse` |
+| `--percentile <p>` | `99.99` | `--method percentile` 时使用的截断百分位，范围 `(50, 100]` |
+| `--weight-method <wm>` | `per_channel_minmax` | 遵循 WP486 `[-127,+127]` 的逐通道权重求解器：`per_channel_minmax` \| `per_channel_mse` |
+| `--max-samples <n>` | `0` | 最大校准样本数（`0` 表示全部） |
+| `--layer-override <spec>` | *（无）* | 可重复逐层策略覆写 `pattern:key=val,...`（支持 `*` 通配与 `op:Conv`/`op:Add`） |
+| `--bias-correction` | `false` | 将校准集 FP32 与 INT8 逐通道均值偏移直接补偿至 `INT32` 偏置 |
+| `--cle` | `false` | 对连续尺度等变卷积执行跨层权重均衡（CLE） |
+| `--sensitivity` | `false` | 执行逐层隔离敏感度扫描并输出 Top-K 调优建议 |
+| `--dump-outputs <npz>` | *（无）* | 导出反量化与 FP32 参考输出 `.npz`，便于外部脚本评估 Top-1 / mAP |
+| `--compare <report.json>` | *（无）* | 与基线 `quant_report.json` 输出全局与逐层 ΔSQNR / ΔCosine / ΔRisk 对比 |
+| `--no-html` | `false` | 跳过生成单文件离线 SVG `quant_report.html`（纯静态文件，不启动任何 Web 服务） |
+
+> **外部对称 QAT / QDQ ONNX 导入：** 原生支持导入 PyTorch QAT 或 ONNX Runtime 导出的 `QuantizeLinear`/`DequantizeLinear` 节点（须满足 `ANF-ISA v1` 对称约束 `zero_point == 0`）；若存在非零 `zero_point`，预检阶段会给出带节点定位的 `ANF_E_QDQ_ASYMMETRIC` 报错与重导出建议。
 
 ### 4.3 `anf compile` 参数详解
 
@@ -193,12 +231,13 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **响应式 Hero 艺术字顶栏：** 当终端宽度 ≥ 92 列且高度 ≥ 28 行时，左侧显示青蓝渐变 `ANF / Compiler` ASCII 艺术字，右侧显示圆角信息卡（目标硬件、核心版本、语言胶囊与实时算子兼容性徽章）；更小的终端窗口会自动折叠为紧凑单行标题栏。
-- **五个工作台页签：**
+- **六个统一类 `btop` 风格工作台页签**（支持 `--ascii` 或按 `A` 切换纯 ASCII 边框与图表）：
   1. **模型编译**：切换目标后端、编辑 `.onnx` 路径与输出目录、查看模型摘要与全图算子兼容性体检报告（含问题节点编号、名称、原因与 `→` 改图建议）。
-  2. **参数配置**：根据后端 `TargetSchema` 动态渲染所有基础与高级编译选项。
+  2. **参数配置**：根据后端 `TargetSchema` 动态渲染所有基础与高级编译/量化选项。
   3. **进度与日志**：实时显示彩色进度条、时间戳阶段日志以及编译拦截时的完整不兼容节点清单。
-  4. **性能分析**：展示逻辑/物理 MACs、指令数、CJK 对齐的 URAM/WGT/LUT 水位条、DDR 流量、4-Queue DAE `SERIAL` 与 `OVERLAP` 预估延时及算子分布。
-  5. **软件与兼容** — 按 `a` 刷新版本契约。输出包或清单尚未生成时显示“待验证”，编译完成后自动刷新。版本不匹配或缺少必需能力时显示“不兼容”。显式执行 `anf compat --bundle PATH` 仍严格检查路径和清单。
+  4. **性能分析**：展示逻辑/物理 MACs、指令数、CJK 对齐的渐变 URAM/WGT/LUT 水位条、DDR 流量、4-Queue DAE `SERIAL` 与 `OVERLAP` 预估延时及算子分布。
+  5. **软件与兼容**：按 `a` 刷新版本契约。输出包或清单尚未生成时显示“待验证”，编译完成后自动刷新。版本不匹配或缺少必需能力时显示“不兼容”。显式执行 `anf compat --bundle PATH` 仍严格检查路径和清单。
+  6. **量化工程（类 `btop` Bento 工作台）**：全高三区联动遥测仪表盘（顶部单行遥测条、左区可排序/可过滤/可搜索逐层诊断表、右区 Braille 全网 SQNR 趋势曲线 + 选中层 FP32/INT8 分布直方图）。支持 `Enter` 弹出单层覆写浮层、`o` 弹出校准配置浮层、`r` 重跑校准、`d` 切换多轮 Diff 对比、`e` 导出离线 HTML 并直接绑定 `quant_profile.json` 至编译页签。
 
 ### 检测模式与阈值
 

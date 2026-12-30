@@ -135,9 +135,47 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | `compat` | Analyze compatibility across frontend, core, optional `--bundle`, and `--hw-manifest` (`--ignore-compat`, `--json`) |
 | `targets` | Print JSON target schema, memory banks, supported ops, and parameter specs |
 | `inspect` | Parse ONNX graph and print shapes, opset, parameter count, suggested pipeline, and full-graph `compatibility` report |
-| `compile` | Run preflight compatibility check, compile ONNX to a schema 1 bundle, analyze metrics, and optionally verify on VM |
+| `quantize` | Run multi-sample PTQ calibration, QDQ import, CLE/Bias Correction/Sensitivity scan, and emit `quant_profile.json` + `quant_report.{json,md,html}` + optional `--dump-outputs` `.npz` |
+| `compile` | Run preflight compatibility check, compile ONNX (or frozen `--quant-profile`) to a schema 1 bundle, analyze metrics, and optionally verify on VM |
 | `analyze` | Compute MACs, DDR read/write traffic, URAM/LUT peaks, and 4-Queue DAE latency for an existing bundle |
 | `verify` | Run built-in ANF-ISA v1 VM verification comparing physical NHWC16 outputs against `golden*` |
+
+### 4.3A `anf quantize` Flags & Two-Stage Quantization Engineering
+
+Decouple calibration and accuracy analysis from hardware scheduling by running `anf quantize` first, inspecting `quant_report.{json,md,html}` (or iterating inside `anf tui` Tab 6), and passing `--quant-profile` into `anf compile`:
+
+```bash
+# 1. Calibrate YOLOv5s directly on real JPG/PNG validation images with Percentile + Bias Correction
+anf quantize --onnx yolov5s_det_640.onnx --calib ./calib_imgs --preset yolo --max-samples 16 \
+  --method percentile --percentile 99.99 --bias-correction --sensitivity --out ./q_yolo
+
+# 2. Override a sensitive layer and compare against the previous run
+anf quantize --onnx yolov5s_det_640.onnx --calib ./calib_imgs --preset yolo --max-samples 16 \
+  --method percentile --layer-override "*head*:method=minmax,bias_correction=on" \
+  --compare ./q_yolo/quant_report.json --dump-outputs ./q_yolo_v2/eval_out.npz --out ./q_yolo_v2
+
+# 3. Compile deterministically from the frozen quant_profile.json and verify bit-exactness on VM
+anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profile.json \
+  --calib ./calib_imgs --preset yolo --max-samples 1 --out ./bundle_yolo --verify
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--calib <path>` | *(synthetic)* | `.npy` (single or `[N,C,H,W]` batch), `.npz`, `.npy` directory, `.txt`/`.json` manifest, or JPG/PNG image directory |
+| `--preset <name>` | `auto` | Pure-Go image preprocessing preset: `auto` (`yolo` for detection / `imagenet` for classification), `yolo`, `imagenet`, `raw-01`, `custom` |
+| `--method <m>` | `minmax` | Activation calibration solver: `minmax` \| `percentile` \| `entropy` (KL) \| `mse` |
+| `--percentile <p>` | `99.99` | Percentile threshold in `(50, 100]` when `--method percentile` |
+| `--weight-method <wm>` | `per_channel_minmax` | Per-channel WP486 `[-127,+127]` weight solver: `per_channel_minmax` \| `per_channel_mse` |
+| `--max-samples <n>` | `0` | Cap loaded calibration samples (`0` = all) |
+| `--layer-override <spec>` | *(none)* | Repeatable per-layer override `pattern:key=val,...` (supports wildcards `*` and `op:Conv`/`op:Add`) |
+| `--bias-correction` | `false` | Compensate per-channel FP32 vs INT8 pre-activation mean drift into `INT32` bias |
+| `--cle` | `false` | Cross-Layer Equalization across consecutive scale-equivariant convolutions |
+| `--sensitivity` | `false` | Run per-layer isolation sensitivity scan and emit Top-K tuning suggestions |
+| `--dump-outputs <npz>` | *(none)* | Export dequantized & FP32 reference outputs for external Top-1 / mAP scripts |
+| `--compare <report.json>` | *(none)* | Print global and per-layer ΔSQNR / ΔCosine / ΔRisk diff against a baseline report |
+| `--no-html` | `false` | Skip generating the single-file offline SVG `quant_report.html` (no web server) |
+
+> **Symmetric QAT / QDQ ONNX Import:** Models exported from PyTorch QAT or ONNX Runtime with `QuantizeLinear`/`DequantizeLinear` are imported natively when `zero_point == 0` (symmetric INT8 required by `ANF-ISA v1`). Non-zero `zero_point` nodes are caught in preflight (`ANF_E_QDQ_ASYMMETRIC`) with actionable re-export hints.
 
 ### 4.3 `anf compile` Flags
 
@@ -193,12 +231,13 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **Responsive Hero Header:** On terminals with width ≥ 92 columns and height ≥ 28 rows, the left side displays the colored `ANF / Compiler` ASCII banner alongside a right-hand status card (target backend, core version, active language pill, and live compatibility status). Smaller terminals automatically collapse to a compact single-line header.
-- **Five Workbench Tabs:**
+- **Six Unified `btop`-Style Workbench Tabs** (use `--ascii` or press `A` to toggle pure ASCII borders/charts):
   1. **Compile** — Choose target hardware, edit `.onnx` path and output directory, inspect model summary and full-graph operator compatibility report (with per-node reasons and `→` modification hints).
-  2. **Parameters** — Dynamically generated from the backend's `TargetSchema` (pipeline, calibration `.npy`, PL clock, dual bank, fusion toggles, Halo limit, VM verify).
+  2. **Parameters** — Dynamically generated from the backend's `TargetSchema` (pipeline, calibration source, quant profile/method, PL clock, dual bank, fusion toggles, Halo limit, VM verify).
   3. **Logs** — Live progress bar and streaming timestamped compiler diagnostics (including full incompatible-node listings if compilation is blocked).
-  4. **Analysis** — Logical/physical MACs, instruction counts, CJK-aligned URAM/WGT/LUT utilization gauges, DDR traffic, 4-Queue DAE `SERIAL` vs `OVERLAP` latency, and opcode distribution.
+  4. **Analysis** — Logical/physical MACs, instruction counts, CJK-aligned gradient URAM/WGT/LUT utilization gauges, DDR traffic, 4-Queue DAE `SERIAL` vs `OVERLAP` latency, and opcode distribution.
   5. **Software & Compat** — Press `a` to refresh the report. A missing bundle or manifest is pending until compilation finishes. An incompatible version or missing required capability fails the check. Explicit `anf compat --bundle PATH` checks remain strict.
+  6. **Quantize (`btop` Bento Workbench)** — Full-height 3-pane linked telemetry dashboard (top telemetry strip, left sortable/filterable/searchable layer table, right Braille SQNR waterfall curve + selected-layer FP32 vs INT8 dual histogram). Press `Enter` for floating per-layer override editor, `o` for calibration config modal, `r` to re-run, `d` for Run-vs-Run Diff, `e` to export offline HTML and bind `quant_profile.json` directly into Compile.
 
 ### Detection settings
 

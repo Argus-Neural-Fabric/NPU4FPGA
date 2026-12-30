@@ -4,10 +4,10 @@
 
 This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 
-- **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool` and `Reshape`, full-graph operator compatibility preflight with actionable modification hints, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
+- **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool`, `Reshape`, and symmetric QDQ `QuantizeLinear`/`DequantizeLinear` import, full-graph operator compatibility preflight with actionable modification hints, unified quantization engine with multi-sample `.npy`/`.npz`/dir/manifest calibration, PTQ solvers `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + per-layer overrides + isolation sensitivity scan, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
 - **`cli/` (`anf`)** — Pure Go (`CGO_ENABLED=0`) unified frontend providing:
-  - Scriptable CLI (`anf compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`)
-  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss) with 5 tabs including **Software & Compat** details and manual compatibility diagnostics
+  - Scriptable CLI (`anf quantize`, `compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`), pure-Go JPG/PNG calibration preprocessing (`yolo`/`imagenet`/`raw-01`/`custom`), and single-file offline SVG `quant_report.html` + run-vs-run Diff
+  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss) with 6 unified `btop`-style tabs including the **Quantize** 3-pane Bento workbench (Braille/ASCII SQNR waterfall & dual histograms, floating override/config modals, Diff view) and **Software & Compat** diagnostics
   - Decoupled multi-language JSON catalogs (`locales/zh-CN.json`, `locales/en-US.json`, plus runtime `--locales-dir` override)
   - *(Breaking change in v1.1.0: the embedded Web UI was removed; `anf web` prints a migration notice to `anf tui` and exits with code 2.)*
 
@@ -68,7 +68,9 @@ anf version                                              # Show frontend, core, 
 anf compat --bundle bundle_dir --hw-manifest hw.json     # Analyze bundle/hardware ABI compatibility
 anf targets                                              # Inspect hardware backend & parameter schema
 anf inspect --onnx model.onnx                            # Show graph summary, shapes, opset, and compatibility report
-anf compile --onnx model.onnx --out bundle_dir --verify  # Preflight check, compile, and run built-in VM check
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --out ./q_out
+anf compile --onnx det.onnx --quant-profile ./q_out/quant_profile.json --out bundle_dir --verify
+anf compile --onnx model.onnx --out bundle_dir --verify  # One-shot compatibility check, unified quantize, compile, and VM verify
 anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # MACs, DDR traffic, URAM/LUT peaks, 4-queue DAE latency
 anf verify --bundle bundle_dir                           # Verify physical outputs against golden
@@ -81,9 +83,9 @@ The core (`anf-cc`) also accepts repeatable `--param <id>=<value>` flags matchin
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab` (`1`–`5`): Switch between Compile, Parameters, Logs, Analysis, and Software & Compat tabs
-- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit dynamic schema-driven parameters or compatibility paths
-- `i`: Inspect ONNX model · `c`: Compile bundle & stream live progress · `a`: Run manual compatibility analysis · `L`: Instant live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
+- `Tab` / `Shift+Tab` (`1`–`6`): Switch between Compile, Parameters, Logs, Analysis, Software & Compat, and the `btop`-style **Quantize** workbench (pass `--ascii` or press `A` for ASCII fallback)
+- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit schema-driven parameters or open floating per-layer override (`Enter`) / calibration config (`o`) modals in Quantize
+- `i`: Inspect ONNX · `r`: Run quantize · `d`: Diff runs · `e`: Export HTML & bind `quant_profile.json` · `c`: Compile · `a`: Compat check · `L`: Live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
 
 > [!NOTE]
 > The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.

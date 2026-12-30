@@ -4,10 +4,10 @@
 
 本目录包含面向 `ANF-ISA v1` 的原生 **ANF-Compiler** 工具链：
 
-- **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 的静态形状推导、全图算子兼容性体检与修改建议、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
+- **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 及对称 QDQ `QuantizeLinear`/`DequantizeLinear` 导入的静态形状推导、全图算子兼容性体检与修改建议、统一量化引擎与多样本 `.npy`/`.npz`/目录/清单校准、PTQ 算法族 `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + 逐层覆写 + 隔离敏感度扫描、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
 - **`cli/`（`anf`）**：纯 Go（`CGO_ENABLED=0`）统一前端，单二进制同时提供：
-  - 脚本化 CLI（`anf compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`）
-  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss），含 5 个页签（新增**软件与兼容**详情及手动兼容性分析卡片）
+  - 脚本化 CLI（`anf quantize`、`compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`），内置纯 Go JPG/PNG 图片校准预处理（`yolo`/`imagenet`/`raw-01`/`custom`）、单文件离线 SVG `quant_report.html` 与多轮 Diff 对比
+  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss），统一类 `btop` 风格的 6 页签工作台，含三区联动**量化工程** Bento 视图（Braille/ASCII SQNR 曲线与分布直方图、居中浮层覆写/配置弹窗、Diff 对比）及**软件与兼容**诊断
   - 解耦的多语言 JSON 词典（内置 `locales/zh-CN.json`、`locales/en-US.json`，支持运行时 `--locales-dir` 外部覆盖与扩展）
   - *（v1.1.0 破坏性变更：已移除内嵌 Web UI；执行 `anf web` 将提示迁移至 `anf tui` 并以退出码 2 退出。）*
 
@@ -68,7 +68,9 @@ anf version                                              # 查看前端、核心
 anf compat --bundle bundle_dir --hw-manifest hw.json     # 分析部署包与硬件指纹清单的兼容性
 anf targets                                              # 查看硬件后端与自描述参数 Schema
 anf inspect --onnx model.onnx                            # 解析 ONNX 模型摘要、形状、Opset 与算子兼容性体检报告
-anf compile --onnx model.onnx --out bundle_dir --verify  # 编译前全图体检、生成部署包并执行内置虚拟机校验
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --out ./q_out
+anf compile --onnx det.onnx --quant-profile ./q_out/quant_profile.json --out bundle_dir --verify
+anf compile --onnx model.onnx --out bundle_dir --verify  # 一键兼容体检、统一量化、生成部署包并执行内置虚拟机校验
 anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # 计算量、DDR 流量、URAM/LUT 峰值与 4 队列延时分析
 anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟机校验
@@ -81,9 +83,9 @@ anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab`（`1`–`5`）：在「模型编译 / 参数配置 / 进度与日志 / 性能分析 / 软件与兼容」页签间切换
-- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：选择并修改由 Schema 动态渲染的编译参数或兼容性分析路径
-- `i`：解析模型 · `c`：编译并实时展示进度 · `a`：执行手动兼容性分析 · `L`：运行中热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
+- `Tab` / `Shift+Tab`（`1`–`6`）：在「模型编译 / 参数配置 / 进度与日志 / 性能分析 / 软件与兼容 / 类 `btop` **量化工程**」页签间切换（支持 `--ascii` 或按 `A` 切换纯 ASCII 回退）
+- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：导航并编辑 Schema 参数，或在量化页签弹出居中单层覆写（`Enter`）/ 校准配置（`o`）浮层
+- `i`：解析模型 · `r`：运行量化 · `d`：Diff 对比 · `e`：导出离线 HTML 并绑定 `quant_profile.json` · `c`：编译 · `a`：兼容分析 · `L`：热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
 
 > [!NOTE]
 > 内嵌 Web UI（`anf web`）已在 **v1.1.0** 移除（`BREAKING CHANGE`）。运行 `anf web` 会打印迁移至 `anf tui` 的提示并以退出码 `2` 退出。
