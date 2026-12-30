@@ -6,14 +6,17 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/calibprep"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui"
 )
 
@@ -30,48 +33,85 @@ func (p *paramList) Set(val string) error {
 
 func extractSubcommand(args []string) (string, []string) {
 	known := map[string]bool{
-		"tui":     true,
-		"web":     true,
-		"version": true,
-		"compat":  true,
-		"targets": true,
-		"inspect": true,
-		"compile": true,
-		"analyze": true,
-		"verify":  true,
-		"help":    true,
+		"tui":      true,
+		"web":      true,
+		"version":  true,
+		"compat":   true,
+		"targets":  true,
+		"inspect":  true,
+		"quantize": true,
+		"compile":  true,
+		"analyze":  true,
+		"verify":   true,
+		"help":     true,
 	}
 	valueFlags := map[string]bool{
-		"--lang":              true,
-		"-lang":               true,
-		"--locales-dir":       true,
-		"-locales-dir":        true,
-		"--core-bin":          true,
-		"-core-bin":           true,
-		"--onnx":              true,
-		"-onnx":               true,
-		"--out":               true,
-		"-out":                true,
-		"--sample":            true,
-		"-sample":             true,
-		"--target":            true,
-		"-target":             true,
-		"--nms-threshold":     true,
-		"-nms-threshold":      true,
-		"--pipeline":          true,
-		"-pipeline":           true,
-		"--lut-prefetch":      true,
-		"-lut-prefetch":       true,
-		"--max-halo-overhead": true,
-		"-max-halo-overhead":  true,
-		"--freq":              true,
-		"-freq":               true,
-		"--bundle":            true,
-		"-bundle":             true,
-		"--hw-manifest":       true,
-		"-hw-manifest":        true,
-		"--param":             true,
-		"-param":              true,
+		"--lang":                 true,
+		"-lang":                  true,
+		"--locales-dir":          true,
+		"-locales-dir":           true,
+		"--core-bin":             true,
+		"-core-bin":              true,
+		"--onnx":                 true,
+		"-onnx":                  true,
+		"--out":                  true,
+		"-out":                   true,
+		"--sample":               true,
+		"-sample":                true,
+		"--calib":                true,
+		"-calib":                 true,
+		"--preset":               true,
+		"-preset":                true,
+		"--calib-preset":         true,
+		"-calib-preset":          true,
+		"--method":               true,
+		"-method":                true,
+		"--quant-method":         true,
+		"-quant-method":          true,
+		"--percentile":           true,
+		"-percentile":            true,
+		"--quant-percentile":     true,
+		"-quant-percentile":      true,
+		"--weight-method":        true,
+		"-weight-method":         true,
+		"--quant-weight-method":  true,
+		"-quant-weight-method":   true,
+		"--max-samples":          true,
+		"-max-samples":           true,
+		"--calib-max-samples":    true,
+		"-calib-max-samples":     true,
+		"--hist-bins":            true,
+		"-hist-bins":             true,
+		"--layer-override":       true,
+		"-layer-override":        true,
+		"--profile":              true,
+		"-profile":               true,
+		"--quant-profile":        true,
+		"-quant-profile":         true,
+		"--dump-outputs":         true,
+		"-dump-outputs":          true,
+		"--compare":              true,
+		"-compare":               true,
+		"--html":                 true,
+		"-html":                  true,
+		"--target":               true,
+		"-target":                true,
+		"--nms-threshold":        true,
+		"-nms-threshold":         true,
+		"--pipeline":             true,
+		"-pipeline":              true,
+		"--lut-prefetch":         true,
+		"-lut-prefetch":          true,
+		"--max-halo-overhead":    true,
+		"-max-halo-overhead":     true,
+		"--freq":                 true,
+		"-freq":                  true,
+		"--bundle":               true,
+		"-bundle":                true,
+		"--hw-manifest":          true,
+		"-hw-manifest":           true,
+		"--param":                true,
+		"-param":                 true,
 	}
 
 	var flagArgs []string
@@ -144,8 +184,31 @@ func main() {
 	localesDir := fs.String("locales-dir", "", "External JSON locales override dir")
 	coreBin := fs.String("core-bin", "", "Path to anf-cc executable")
 	onnxPath := fs.String("onnx", "", "Input ONNX model path")
-	outDir := fs.String("out", "", "Output bundle directory")
-	samplePath := fs.String("sample", "", "Optional float32 NCHW .npy sample")
+	outDir := fs.String("out", "", "Output bundle or quantize directory")
+	samplePath := fs.String("sample", "", "Optional calibration .npy/.npz/dir/list or image directory")
+	calibPath := fs.String("calib", "", "Calibration dataset path (.npy/.npz/dir/list or image directory)")
+	calibPreset := fs.String("preset", "auto", "Image calibration preset: auto|yolo|imagenet|raw-01|custom")
+	calibPresetAlias := fs.String("calib-preset", "", "Alias for --preset")
+	quantMethod := fs.String("method", "minmax", "Activation calibration method: minmax|percentile|entropy|mse")
+	quantMethodAlias := fs.String("quant-method", "", "Alias for --method")
+	quantPercentile := fs.Float64("percentile", 99.99, "Percentile clipping threshold in (50, 100]")
+	quantPercentileAlias := fs.Float64("quant-percentile", 0, "Alias for --percentile")
+	quantWeightMethod := fs.String("weight-method", "per_channel_minmax", "Weight quant method: per_channel_minmax|per_channel_mse")
+	quantWeightMethodAlias := fs.String("quant-weight-method", "", "Alias for --weight-method")
+	maxSamples := fs.Int("max-samples", 0, "Maximum calibration samples to load (0 = all)")
+	maxSamplesAlias := fs.Int("calib-max-samples", 0, "Alias for --max-samples")
+	histBins := fs.Int("hist-bins", 2048, "Histogram bins for PTQ calibration solvers")
+	quantProfile := fs.String("quant-profile", "", "Frozen quant_profile.json from `anf quantize`")
+	profileAlias := fs.String("profile", "", "Alias for --quant-profile")
+	biasCorrection := fs.Bool("bias-correction", false, "Enable per-channel bias correction")
+	enableCLE := fs.Bool("cle", false, "Enable cross-layer equalization (CLE)")
+	sensitivityScan := fs.Bool("sensitivity", false, "Run per-layer isolation sensitivity scan")
+	dumpOutputs := fs.String("dump-outputs", "", "Export dequantized & FP32 reference outputs (.npz)")
+	htmlReportPath := fs.String("html", "", "Explicit output path for offline HTML report (default <out>/quant_report.html)")
+	noHTML := fs.Bool("no-html", false, "Skip generating offline HTML report")
+	compareReport := fs.String("compare", "", "Compare against baseline quant_report.json")
+	var layerOverrides paramList
+	fs.Var(&layerOverrides, "layer-override", "Per-layer override pattern:k=v,... (repeatable)")
 	target := fs.String("target", "kv260", "Target backend ID")
 	pipeline := fs.String("pipeline", "auto", "Pipeline: auto|classification|detection")
 	singleBank := fs.Bool("single-bank", false, "Disable ACT_BANK1")
@@ -285,6 +348,142 @@ func main() {
 		}
 		printJSON(res)
 
+	case "quantize":
+		if *onnxPath == "" {
+			fmt.Fprintln(os.Stderr, loc.T("error.missing_onnx"))
+			os.Exit(1)
+		}
+		if *outDir == "" {
+			fmt.Fprintln(os.Stderr, loc.T("error.missing_out"))
+			os.Exit(1)
+		}
+		effCalib := *calibPath
+		if effCalib == "" {
+			effCalib = *samplePath
+		}
+		effPreset := *calibPreset
+		if *calibPresetAlias != "" {
+			effPreset = *calibPresetAlias
+		}
+		effMethod := *quantMethod
+		if *quantMethodAlias != "" {
+			effMethod = *quantMethodAlias
+		}
+		effPct := *quantPercentile
+		if *quantPercentileAlias > 0 {
+			effPct = *quantPercentileAlias
+		}
+		effWMethod := *quantWeightMethod
+		if *quantWeightMethodAlias != "" {
+			effWMethod = *quantWeightMethodAlias
+		}
+		effMax := *maxSamples
+		if *maxSamplesAlias > 0 {
+			effMax = *maxSamplesAlias
+		}
+		effProfile := *quantProfile
+		if effProfile == "" {
+			effProfile = *profileAlias
+		}
+
+		// Inspect model first when calibration input might need Go-side image preprocessing
+		preparedCalibPath := effCalib
+		cleanupCalib := func() {}
+		if effCalib != "" {
+			inShape, suggPipe := inspectInputShape(ctx, client, *onnxPath)
+			effPipeForPreset := *pipeline
+			if effPipeForPreset == "" || effPipeForPreset == "auto" {
+				effPipeForPreset = suggPipe
+			}
+			pcfg, perr := calibprep.ResolvePreset(effPreset, effPipeForPreset)
+			if perr != nil {
+				fatal(loc, perr)
+			}
+			prep, perr := calibprep.Prepare(effCalib, inShape, pcfg, effMax)
+			if perr != nil {
+				fatal(loc, perr)
+			}
+			cleanupCalib = prep.Cleanup
+			preparedCalibPath = prep.Path
+			if prep.Converted {
+				fmt.Fprintf(os.Stderr, "[prep] converted %d calibration sample(s) (%s, preset=%s)\n",
+					prep.SampleCount, prep.SourceKind, prep.PresetUsed)
+			}
+		}
+		defer cleanupCalib()
+
+		qreq := coreclient.QuantizeRequest{
+			ONNXPath:        *onnxPath,
+			OutDir:          *outDir,
+			Pipeline:        *pipeline,
+			CalibPath:       preparedCalibPath,
+			Method:          effMethod,
+			Percentile:      effPct,
+			WeightMethod:    effWMethod,
+			MaxSamples:      effMax,
+			HistBins:        *histBins,
+			ProfilePath:     effProfile,
+			BiasCorrection:  *biasCorrection,
+			CLE:             *enableCLE,
+			Sensitivity:     *sensitivityScan,
+			DumpOutputsPath: *dumpOutputs,
+			LayerOverrides:  []string(layerOverrides),
+		}
+		res, err := client.QuantizeStream(ctx, qreq, func(ev coreclient.CoreEvent) {
+			if ev.Event == "progress" {
+				fmt.Fprintf(os.Stderr, "[%3d%%] %s\n", ev.Percent, loc.T(ev.I18nKey))
+			}
+		})
+		if err != nil {
+			fatal(loc, err)
+		}
+
+		// Render offline single-file HTML report from quant_report.json
+		repJSONPath := filepath.Join(*outDir, "quant_report.json")
+		rep, rerr := quantreport.LoadReport(repJSONPath)
+		htmlOutPath := *htmlReportPath
+		if htmlOutPath == "" && !*noHTML {
+			htmlOutPath = filepath.Join(*outDir, "quant_report.html")
+		}
+		if rerr == nil && htmlOutPath != "" && !*noHTML {
+			if herr := quantreport.WriteHTML(rep, htmlOutPath); herr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to write HTML report: %v\n", herr)
+			} else if res.Raw != nil {
+				res.Raw["quant_report_html_path"] = htmlOutPath
+			}
+		}
+
+		var diffRep *quantreport.DiffReport
+		if *compareReport != "" && rerr == nil {
+			baseRep, berr := quantreport.LoadReport(*compareReport)
+			if berr != nil {
+				fatal(loc, berr)
+			}
+			diffRep = quantreport.CompareReports(baseRep, rep, filepath.Base(*compareReport), filepath.Base(repJSONPath))
+			if res.Raw != nil {
+				res.Raw["diff"] = diffRep
+			}
+		}
+
+		if *asJSON {
+			printJSON(res.Raw)
+		} else if rep != nil {
+			fmt.Print(quantreport.FormatSummaryTable(rep, strings.HasPrefix(loc.Active(), "zh")))
+			fmt.Printf("\nArtifacts:\n  profile: %s\n  json:    %s\n  md:      %s\n",
+				filepath.Join(*outDir, "quant_profile.json"),
+				repJSONPath,
+				filepath.Join(*outDir, "quant_report.md"))
+			if htmlOutPath != "" && !*noHTML {
+				fmt.Printf("  html:    %s\n", htmlOutPath)
+			}
+			if diffRep != nil {
+				fmt.Printf("\nDiff vs %s: dOutputSQNR=%+.2f dB, dMeanSQNR=%+.2f dB, dMinSQNR=%+.2f dB, dHighRisk=%+d\n",
+					diffRep.BaseLabel, diffRep.DeltaOutputSQNR, diffRep.DeltaMeanSQNR, diffRep.DeltaMinSQNR, diffRep.DeltaHighRisk)
+			}
+		} else {
+			printJSON(res.Raw)
+		}
+
 	case "analyze":
 		if *bundleDir == "" {
 			fmt.Fprintln(os.Stderr, loc.T("error.missing_out"))
@@ -334,20 +533,72 @@ func main() {
 			fmt.Fprintln(os.Stderr, "[COMPAT WARNING --ignore-compat] Proceeding despite core compatibility warnings.")
 		}
 
+		effSample := *samplePath
+		if effSample == "" {
+			effSample = *calibPath
+		}
+		cleanupCompileCalib := func() {}
+		if effSample != "" {
+			inShape, suggPipe := inspectInputShape(ctx, client, *onnxPath)
+			effPipeForPreset := *pipeline
+			if effPipeForPreset == "" || effPipeForPreset == "auto" {
+				effPipeForPreset = suggPipe
+			}
+			effPreset := *calibPreset
+			if *calibPresetAlias != "" {
+				effPreset = *calibPresetAlias
+			}
+			if pcfg, perr := calibprep.ResolvePreset(effPreset, effPipeForPreset); perr == nil {
+				if prep, perr2 := calibprep.Prepare(effSample, inShape, pcfg, *maxSamples); perr2 == nil {
+					cleanupCompileCalib = prep.Cleanup
+					effSample = prep.Path
+				}
+			}
+		}
+		defer cleanupCompileCalib()
+
+		effCompileMethod := *quantMethod
+		if *quantMethodAlias != "" {
+			effCompileMethod = *quantMethodAlias
+		}
+		effCompilePct := *quantPercentile
+		if *quantPercentileAlias > 0 {
+			effCompilePct = *quantPercentileAlias
+		}
+		effCompileWM := *quantWeightMethod
+		if *quantWeightMethodAlias != "" {
+			effCompileWM = *quantWeightMethodAlias
+		}
+		effCompileMax := *maxSamples
+		if *maxSamplesAlias > 0 {
+			effCompileMax = *maxSamplesAlias
+		}
+		effCompileProf := *quantProfile
+		if effCompileProf == "" {
+			effCompileProf = *profileAlias
+		}
+
 		params := map[string]any{
-			"pipeline":          *pipeline,
-			"sample":            *samplePath,
-			"dual_bank":         !*singleBank,
-			"opt_clear_tail":    !*noClearTail,
-			"opt_concat_fuse":   !*noConcatFuse,
-			"opt_strip_fuse":    !*noStripFuse,
-			"opt_wgt_cache":     !*noWgtCache,
-			"opt_quant_fusion":  !*noQuantFusion,
-			"opt_onchip_chain":  !*noOnchipChain,
-			"opt_lut_prefetch":  *lutPrefetch,
-			"max_halo_overhead": *maxHalo,
-			"freq_mhz":          *freq,
-			"verify":            *verify,
+			"pipeline":              *pipeline,
+			"sample":                effSample,
+			"quant_profile":         effCompileProf,
+			"quant_method":          effCompileMethod,
+			"quant_percentile":      effCompilePct,
+			"quant_weight_method":   effCompileWM,
+			"calib_max_samples":     effCompileMax,
+			"quant_bias_correction": *biasCorrection,
+			"quant_cle":             *enableCLE,
+			"dual_bank":             !*singleBank,
+			"opt_clear_tail":        !*noClearTail,
+			"opt_concat_fuse":       !*noConcatFuse,
+			"opt_strip_fuse":        !*noStripFuse,
+			"opt_wgt_cache":         !*noWgtCache,
+			"opt_quant_fusion":      !*noQuantFusion,
+			"opt_onchip_chain":      !*noOnchipChain,
+			"opt_lut_prefetch":      *lutPrefetch,
+			"max_halo_overhead":     *maxHalo,
+			"freq_mhz":              *freq,
+			"verify":                *verify,
 		}
 		if *compactHeads {
 			params["compact_heads"] = true
@@ -422,6 +673,27 @@ func main() {
 		fmt.Print(loc.T("cli.usage"))
 		os.Exit(1)
 	}
+}
+
+func inspectInputShape(ctx context.Context, client *coreclient.Client, onnxPath string) ([]int64, string) {
+	info, err := client.InspectModel(ctx, onnxPath)
+	if err != nil {
+		return nil, "auto"
+	}
+	sugg, _ := info["suggested_pipeline"].(string)
+	inputs, _ := info["inputs"].([]any)
+	if len(inputs) == 0 {
+		return nil, sugg
+	}
+	in0, _ := inputs[0].(map[string]any)
+	rawSh, _ := in0["shape"].([]any)
+	shape := make([]int64, 0, len(rawSh))
+	for _, d := range rawSh {
+		if f, ok := d.(float64); ok {
+			shape = append(shape, int64(f))
+		}
+	}
+	return shape, sugg
 }
 
 func printJSON(v any) {

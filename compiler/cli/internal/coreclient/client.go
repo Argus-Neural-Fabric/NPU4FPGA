@@ -111,6 +111,26 @@ func (e *CoreError) Error() string {
 	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
 }
 
+// QuantizeRequest holds a quantization / calibration request for `anf-cc quantize`.
+type QuantizeRequest struct {
+	ONNXPath        string   `json:"onnx_path"`
+	OutDir          string   `json:"out_dir"`
+	Pipeline        string   `json:"pipeline,omitempty"`
+	CalibPath       string   `json:"calib_path,omitempty"`
+	Method          string   `json:"method,omitempty"`
+	Percentile      float64  `json:"percentile,omitempty"`
+	WeightMethod    string   `json:"weight_method,omitempty"`
+	MaxSamples      int      `json:"max_samples,omitempty"`
+	HistBins        int      `json:"hist_bins,omitempty"`
+	ProfilePath     string   `json:"profile_path,omitempty"`
+	BiasCorrection  bool     `json:"bias_correction,omitempty"`
+	CLE             bool     `json:"cle,omitempty"`
+	Sensitivity     bool     `json:"sensitivity,omitempty"`
+	SensitivityTopK int      `json:"sensitivity_top_k,omitempty"`
+	DumpOutputsPath string   `json:"dump_outputs_path,omitempty"`
+	LayerOverrides  []string `json:"layer_overrides,omitempty"`
+}
+
 // CompileRequest holds a dynamic schema-driven compilation request.
 type CompileRequest struct {
 	Target       string         `json:"target"`
@@ -357,7 +377,7 @@ func BuildCompileArgs(req CompileRequest) []string {
 		case bool:
 			formatted = strconv.FormatBool(x)
 		case string:
-			if k == "sample" {
+			if k == "sample" || k == "quant_profile" {
 				x = SanitizeInputPath(x)
 			} else {
 				x = strings.TrimSpace(sanitizeArg(x))
@@ -380,9 +400,72 @@ func BuildCompileArgs(req CompileRequest) []string {
 	return args
 }
 
+// BuildQuantizeArgs translates a QuantizeRequest into `anf-cc quantize` CLI args.
+func BuildQuantizeArgs(req QuantizeRequest) []string {
+	args := []string{
+		"quantize",
+		"--onnx", SanitizeInputPath(req.ONNXPath),
+		"--out", SanitizeInputPath(req.OutDir),
+		"--json-events",
+	}
+	if req.Pipeline != "" {
+		args = append(args, "--pipeline", sanitizeArg(req.Pipeline))
+	}
+	if req.CalibPath != "" {
+		args = append(args, "--calib", SanitizeInputPath(req.CalibPath))
+	}
+	if req.Method != "" {
+		args = append(args, "--method", sanitizeArg(req.Method))
+	}
+	if req.Percentile > 0 {
+		args = append(args, "--percentile", strconv.FormatFloat(req.Percentile, 'f', -1, 64))
+	}
+	if req.WeightMethod != "" {
+		args = append(args, "--weight-method", sanitizeArg(req.WeightMethod))
+	}
+	if req.MaxSamples > 0 {
+		args = append(args, "--max-samples", strconv.Itoa(req.MaxSamples))
+	}
+	if req.HistBins > 0 {
+		args = append(args, "--hist-bins", strconv.Itoa(req.HistBins))
+	}
+	if req.ProfilePath != "" {
+		args = append(args, "--profile", SanitizeInputPath(req.ProfilePath))
+	}
+	if req.BiasCorrection {
+		args = append(args, "--bias-correction")
+	}
+	if req.CLE {
+		args = append(args, "--cle")
+	}
+	if req.Sensitivity {
+		args = append(args, "--sensitivity")
+		if req.SensitivityTopK > 0 {
+			args = append(args, "--sensitivity-top-k", strconv.Itoa(req.SensitivityTopK))
+		}
+	}
+	if req.DumpOutputsPath != "" {
+		args = append(args, "--dump-outputs", SanitizeInputPath(req.DumpOutputsPath))
+	}
+	for _, ov := range req.LayerOverrides {
+		if strings.TrimSpace(ov) != "" {
+			args = append(args, "--layer-override", sanitizeArg(ov))
+		}
+	}
+	return args
+}
+
+// QuantizeStream runs `anf-cc quantize --json-events` and streams NDJSON progress/result events.
+func (c *Client) QuantizeStream(ctx context.Context, req QuantizeRequest, onEvent func(CoreEvent)) (*CoreEvent, error) {
+	return c.runStream(ctx, BuildQuantizeArgs(req), onEvent)
+}
+
 // CompileStream runs `anf-cc compile --json-events` and invokes onEvent for each NDJSON event.
 func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent func(CoreEvent)) (*CoreEvent, error) {
-	args := BuildCompileArgs(req)
+	return c.runStream(ctx, BuildCompileArgs(req), onEvent)
+}
+
+func (c *Client) runStream(ctx context.Context, args []string, onEvent func(CoreEvent)) (*CoreEvent, error) {
 	cmd := exec.CommandContext(ctx, c.CoreBin, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

@@ -79,6 +79,12 @@ func TestExtractSubcommand(t *testing.T) {
 			wantFlags: []string{"--foo"},
 		},
 		{
+			name:      "quantize subcommand with calib method and override flags",
+			args:      []string{"--method", "entropy", "quantize", "--onnx", "m.onnx", "--out", "qout", "--calib", "imgs/"},
+			wantSub:   "quantize",
+			wantFlags: []string{"--method", "entropy", "--onnx", "m.onnx", "--out", "qout", "--calib", "imgs/"},
+		},
+		{
 			name:      "flags only defaults to tui",
 			args:      []string{"--lang", "zh-CN", "--onnx", "m.onnx"},
 			wantSub:   "tui",
