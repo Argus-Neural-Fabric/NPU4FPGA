@@ -1,5 +1,6 @@
 #include "anf/analyzer.hpp"
 #include "anf/anf_isa.hpp"
+#include "anf/calib_loader.hpp"
 #include "anf/command_ir.hpp"
 #include "anf/compiler.hpp"
 #include "anf/compact.hpp"
@@ -11,6 +12,7 @@
 #include "anf/math_quant.hpp"
 #include "anf/npy_npz.hpp"
 #include "anf/program_builder.hpp"
+#include "anf/quant_engine.hpp"
 #include "anf/quant_fusion.hpp"
 #include "anf/schedule_verifier.hpp"
 #include "anf/target_registry.hpp"
@@ -2191,12 +2193,262 @@ static void test_compact_store() {
     ANF_CHECK_EQ(count,1);
 }
 
+static void test_npz_and_calib_loader() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_calib_loader";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir / "samples");
+
+    const std::vector<int64_t> sh1 = {1, 2, 2, 2};
+    std::vector<float> s0 = {0.1f, 0.2f, 0.3f, 0.4f, -0.1f, -0.2f, -0.3f, -0.4f};
+    std::vector<float> s1 = {1.0f, 1.1f, 1.2f, 1.3f, -1.0f, -1.1f, -1.2f, -1.3f};
+    std::vector<float> s2 = {2.0f, 2.1f, 2.2f, 2.3f, -2.0f, -2.1f, -2.2f, -2.3f};
+
+    auto f0 = tmp_dir / "samples" / "00_a.npy";
+    auto f1 = tmp_dir / "samples" / "01_b.npy";
+    auto f2 = tmp_dir / "samples" / "02_c.npy";
+    write_npy(f0.string(), "<f4", sh1, s0.data(), s0.size() * sizeof(float));
+    write_npy(f1.string(), "<f4", sh1, s1.data(), s1.size() * sizeof(float));
+    write_npy(f2.string(), "<f4", sh1, s2.data(), s2.size() * sizeof(float));
+
+    // 1. Directory loading + deterministic sort + max_samples cap
+    auto ds_dir = load_calibration_dataset((tmp_dir / "samples").string(), sh1, 2);
+    ANF_CHECK(ds_dir.mode == "npy_directory");
+    ANF_CHECK_EQ(ds_dir.samples.size(), 2u);
+    ANF_CHECK(ds_dir.samples[0].name == "00_a.npy");
+    ANF_CHECK(ds_dir.samples[1].name == "01_b.npy");
+    ANF_CHECK(ds_dir.samples[0].nchw == s0);
+    ANF_CHECK(ds_dir.samples[1].nchw == s1);
+
+    // 2. NPZ roundtrip + loading
+    auto to_raw = [](const std::vector<float>& v) {
+        std::vector<uint8_t> r(v.size() * sizeof(float));
+        std::memcpy(r.data(), v.data(), r.size());
+        return r;
+    };
+    auto npz_path = tmp_dir / "calib.npz";
+    write_npz_stored(npz_path.string(), {
+        {"s_b", "<f4", sh1, to_raw(s1)},
+        {"s_a", "<f4", sh1, to_raw(s0)},
+    });
+    auto ds_npz = load_calibration_dataset(npz_path.string(), sh1);
+    ANF_CHECK(ds_npz.mode == "npz_archive");
+    ANF_CHECK_EQ(ds_npz.samples.size(), 2u);
+    ANF_CHECK(ds_npz.samples[0].name == "s_a");
+    ANF_CHECK(ds_npz.samples[0].nchw == s0);
+    ANF_CHECK(ds_npz.samples[1].name == "s_b");
+    ANF_CHECK(ds_npz.samples[1].nchw == s1);
+
+    // 3. Batched .npy [3, 2, 2, 2]
+    std::vector<float> batch;
+    batch.insert(batch.end(), s0.begin(), s0.end());
+    batch.insert(batch.end(), s1.begin(), s1.end());
+    batch.insert(batch.end(), s2.begin(), s2.end());
+    auto batch_path = tmp_dir / "batch.npy";
+    write_npy(batch_path.string(), "<f4", {3, 2, 2, 2}, batch.data(), batch.size() * sizeof(float));
+    auto ds_batch = load_calibration_dataset(batch_path.string(), sh1);
+    ANF_CHECK(ds_batch.mode == "npy_batch");
+    ANF_CHECK_EQ(ds_batch.samples.size(), 3u);
+    ANF_CHECK(ds_batch.samples[2].nchw == s2);
+
+    // 4. Text manifest list
+    auto txt_path = tmp_dir / "list.txt";
+    {
+        std::ofstream ofs(txt_path);
+        ofs << "# comment line\n\nsamples/02_c.npy\nsamples/00_a.npy\n";
+    }
+    auto ds_list = load_calibration_dataset(txt_path.string(), sh1);
+    ANF_CHECK(ds_list.mode == "manifest_list");
+    ANF_CHECK_EQ(ds_list.samples.size(), 2u);
+    ANF_CHECK(ds_list.samples[0].nchw == s2);
+    ANF_CHECK(ds_list.samples[1].nchw == s0);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_npz_and_calib_loader\n";
+}
+
+static void test_quant_methods_and_overrides() {
+    // Distribution with 99.9% values in [0, 1.0] and 0.1% extreme outlier at 50.0
+    const int bins = 2048;
+    const double absmax = 50.0;
+    std::vector<uint64_t> hist(bins, 0ULL);
+    for (int i = 0; i < 40; ++i) hist[i] = 2500ULL;  // ~100,000 samples in [0, ~1.0]
+    hist[bins - 1] = 10ULL;                          // 10 extreme outliers near 50.0
+
+    double s_mm = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::MinMax);
+    double s_p99 = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::Percentile, 99.9);
+    double s_kl = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::EntropyKL);
+    double s_mse = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::MSE);
+
+    ANF_CHECK(s_mm > 0.35);
+    ANF_CHECK(s_p99 < s_mm * 0.25);
+    ANF_CHECK(s_kl < s_mm * 0.50);
+    ANF_CHECK(s_mse < s_mm);
+
+    auto ov = parse_layer_override_spec("*head*:method=percentile,percentile=99.9,weight=per_channel_mse");
+    ANF_CHECK(ov.pattern == "*head*");
+    ANF_CHECK(ov.act_method.has_value() && *ov.act_method == ActCalibMethod::Percentile);
+    ANF_CHECK(ov.percentile.has_value() && std::fabs(*ov.percentile - 99.9) < 1e-6);
+    ANF_CHECK(ov.weight_method.has_value() && *ov.weight_method == WeightQuantMethod::PerChannelMSE);
+    ANF_CHECK(matches_layer_pattern(ov.pattern, "det_head_0", "out0", "Conv"));
+    ANF_CHECK(matches_layer_pattern("op:Add", "add_3", "t3", "Add"));
+    ANF_CHECK(!matches_layer_pattern("op:Add", "conv_3", "t3", "Conv"));
+    std::cout << "[PASS] test_quant_methods_and_overrides\n";
+}
+
+static void test_unified_classification_bn_add_vm() {
+    // Build a synthetic classification ONNX with Conv + BN + Relu -> Conv + Add (mismatched scales!) + Relu -> GAP -> Flatten -> Gemm
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_unified_cls";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "synth_cls_bn_add.onnx";
+    auto quant_dir = tmp_dir / "quant_out";
+    auto bundle_dir = tmp_dir / "bundle_out";
+    auto dump_npz = tmp_dir / "dequant_out.npz";
+
+    std::vector<uint8_t> graph;
+    pb_emit::write_str(graph, 2, "synth_cls_bn_add");
+
+    const int C = 16, H = 8, W = 8, NUM_CLS = 16;
+    auto vi_in = pb_emit::make_value_info("input", {1, C, H, W});
+    pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+    // Conv1: 3x3, C->C + BN + Relu
+    std::vector<float> w1(static_cast<size_t>(C) * C * 9, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        for (int i = 0; i < C; ++i) {
+            for (int k = 0; k < 9; ++k) {
+                w1[(static_cast<size_t>(o) * C + i) * 9 + k] =
+                    ((o == i && k == 4) ? 0.6f : 0.0f) + ((o * 5 + i * 3 + k) % 7 - 3) * 0.02f;
+            }
+        }
+    }
+    std::vector<float> b1(C, 0.1f);
+    std::vector<float> bn_g(C, 1.2f), bn_b(C, 0.05f), bn_m(C, 0.02f), bn_v(C, 0.8f);
+    // Conv2: 1x1, C->C with 6x larger scale to force Add scale mismatch!
+    std::vector<float> w2(static_cast<size_t>(C) * C, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        for (int i = 0; i < C; ++i) {
+            w2[static_cast<size_t>(o) * C + i] = ((o == i) ? 3.2f : ((o + i) % 5 - 2) * 0.12f);
+        }
+    }
+    std::vector<float> b2(C, -0.2f);
+    // Gemm: [NUM_CLS, C]
+    std::vector<float> w3(static_cast<size_t>(NUM_CLS) * C, 0.0f);
+    for (int o = 0; o < NUM_CLS; ++o) {
+        for (int i = 0; i < C; ++i) {
+            w3[static_cast<size_t>(o) * C + i] = ((o == i) ? 0.8f : ((o * 3 + i) % 5 - 2) * 0.05f);
+        }
+    }
+    std::vector<float> b3(NUM_CLS, 0.05f);
+
+    auto add_init = [&](const std::string& name, const std::vector<int64_t>& dims, const std::vector<float>& vals) {
+        auto t = pb_emit::make_float_tensor(name, dims, vals);
+        pb_emit::write_bytes(graph, 5, t.data(), t.size());
+    };
+    add_init("w1", {C, C, 3, 3}, w1);
+    add_init("b1", {C}, b1);
+    add_init("bn_g", {C}, bn_g);
+    add_init("bn_b", {C}, bn_b);
+    add_init("bn_m", {C}, bn_m);
+    add_init("bn_v", {C}, bn_v);
+    add_init("w2", {C, C, 1, 1}, w2);
+    add_init("b2", {C}, b2);
+    add_init("w3", {NUM_CLS, C}, w3);
+    add_init("b3", {NUM_CLS}, b3);
+
+    auto add_node = [&](const std::vector<uint8_t>& n) { pb_emit::write_bytes(graph, 1, n.data(), n.size()); };
+    add_node(pb_emit::make_node("Conv", "conv1", {"input", "w1", "b1"}, {"c1"}, {
+        pb_emit::make_attr_ints("kernel_shape", {3, 3}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {1, 1, 1, 1}),
+    }));
+    add_node(pb_emit::make_node("BatchNormalization", "bn1", {"c1", "bn_g", "bn_b", "bn_m", "bn_v"}, {"b1_out"}));
+    add_node(pb_emit::make_node("Relu", "relu1", {"b1_out"}, {"r1"}));
+    add_node(pb_emit::make_node("Conv", "conv2", {"r1", "w2", "b2"}, {"c2"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    }));
+    add_node(pb_emit::make_node("Add", "add1", {"r1", "c2"}, {"a1"}));
+    add_node(pb_emit::make_node("Relu", "relu2", {"a1"}, {"r2"}));
+    add_node(pb_emit::make_node("GlobalAveragePool", "gap1", {"r2"}, {"g1"}));
+    add_node(pb_emit::make_node("Flatten", "flat1", {"g1"}, {"f1"}));
+    {
+        std::vector<uint8_t> attr_tb;
+        pb_emit::write_str(attr_tb, 1, "transB");
+        pb_emit::write_int(attr_tb, 3, 1);
+        pb_emit::write_int(attr_tb, 20, 2);  // INT
+        add_node(pb_emit::make_node("Gemm", "fc1", {"f1", "w3", "b3"}, {"logits"}, {attr_tb}));
+    }
+
+    auto vi_out = pb_emit::make_value_info("logits", {1, NUM_CLS});
+    pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+    std::vector<uint8_t> model_bytes;
+    pb_emit::write_int(model_bytes, 1, 8);
+    pb_emit::write_bytes(model_bytes, 7, graph.data(), graph.size());
+    {
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(model_bytes, 8, oi.data(), oi.size());
+    }
+    {
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(model_bytes.data()), static_cast<std::streamsize>(model_bytes.size()));
+    }
+
+    // Create 3-sample calibration batch .npy
+    std::vector<float> batch(static_cast<size_t>(3) * C * H * W);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i] = static_cast<float>(std::sin(static_cast<double>(i) * 0.13) * 1.5);
+    }
+    auto calib_path = tmp_dir / "calib_3.npy";
+    write_npy(calib_path.string(), "<f4", {3, C, H, W}, batch.data(), batch.size() * sizeof(float));
+
+    // Stage 1: anf quantize (MSE + per_channel_mse + dump outputs)
+    QuantConfig qcfg;
+    qcfg.pipeline = "auto";
+    qcfg.calib_path = calib_path.string();
+    qcfg.act_method = ActCalibMethod::MSE;
+    qcfg.weight_method = WeightQuantMethod::PerChannelMSE;
+    qcfg.dump_outputs_path = dump_npz.string();
+    auto qout = quantize_onnx_model(onnx_path.string(), quant_dir.string(), qcfg);
+    ANF_CHECK(qout.at("ok").as_bool());
+    ANF_CHECK(qout.at("summary").at("pipeline").as_string() == "classification");
+    ANF_CHECK_EQ(qout.at("summary").at("calib_samples").as_int(), 3);
+    ANF_CHECK(qout.at("summary").at("output_sqnr_db").as_double() > 25.0);
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_profile.json"));
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_report.json"));
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_report.md"));
+    ANF_CHECK(std::filesystem::exists(dump_npz));
+    auto dumped = read_npz(dump_npz.string());
+    ANF_CHECK_EQ(dumped.size(), 6u);  // 3 samples * (dequant + fp32)
+
+    // Stage 2: compile using frozen quant_profile.json and verify bit-exact on AnfVm!
+    CompileOptions copts;
+    copts.onnx_path = onnx_path.string();
+    copts.out_dir = bundle_dir.string();
+    copts.sample_path = calib_path.string();
+    copts.quant_profile_path = (quant_dir / "quant_profile.json").string();
+    auto manifest = compile_kv260(copts);
+    ANF_CHECK(manifest.contains("quant_summary"));
+    auto vm = verify_bundle_vm(bundle_dir.string());
+    ANF_CHECK(vm.at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_unified_classification_bn_add_vm (output SQNR="
+              << qout.at("summary").at("output_sqnr_db").as_double() << " dB, VM=PASS)\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
     test_isa_roundtrip_and_deps();
     test_wp486_reject();
     test_npy_roundtrip();
+    test_npz_and_calib_loader();
+    test_quant_methods_and_overrides();
+    test_unified_classification_bn_add_vm();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();

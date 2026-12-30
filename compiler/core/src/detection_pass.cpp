@@ -8,6 +8,7 @@
 #include "anf/memory_planner.hpp"
 #include "anf/npy_npz.hpp"
 #include "anf/program_builder.hpp"
+#include "anf/quant_engine.hpp"
 #include "anf/quant_fusion.hpp"
 
 #include <algorithm>
@@ -518,196 +519,6 @@ void emit_rescale(ProgramBuilder& pb, double src_scale, int base,
     if (elide_identity && is_identity_lut(table)) return;
     LutId lid = pb.register_lut(table);
     pb.emit_vector(isa::OP_G_ACT_LUT, base, base, rows, w, c, -1, false, 0, false, false, lid);
-}
-
-FoldedConvWeights fold_conv_weights(const onnx::Node& node, const onnx::Node* bn,
-                                    const std::map<std::string, onnx::TensorData>& const_map) {
-    int64_t group = node.get_int("group", 1);
-    auto dil = node.get_ints("dilations", {1, 1});
-    std::string auto_pad = node.get_string("auto_pad", "NOTSET");
-    if (group != 1 || dil != std::vector<int64_t>{1, 1} ||
-        (auto_pad != "NOTSET" && auto_pad != "VALID")) {
-        throw CompilerError("ANF_E_CONV_GEOM", "Unsupported convolution geometry: " + node.name);
-    }
-
-    const auto& wt = const_map.at(node.inputs[1]);
-    auto w = wt.to_double();
-    bool transpose = (node.op_type == "ConvTranspose");
-    int d0 = static_cast<int>(wt.dims[0]);
-    int d1 = static_cast<int>(wt.dims[1]);
-    int d2 = static_cast<int>(wt.dims[2]);
-    int d3 = static_cast<int>(wt.dims[3]);
-    int co = transpose ? d1 : d0;
-
-    std::vector<double> b(co, 0.0);
-    if (node.inputs.size() > 2 && !node.inputs[2].empty() && const_map.count(node.inputs[2])) {
-        b = const_map.at(node.inputs[2]).to_double();
-    }
-
-    if (bn != nullptr) {
-        auto gamma = const_map.at(bn->inputs[1]).to_double();
-        auto beta  = const_map.at(bn->inputs[2]).to_double();
-        auto mean  = const_map.at(bn->inputs[3]).to_double();
-        auto var   = const_map.at(bn->inputs[4]).to_double();
-        double eps = bn->get_float_as_double("epsilon", 1e-5);
-        for (int c = 0; c < co; ++c) {
-            double gain = gamma[c] / std::sqrt(var[c] + eps);
-            b[c] = (b[c] - mean[c]) * gain + beta[c];
-            if (transpose) {
-                for (int ic = 0; ic < d0; ++ic) {
-                    for (int hw = 0; hw < d2 * d3; ++hw) {
-                        w[(static_cast<size_t>(ic) * d1 + c) * (d2 * d3) + hw] *= gain;
-                    }
-                }
-            } else {
-                for (int rem = 0; rem < d1 * d2 * d3; ++rem) {
-                    w[static_cast<size_t>(c) * (d1 * d2 * d3) + rem] *= gain;
-                }
-            }
-        }
-    }
-
-    auto st = node.get_ints("strides", {1, 1});
-    auto pd = node.get_ints("pads", {0, 0, 0, 0});
-    FoldedConvWeights out;
-    out.pads = {static_cast<int>(pd[0]), static_cast<int>(pd[1]),
-                static_cast<int>(pd.size() > 2 ? pd[2] : pd[0]),
-                static_cast<int>(pd.size() > 3 ? pd[3] : pd[1])};
-    out.sh = static_cast<int>(st[0]);
-    out.sw = static_cast<int>(st[1]);
-
-    if (transpose) {
-        int block = d2;
-        auto op = node.get_ints("output_padding");
-        bool any_pad = (out.pads[0] || out.pads[1] || out.pads[2] || out.pads[3]);
-        bool any_op = std::any_of(op.begin(), op.end(), [](int64_t v) { return v != 0; });
-        if ((block != 1 && block != 2 && block != 4) || d3 != block ||
-            out.sh != block || out.sw != block || any_pad || any_op ||
-            node.find_attr("output_shape") != nullptr ||
-            (block > 1 && (co % 16 != 0))) {
-            throw CompilerError("ANF_E_CONVT", "ConvTranspose requires non-overlapping k=s=1/2/4 and no padding");
-        }
-        // IOHW [ic, oc, dy, dx] -> [dy, dx, oc, ic] -> [block*block*co, ic, 1, 1]
-        out.block = block;
-        out.co_eff = block * block * co;
-        out.ci = d0;
-        out.kh = 1;
-        out.kw = 1;
-        out.w.resize(static_cast<size_t>(out.co_eff) * d0);
-        for (int dy = 0; dy < block; ++dy) {
-            for (int dx = 0; dx < block; ++dx) {
-                for (int oc = 0; oc < co; ++oc) {
-                    int r = ((dy * block + dx) * co) + oc;
-                    for (int ic = 0; ic < d0; ++ic) {
-                        out.w[static_cast<size_t>(r) * d0 + ic] =
-                            w[((static_cast<size_t>(ic) * co + oc) * block + dy) * block + dx];
-                    }
-                }
-            }
-        }
-        out.b.resize(out.co_eff);
-        for (int t = 0; t < block * block; ++t) {
-            for (int oc = 0; oc < co; ++oc) out.b[t * co + oc] = b[oc];
-        }
-        out.sh = 1;
-        out.sw = 1;
-    } else {
-        out.block = 1;
-        out.co_eff = d0;
-        out.ci = d1;
-        out.kh = d2;
-        out.kw = d3;
-        out.w = std::move(w);
-        out.b = std::move(b);
-    }
-    return out;
-}
-
-ConvSpec prepare_conv_spec(int idx, const std::string& in_name, const std::string& out_name,
-                           const DetTensor& x, int64_t addr, const FoldedConvWeights& fw,
-                           bool has_act, const std::string& act_kind, double act_alpha,
-                           int wgt_ping_usable = WGT_PING_USABLE) {
-    bool relu = has_act && (act_kind == "Relu");
-    auto qr = quant_conv_per_ch(x.data, x.scale, fw.w, fw.co_eff, fw.ci, fw.kh, fw.kw,
-                                fw.b, fw.sh, fw.sw, fw.pads[0], fw.pads[1], fw.pads[2], fw.pads[3],
-                                relu);
-    TensorI8 q = std::move(qr.out);
-    double step = qr.out_scale;
-    int h = q.h, width = q.w, co = q.c;
-    int channels = co / (fw.block * fw.block);
-    if (width > 2048 || fw.kh > 255 || fw.kw > 255 || fw.sh > 255 || fw.sw > 255) {
-        throw CompilerError("ANF_E_CONV_DIM", "Convolution dimensions exceed ANF-ISA v1 fields");
-    }
-
-    bool use_lut = has_act && !relu;
-    std::array<int8_t, 256> lut{};
-    if (use_lut) {
-        double out_step = (act_kind == "Sigmoid") ? (1.0 / 127.0) : step;
-        lut = activation_table(act_kind, step, out_step, act_alpha);
-        for (auto& v : q.data) v = lut[static_cast<uint8_t>(v)];
-        step = out_step;
-    }
-
-    if (fw.block > 1) {
-        // q: [h, width, block, block, channels] -> [h, block, width, block, channels] -> [h*block, width*block, channels]
-        TensorI8 d2s;
-        d2s.h = h * fw.block;
-        d2s.w = width * fw.block;
-        d2s.c = channels;
-        d2s.data.resize(q.data.size());
-        for (int y = 0; y < h; ++y) {
-            for (int xw = 0; xw < width; ++xw) {
-                for (int dy = 0; dy < fw.block; ++dy) {
-                    for (int dx = 0; dx < fw.block; ++dx) {
-                        for (int ch = 0; ch < channels; ++ch) {
-                            int src_c = (dy * fw.block + dx) * channels + ch;
-                            d2s.at(y * fw.block + dy, xw * fw.block + dx, ch) = q.at(y, xw, src_c);
-                        }
-                    }
-                }
-            }
-        }
-        q = std::move(d2s);
-    }
-
-    ConvSpec sp;
-    sp.idx = idx;
-    sp.in_name = in_name;
-    sp.out_name = out_name;
-    sp.in_shape = {x.data.h, x.data.w, x.data.c};
-    sp.out_shape = {q.h, q.w, q.c};
-    sp.conv_h = h;
-    sp.conv_w = width;
-    sp.conv_co = co;
-    sp.block = fw.block;
-    sp.kh = fw.kh;
-    sp.kw = fw.kw;
-    sp.sh = fw.sh;
-    sp.sw = fw.sw;
-    sp.pads = fw.pads;
-    sp.qw = std::move(qr.qw);
-    sp.bias = std::move(qr.bias);
-    sp.scales = std::move(qr.scales);
-    sp.shift = qr.shift;
-    sp.relu = relu;
-    sp.use_lut = use_lut;
-    sp.lut = lut;
-    sp.out_tensor = {std::move(q), step, addr, (use_lut && fw.block == 1) ? lut[0] : int8_t(0)};
-
-    int cin_blks = ceil_div(x.data.c, 16);
-    int cout_blks = ceil_div(co, 16);
-    int bytes_per_oc_blk = cin_blks * fw.kh * fw.kw * 256 + 96;
-    int total_wgt_bytes = cout_blks * bytes_per_oc_blk;
-    sp.total_wgt_bytes = total_wgt_bytes;
-    sp.single_chunk = (total_wgt_bytes <= (wgt_ping_usable - 1024));
-    if (sp.single_chunk) {
-        auto pw = pack_weights(sp.qw, co, x.data.c, fw.kh, fw.kw,
-                                  nullptr, &sp.bias, &sp.scales);
-        sp.wgt_packed = std::move(pw.bytes);
-        sp.wgt_only_bytes = pw.w_only_bytes;
-        sp.wgt_nb = pw.oc_blks;
-    }
-    return sp;
 }
 
 struct TailAddRuntime {
@@ -1369,7 +1180,6 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     onnx::infer_shapes(model, dims);
     validate_compatibility_or_throw(model, "detection");
     const auto& graph = model.graph;
-    const auto& nodes = graph.nodes;
     auto const_map = graph.initializers;
 
     std::vector<std::string> outputs;
@@ -1394,263 +1204,175 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     };
 
     auto [ih0, iw0, ic0] = shape_hwc(inp);
-    std::vector<float> raw;
-    std::string cal_mode;
-    if (!opts.sample_path.empty()) {
-        auto arr = read_npy(opts.sample_path);
-        if (arr.descr != "<f4" || arr.shape != std::vector<int64_t>{1, ic0, ih0, iw0}) {
-            throw CompilerError("ANF_E_SAMPLE", "Calibration sample shape/dtype mismatch");
-        }
-        raw.resize(static_cast<size_t>(arr.numel()));
-        std::memcpy(raw.data(), arr.data.data(), arr.data.size());
-        cal_mode = "single_sample";
-    } else {
-        std::mt19937 rng(31);
-        std::normal_distribution<double> dist(0.0, 1.0);
-        raw.resize(static_cast<size_t>(ic0) * ih0 * iw0);
-        for (auto& v : raw) v = static_cast<float>(dist(rng));
-        cal_mode = "synthetic_seed31";
+
+    QuantConfig qcfg;
+    qcfg.pipeline = "detection";
+    qcfg.calib_path = opts.sample_path;
+    qcfg.act_method = parse_act_calib_method(opts.quant_method);
+    qcfg.percentile = opts.quant_percentile;
+    qcfg.weight_method = parse_weight_quant_method(opts.quant_weight_method);
+    qcfg.max_samples = opts.calib_max_samples;
+    qcfg.bias_correction = opts.quant_bias_correction;
+    qcfg.cle = opts.quant_cle;
+    for (const auto& spec : opts.layer_overrides) {
+        qcfg.overrides.push_back(parse_layer_override_spec(spec));
+    }
+
+    std::optional<QuantProfile> loaded_prof;
+    if (!opts.quant_profile_path.empty()) {
+        loaded_prof = QuantProfile::load_file(opts.quant_profile_path);
     }
 
     emit_progress(on_event, "quantize", 20, "log.stage.quantize");
-    // Transpose [1, C, H, W] -> [H, W, C] then symmetric quantize
-    std::vector<double> x_hwc_f(raw.size());
-    for (int y = 0; y < ih0; ++y) {
-        for (int x = 0; x < iw0; ++x) {
-            for (int c = 0; c < ic0; ++c) {
-                x_hwc_f[(static_cast<size_t>(y) * iw0 + x) * ic0 + c] =
-                    static_cast<double>(raw[(static_cast<size_t>(c) * ih0 + y) * iw0 + x]);
-            }
-        }
-    }
-    auto [x0_data, step0] = quantize_symmetric_int8(x_hwc_f.data(), x_hwc_f.size(), false);
+    auto qres = run_quantization(
+        model, dims, qcfg, opts.onnx_path,
+        loaded_prof ? &(*loaded_prof) : nullptr,
+        on_event);
+
+    const std::string& cal_mode = qres.profile.calib_mode;
+    const auto& raw = qres.sample0_fp32_nchw;
+
     DetTensor source;
-    source.data = {ih0, iw0, ic0, x0_data};
-    source.scale = step0;
+    source.data = qres.sample0_int8_tensors.at(inp);
+    source.scale = qres.profile.input_scale;
     source.addr = -1;
+    source.pad_value = 0;
 
     std::map<std::string, DetTensor*> tensors;
     tensors[inp] = &source;
 
-    std::map<std::string, std::vector<size_t>> raw_consumers;
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        for (const auto& k : nodes[i].inputs) raw_consumers[k].push_back(i);
-        if (nodes[i].op_type == "Constant") {
-            auto* va = nodes[i].find_attr("value");
-            if (va) const_map[nodes[i].outputs[0]] = va->t;
-        }
-    }
-
-    auto following_raw = [&](const std::string& key) -> int {
-        auto it = raw_consumers.find(key);
-        if (it != raw_consumers.end() && it->second.size() == 1 && !output_set.count(key)) {
-            return static_cast<int>(it->second[0]);
-        }
-        return -1;
-    };
-
-    std::set<size_t> skip;
     std::vector<DetOp> ops;
-    ops.reserve(nodes.size());
+    ops.reserve(qres.graph.ops.size());
 
-    // Pass 1: Fuse BN/Activation and compute exact INT8 golden tensors
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (skip.count(i) || nodes[i].op_type == "Constant") continue;
-        const auto& node = nodes[i];
-        std::string op_type = node.op_type;
-        std::string name = node.outputs[0];
-        const DetTensor& t_in = *tensors.at(node.inputs[0]);
+    // Pass 1: Materialize frozen quantized detection ops from unified quant_engine result
+    for (size_t oi = 0; oi < qres.graph.ops.size(); ++oi) {
+        const auto& qop = qres.graph.ops[oi];
+        const auto& lp = qres.profile.layers[oi];
 
-        if (op_type == "Conv" || op_type == "ConvTranspose") {
-            const onnx::Node* bn = nullptr;
-            int j = following_raw(name);
-            if (j >= 0 && nodes[j].op_type == "BatchNormalization") {
-                bn = &nodes[j];
-                if (bn->get_int("training_mode", 0)) {
-                    throw CompilerError("ANF_E_BN_TRAIN", "Training mode BatchNormalization unsupported");
-                }
-                skip.insert(static_cast<size_t>(j));
-                name = bn->outputs[0];
+        if (qop.kind == "Conv" || qop.kind == "ConvTranspose") {
+            const auto& sc = qres.solved_convs.at(qop.idx);
+            const auto& x_in_t = *tensors.at(qop.inputs[0]);
+            const auto& fw = qop.folded;
+            int conv_h = (x_in_t.data.h + fw.pads[0] + fw.pads[2] - fw.kh) / fw.sh + 1;
+            int conv_w = (x_in_t.data.w + fw.pads[1] + fw.pads[3] - fw.kw) / fw.sw + 1;
+            int co = fw.co_eff;
+            if (conv_w > 2048 || fw.kh > 255 || fw.kw > 255 || fw.sh > 255 || fw.sw > 255) {
+                throw CompilerError("ANF_E_CONV_DIM", "Convolution dimensions exceed ANF-ISA v1 fields");
             }
-            j = following_raw(name);
-            bool has_act = false;
-            std::string act_kind;
-            double act_alpha = 0.01;
-            if (j >= 0) {
-                const auto& an = nodes[j];
-                if (an.op_type == "Relu" || an.op_type == "Sigmoid" ||
-                    an.op_type == "HardSwish" || an.op_type == "LeakyRelu" ||
-                    an.op_type == "SiLU") {
-                    has_act = true;
-                    act_kind = an.op_type;
-                    if (act_kind != "Relu") act_alpha = an.get_float_as_double("alpha", 0.01);
-                    skip.insert(static_cast<size_t>(j));
-                    name = an.outputs[0];
-                }
+            const auto& q_out = qres.sample0_int8_tensors.at(qop.out_name);
+
+            ConvSpec sp;
+            sp.idx = static_cast<int>(ops.size());
+            sp.in_name = qop.inputs[0];
+            sp.out_name = qop.out_name;
+            sp.in_shape = {x_in_t.data.h, x_in_t.data.w, x_in_t.data.c};
+            sp.out_shape = {q_out.h, q_out.w, q_out.c};
+            sp.conv_h = conv_h;
+            sp.conv_w = conv_w;
+            sp.conv_co = co;
+            sp.block = fw.block;
+            sp.kh = fw.kh;
+            sp.kw = fw.kw;
+            sp.sh = fw.sh;
+            sp.sw = fw.sw;
+            sp.pads = fw.pads;
+            sp.qw = sc.qw;
+            sp.bias = sc.bias_i32;
+            sp.scales = sc.scales_u8;
+            sp.shift = sc.shift;
+            sp.relu = qop.relu;
+            sp.use_lut = sc.use_lut;
+            sp.lut = sc.lut;
+            sp.out_tensor = {q_out, lp.out_scale, -1, lp.pad_value};
+
+            int cin_blks = ceil_div(x_in_t.data.c, 16);
+            int cout_blks = ceil_div(co, 16);
+            int bytes_per_oc_blk = cin_blks * fw.kh * fw.kw * 256 + 96;
+            int total_wgt_bytes = cout_blks * bytes_per_oc_blk;
+            sp.total_wgt_bytes = total_wgt_bytes;
+            int wgt_ping_usable = WGT_HALF_SIZE - kLutBytes;
+            sp.single_chunk = (total_wgt_bytes <= (wgt_ping_usable - 1024));
+            if (sp.single_chunk) {
+                auto pw = pack_weights(sp.qw, co, x_in_t.data.c, fw.kh, fw.kw,
+                                       nullptr, &sp.bias, &sp.scales);
+                sp.wgt_packed = std::move(pw.bytes);
+                sp.wgt_only_bytes = pw.w_only_bytes;
+                sp.wgt_nb = pw.oc_blks;
             }
-            if (!has_act && raw_consumers[name].size() == 2 && !output_set.count(name)) {
-                auto u = raw_consumers[name][0];
-                auto z = raw_consumers[name][1];
-                if (u > z) std::swap(u, z);
-                if (nodes[u].op_type == "Sigmoid" && nodes[z].op_type == "Mul" &&
-                    following_raw(nodes[u].outputs[0]) == static_cast<int>(z)) {
-                    std::set<std::string> mul_in(nodes[z].inputs.begin(), nodes[z].inputs.end());
-                    if (mul_in == std::set<std::string>{name, nodes[u].outputs[0]}) {
-                        has_act = true;
-                        act_kind = "SiLU";
-                        act_alpha = 0.0;
-                        skip.insert(u);
-                        skip.insert(z);
-                        name = nodes[z].outputs[0];
-                    }
-                }
+            if (sp.out_shape != shape_hwc(qop.out_name)) {
+                throw CompilerError("ANF_E_SHAPE_MISMATCH", "Shape mismatch at " + qop.out_name);
             }
-            auto fw = fold_conv_weights(node, bn, const_map);
             DetOp dop;
             dop.kind = "Conv";
-            dop.conv = prepare_conv_spec(static_cast<int>(ops.size()), node.inputs[0], name,
-                                         t_in, -1, fw, has_act, act_kind, act_alpha,
-                                         WGT_HALF_SIZE - kLutBytes);
-            if (dop.conv.out_shape != shape_hwc(name)) {
-                throw CompilerError("ANF_E_SHAPE_MISMATCH", "Shape mismatch at " + name);
-            }
+            dop.conv = std::move(sp);
             ops.push_back(std::move(dop));
-            tensors[name] = &ops.back().conv.out_tensor;
-        } else if (op_type == "Concat") {
-            int64_t axis = node.get_int("axis", 0);
-            if (axis != 1 && axis != -3) throw CompilerError("ANF_E_CONCAT", "Concat axis must be channel");
-            std::vector<const DetTensor*> xs;
-            for (const auto& k : node.inputs) xs.push_back(tensors.at(k));
-            int ch = xs[0]->data.h, cw = xs[0]->data.w, cc = 0;
-            double step = 0.0;
-            for (const auto* t : xs) {
-                if (t->data.h != ch || t->data.w != cw || (t->data.c % 16) != 0) {
-                    throw CompilerError("ANF_E_CONCAT", "Concat requires equal H,W and 16-aligned channels");
-                }
-                cc += t->data.c;
-                if (t->scale > step) step = t->scale;
-            }
+            tensors[qop.out_name] = &ops.back().conv.out_tensor;
+        } else if (qop.kind == "Concat") {
             DetOp dop;
             dop.kind = "Concat";
-            dop.inputs = node.inputs;
-            dop.out_name = name;
-            dop.out_tensor.scale = step;
+            dop.inputs = qop.inputs;
+            dop.out_name = qop.out_name;
+            dop.out_tensor.data = qres.sample0_int8_tensors.at(qop.out_name);
+            dop.out_tensor.scale = lp.out_scale;
             dop.out_tensor.addr = -1;
-            dop.out_tensor.data = {ch, cw, cc, std::vector<int8_t>(static_cast<size_t>(ch) * cw * cc)};
-            for (int y = 0; y < ch; ++y) {
-                for (int x = 0; x < cw; ++x) {
-                    int co_off = 0;
-                    for (const auto* t : xs) {
-                        for (int c = 0; c < t->data.c; ++c) {
-                            double q = rint_even(static_cast<double>(t->data.at(y, x, c)) * t->scale / step);
-                            dop.out_tensor.data.at(y, x, co_off + c) = static_cast<int8_t>(q);
-                        }
-                        co_off += t->data.c;
-                    }
-                }
-            }
+            dop.out_tensor.pad_value = lp.pad_value;
             ops.push_back(std::move(dop));
-            tensors[name] = &ops.back().out_tensor;
-        } else if (op_type == "MaxPool") {
-            auto ks = node.get_ints("kernel_shape");
-            auto st = node.get_ints("strides", {1, 1});
-            auto pd = node.get_ints("pads", {0, 0, 0, 0});
-            int kh = static_cast<int>(ks[0]), kw = static_cast<int>(ks[1]);
-            int sh = static_cast<int>(st[0]), sw = static_cast<int>(st[1]);
-            int pt = static_cast<int>(pd[0]), pl = static_cast<int>(pd[1]);
-            int pb_p = static_cast<int>(pd.size() > 2 ? pd[2] : pt);
-            int pr_p = static_cast<int>(pd.size() > 3 ? pd[3] : pl);
-            int ho = (t_in.data.h + pt + pb_p - kh) / sh + 1;
-            int wo = (t_in.data.w + pl + pr_p - kw) / sw + 1;
+            tensors[qop.out_name] = &ops.back().out_tensor;
+        } else if (qop.kind == "MaxPool") {
             DetOp dop;
             dop.kind = "MaxPool";
-            dop.in0 = node.inputs[0];
-            dop.out_name = name;
-            dop.kh = kh; dop.kw = kw; dop.sh = sh; dop.sw = sw; dop.pt = pt; dop.pl = pl;
-            dop.out_tensor.data = hw_maxpool_nhwc(t_in.data, ho, wo, kh, kw, sh, sw, pt, pl);
-            dop.out_tensor.scale = t_in.scale;
+            dop.in0 = qop.inputs[0];
+            dop.out_name = qop.out_name;
+            dop.kh = qop.kh; dop.kw = qop.kw; dop.sh = qop.sh; dop.sw = qop.sw;
+            dop.pt = qop.pt; dop.pl = qop.pl;
+            dop.out_tensor.data = qres.sample0_int8_tensors.at(qop.out_name);
+            dop.out_tensor.scale = lp.out_scale;
             dop.out_tensor.addr = -1;
-            dop.out_tensor.pad_value = t_in.pad_value;
+            dop.out_tensor.pad_value = lp.pad_value;
             ops.push_back(std::move(dop));
-            tensors[name] = &ops.back().out_tensor;
-        } else if (op_type == "Add") {
-            const DetTensor& y_t = *tensors.at(node.inputs[1]);
-            double step = std::max(t_in.scale, y_t.scale);
+            tensors[qop.out_name] = &ops.back().out_tensor;
+        } else if (qop.kind == "Add") {
             DetOp dop;
             dop.kind = "Add";
-            dop.in0 = node.inputs[0];
-            dop.in1 = node.inputs[1];
-            dop.out_name = name;
-            dop.out_tensor.scale = step;
+            dop.in0 = qop.inputs[0];
+            dop.in1 = qop.inputs[1];
+            dop.out_name = qop.out_name;
+            dop.out_tensor.data = qres.sample0_int8_tensors.at(qop.out_name);
+            dop.out_tensor.scale = lp.out_scale;
             dop.out_tensor.addr = -1;
-            dop.out_tensor.data.h = t_in.data.h;
-            dop.out_tensor.data.w = t_in.data.w;
-            dop.out_tensor.data.c = t_in.data.c;
-            dop.out_tensor.data.data.resize(t_in.data.data.size());
-            for (size_t k = 0; k < t_in.data.data.size(); ++k) {
-                double sum = rint_even(static_cast<double>(t_in.data.data[k]) * t_in.scale / step) +
-                             rint_even(static_cast<double>(y_t.data.data[k]) * y_t.scale / step);
-                sum = std::max(-128.0, std::min(127.0, sum));
-                dop.out_tensor.data.data[k] = static_cast<int8_t>(sum);
-            }
-            double tail = rint_even(static_cast<double>(t_in.pad_value) * t_in.scale / step) +
-                          rint_even(static_cast<double>(y_t.pad_value) * y_t.scale / step);
-            dop.out_tensor.pad_value = static_cast<int8_t>(std::max(-128.0, std::min(127.0, tail)));
+            dop.out_tensor.pad_value = lp.pad_value;
             ops.push_back(std::move(dop));
-            tensors[name] = &ops.back().out_tensor;
-        } else if (op_type == "Resize") {
-            auto [oh, ow, oc] = shape_hwc(name);
-            int ih = t_in.data.h, iw = t_in.data.w, ic = t_in.data.c;
-            int sy = oh / ih, sx = ow / iw;
+            tensors[qop.out_name] = &ops.back().out_tensor;
+        } else if (qop.kind == "Resize") {
             DetOp dop;
             dop.kind = "Resize";
-            dop.in0 = node.inputs[0];
-            dop.out_name = name;
-            dop.sy = sy; dop.sx = sx;
-            dop.out_tensor.scale = t_in.scale;
+            dop.in0 = qop.inputs[0];
+            dop.out_name = qop.out_name;
+            dop.sy = qop.sy; dop.sx = qop.sx;
+            dop.out_tensor.data = qres.sample0_int8_tensors.at(qop.out_name);
+            dop.out_tensor.scale = lp.out_scale;
             dop.out_tensor.addr = -1;
-            dop.out_tensor.pad_value = t_in.pad_value;
-            dop.out_tensor.data = {oh, ow, oc, std::vector<int8_t>(static_cast<size_t>(oh) * ow * oc)};
-            for (int y = 0; y < oh; ++y) {
-                for (int x = 0; x < ow; ++x) {
-                    std::memcpy(&dop.out_tensor.data.at(y, x, 0),
-                                t_in.data.data.data() + t_in.data.idx(y / sy, x / sx, 0),
-                                static_cast<size_t>(ic));
-                }
-            }
+            dop.out_tensor.pad_value = lp.pad_value;
             ops.push_back(std::move(dop));
-            tensors[name] = &ops.back().out_tensor;
-        } else if (op_type == "Split") {
-            int offset = 0;
+            tensors[qop.out_name] = &ops.back().out_tensor;
+        } else if (qop.kind == "Split") {
             DetOp dop;
             dop.kind = "Split";
-            dop.in0 = node.inputs[0];
-            for (const auto& key : node.outputs) {
-                int cnt = shape_hwc(key)[2];
-                if (offset % 16 != 0) {
-                    throw CompilerError("ANF_E_SPLIT", "Split requires 16-aligned channel offsets");
-                }
+            dop.in0 = qop.inputs[0];
+            for (const auto& so : qop.split_outs) {
                 DetTensor out_t;
-                out_t.scale = t_in.scale;
+                out_t.scale = qres.profile.tensor_scales.at(so.name);
                 out_t.addr = -1;
-                out_t.data = {t_in.data.h, t_in.data.w, cnt,
-                              std::vector<int8_t>(static_cast<size_t>(t_in.data.h) * t_in.data.w * cnt)};
-                for (int y = 0; y < t_in.data.h; ++y) {
-                    for (int x = 0; x < t_in.data.w; ++x) {
-                        std::memcpy(&out_t.data.at(y, x, 0),
-                                    t_in.data.data.data() + t_in.data.idx(y, x, offset),
-                                    static_cast<size_t>(cnt));
-                    }
-                }
-                dop.split_outs.push_back({key, offset, cnt, std::move(out_t)});
-                offset += cnt;
+                out_t.pad_value = qres.tensor_pad_values.count(so.name) ? qres.tensor_pad_values.at(so.name) : 0;
+                out_t.data = qres.sample0_int8_tensors.at(so.name);
+                dop.split_outs.push_back({so.name, so.offset, so.count, std::move(out_t)});
             }
             ops.push_back(std::move(dop));
             for (auto& so : ops.back().split_outs) {
                 tensors[so.key] = &so.out_t;
             }
         } else {
-            throw CompilerError("ANF_E_UNSUPPORTED_OP", "Unsupported detection node " + op_type + ": " + node.name);
+            throw CompilerError("ANF_E_UNSUPPORTED_OP", "Unsupported detection node " + qop.kind + ": " + qop.name);
         }
     }
 
@@ -2699,6 +2421,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
 
     JsonValue extra = JsonValue::object();
     extra.set("calibration", cal_mode);
+    extra.set("quant_summary", qres.report.summary_json());
     extra.set("golden_layout", "outputs_in_manifest_order_nhwc16");
     extra.set("compile_opts", opts_j);
     extra.set("schedule", winner.sched_summary);

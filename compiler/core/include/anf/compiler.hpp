@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace anf {
 
@@ -16,7 +17,15 @@ struct CompileOptions {
     std::string out_dir;
     std::string target = "kv260";
     std::string pipeline = "auto";  // "auto", "classification", "detection"
-    std::string sample_path;
+    std::string sample_path;        // .npy, .npz, dir, or manifest list
+    std::string quant_profile_path; // optional frozen quant_profile.json
+    std::string quant_method = "minmax";
+    double quant_percentile = 99.99;
+    std::string quant_weight_method = "per_channel_minmax";
+    int calib_max_samples = 0;
+    bool quant_bias_correction = false;
+    bool quant_cle = false;
+    std::vector<std::string> layer_overrides;
     bool compact_heads = false;
     std::optional<double> nms_threshold;  // Shared confidence before NMS, not IoU
     bool dual_bank = true;
