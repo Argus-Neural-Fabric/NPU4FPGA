@@ -303,6 +303,34 @@ func main() {
 		return
 	}
 
+	// Standalone offline report diff: `anf quantize --compare base.json target.json`
+	if sub == "quantize" && *onnxPath == "" && *compareReport != "" && fs.NArg() >= 1 {
+		baseRep, berr := quantreport.LoadReport(*compareReport)
+		if berr != nil {
+			fatal(loc, berr)
+		}
+		candPath := fs.Arg(0)
+		candRep, cerr := quantreport.LoadReport(candPath)
+		if cerr != nil {
+			fatal(loc, cerr)
+		}
+		diffRep := quantreport.CompareReports(baseRep, candRep, filepath.Base(*compareReport), filepath.Base(candPath))
+		if *asJSON {
+			printJSON(diffRep)
+		} else {
+			fmt.Printf("Diff (%s -> %s): dOutputSQNR=%+.2f dB, dMeanSQNR=%+.2f dB, dMinSQNR=%+.2f dB, dHighRisk=%+d\n",
+				diffRep.BaseLabel, diffRep.CurLabel,
+				diffRep.DeltaOutputSQNR, diffRep.DeltaMeanSQNR, diffRep.DeltaMinSQNR, diffRep.DeltaHighRisk)
+			for _, ld := range diffRep.Layers {
+				if ld.DeltaSQNRdB != 0 || ld.BaseRisk != ld.CurRisk {
+					fmt.Printf("  #%02d %-36s SQNR %+.2f dB (%.2f -> %.2f) [%s -> %s]\n",
+						ld.OpIdx, ld.Name, ld.DeltaSQNRdB, ld.BaseSQNRdB, ld.CurSQNRdB, ld.BaseRisk, ld.CurRisk)
+				}
+			}
+		}
+		return
+	}
+
 	client, err := coreclient.NewClient(*coreBin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, loc.T("error.core_not_found"))

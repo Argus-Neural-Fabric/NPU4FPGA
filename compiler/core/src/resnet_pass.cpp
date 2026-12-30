@@ -410,10 +410,22 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
     }
 
     emit_progress(on_event, "quantize", 20, "log.stage.quantize");
+    EventCallback quant_ev = nullptr;
+    if (on_event) {
+        quant_ev = [&](const std::string& ev_name, const JsonValue& payload) {
+            if (ev_name == "progress" && payload.contains("percent")) {
+                int p = static_cast<int>(payload.at("percent").as_int());
+                int mapped = 20 + (p * 35) / 100; // [20%, 55%]
+                emit_progress(on_event, "quantize", mapped, "log.stage.quantize");
+            } else {
+                on_event(ev_name, payload);
+            }
+        };
+    }
     auto qres = run_quantization(
         model, shapes, qcfg, opts.onnx_path,
         loaded_prof ? &(*loaded_prof) : nullptr,
-        on_event);
+        quant_ev);
 
     const std::string& inp_name = qres.graph.input_name;
     const auto& inp_shape = qres.graph.input_shape;
