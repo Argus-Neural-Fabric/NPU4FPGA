@@ -411,7 +411,7 @@ struct LayerMetricAccum {
         m.max_abs_err = max_abs_err;
         m.clip_rate = static_cast<double>(clipped_elems) / denom_n;
         m.saturation_rate = static_cast<double>(saturated_elems) / denom_n;
-        m.dynamic_range_util = static_cast<double>(max_abs_q) / 127.0;
+        m.dynamic_range_util = std::min(1.0, static_cast<double>(max_abs_q) / 127.0);
 
         if (noise_energy <= 1e-24) {
             m.sqnr_db = 99.9;
@@ -1259,15 +1259,21 @@ double solve_activation_scale_from_hist(const std::vector<uint64_t>& hist,
     }
 
     // EntropyKL (TensorRT symmetric KL-divergence minimization over 127 quantized levels)
+    // Exclude bin 0 (exact zeros from ReLU always quantize to 0 with zero error) so the
+    // Dirac mass at zero does not distort KL bin-merging trade-offs.
     constexpr size_t kQuantBins = 127;
-    if (bins <= kQuantBins) return absmax / 127.0;
+    if (bins <= kQuantBins + 1) return absmax / 127.0;
+
+    uint64_t nz_total = 0;
+    for (size_t i = 1; i < bins; ++i) nz_total += hist[i];
+    if (nz_total < 256) return absmax / 127.0;
 
     std::vector<double> p_norm(bins, 0.0);
-    double inv_tot = 1.0 / static_cast<double>(total);
-    for (size_t i = 0; i < bins; ++i) p_norm[i] = static_cast<double>(hist[i]) * inv_tot;
+    double inv_tot = 1.0 / static_cast<double>(nz_total);
+    for (size_t i = 1; i < bins; ++i) p_norm[i] = static_cast<double>(hist[i]) * inv_tot;
 
     std::vector<double> tail_sum(bins + 1, 0.0);
-    for (size_t i = bins; i-- > 0;) tail_sum[i] = tail_sum[i + 1] + p_norm[i];
+    for (size_t i = bins; i-- > 1;) tail_sum[i] = tail_sum[i + 1] + p_norm[i];
 
     size_t step = std::max<size_t>(1, bins / 256);
     double best_kl = std::numeric_limits<double>::infinity();
@@ -1276,26 +1282,27 @@ double solve_activation_scale_from_hist(const std::vector<uint64_t>& hist,
     std::vector<double> q_bins(kQuantBins, 0.0);
     std::vector<double> expanded(bins, 0.0);
 
-    for (size_t cutoff = kQuantBins; cutoff <= bins; cutoff += step) {
+    for (size_t cutoff = kQuantBins + 1; cutoff <= bins; cutoff += step) {
+        double tail = (cutoff < bins) ? tail_sum[cutoff] : 0.0;
+        if (tail > 0.05) continue;  // Never clip >5% of non-zero activation mass
+
+        size_t span = cutoff - 1;  // bins [1..cutoff)
         std::fill(q_bins.begin(), q_bins.end(), 0.0);
-        double slice = static_cast<double>(cutoff) / static_cast<double>(kQuantBins);
+        double slice = static_cast<double>(span) / static_cast<double>(kQuantBins);
         for (size_t q = 0; q < kQuantBins; ++q) {
-            size_t b0 = static_cast<size_t>(std::floor(static_cast<double>(q) * slice));
-            size_t b1 = static_cast<size_t>(std::floor(static_cast<double>(q + 1) * slice));
+            size_t b0 = 1 + static_cast<size_t>(std::floor(static_cast<double>(q) * slice));
+            size_t b1 = 1 + static_cast<size_t>(std::floor(static_cast<double>(q + 1) * slice));
             if (q + 1 == kQuantBins) b1 = cutoff;
             double s = 0.0;
             for (size_t j = b0; j < b1; ++j) s += p_norm[j];
             q_bins[q] = s;
         }
-        // Fold outlier mass into last quantized bin
-        double tail = (cutoff < bins) ? tail_sum[cutoff] : 0.0;
-        q_bins[kQuantBins - 1] += tail;
 
-        // Expand quantized histogram back onto [0..cutoff)
+        // Expand quantized histogram back onto [1..cutoff)
         double q_sum = 0.0;
         for (size_t q = 0; q < kQuantBins; ++q) {
-            size_t b0 = static_cast<size_t>(std::floor(static_cast<double>(q) * slice));
-            size_t b1 = static_cast<size_t>(std::floor(static_cast<double>(q + 1) * slice));
+            size_t b0 = 1 + static_cast<size_t>(std::floor(static_cast<double>(q) * slice));
+            size_t b1 = 1 + static_cast<size_t>(std::floor(static_cast<double>(q + 1) * slice));
             if (q + 1 == kQuantBins) b1 = cutoff;
             size_t nz = 0;
             for (size_t j = b0; j < b1; ++j) {
@@ -1310,14 +1317,14 @@ double solve_activation_scale_from_hist(const std::vector<uint64_t>& hist,
         if (q_sum <= 1e-18) continue;
 
         double p_sum = 0.0;
-        for (size_t j = 0; j < cutoff; ++j) p_sum += p_norm[j];
+        for (size_t j = 1; j < cutoff; ++j) p_sum += p_norm[j];
         double last_p = p_norm[cutoff - 1] + tail;
         p_sum += tail;
         if (p_sum <= 1e-18) continue;
 
         double kl = 0.0;
         const double eps = 1e-15;
-        for (size_t j = 0; j < cutoff; ++j) {
+        for (size_t j = 1; j < cutoff; ++j) {
             double pj = (j + 1 == cutoff) ? (last_p / p_sum) : (p_norm[j] / p_sum);
             if (pj <= 0.0) continue;
             double qj = expanded[j] / q_sum;

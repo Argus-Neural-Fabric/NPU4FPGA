@@ -2,6 +2,7 @@
 #include "anf/anf_isa.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/json.hpp"
+#include "anf/quant_engine.hpp"
 #include "anf/target_registry.hpp"
 #include "anf/compiler.hpp"
 #include "anf/version.hpp"
@@ -61,10 +62,31 @@ void print_usage() {
         "  anf-cc version [--json]\n"
         "  anf-cc targets [--json]\n"
         "  anf-cc inspect --onnx <model.onnx> [--json]\n"
+        "  anf-cc quantize --onnx <model.onnx> --out <quant_dir> [options]\n"
+        "      --pipeline auto|classification|detection\n"
+        "      --calib <path>              Calibration .npy, .npz, dir, or manifest list\n"
+        "      --method minmax|percentile|entropy|mse  Default: minmax\n"
+        "      --percentile <float>        Percentile threshold in (50, 100], default 99.99\n"
+        "      --weight-method per_channel_minmax|per_channel_mse\n"
+        "      --max-samples <int>         Cap calibration samples (0 = all)\n"
+        "      --hist-bins <int>           Histogram bins for PTQ solvers (default 2048)\n"
+        "      --layer-override <spec>     Per-layer override pattern:k=v,... (repeatable)\n"
+        "      --profile <profile.json>    Replay/evaluate an existing quant_profile.json\n"
+        "      --bias-correction           Apply channel bias correction\n"
+        "      --cle                       Apply cross-layer equalization\n"
+        "      --sensitivity               Run per-layer isolation sensitivity scan\n"
+        "      --dump-outputs <out.npz>    Export dequantized & FP32 reference outputs\n"
+        "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
         "      --target <id>               Default: kv260\n"
         "      --pipeline auto|classification|detection\n"
-        "      --sample <input.npy>        Optional float32 NCHW sample\n"
+        "      --sample <path>             Optional calibration .npy/.npz/dir/manifest\n"
+        "      --quant-profile <file>      Optional frozen quant_profile.json\n"
+        "      --quant-method <m>          minmax|percentile|entropy|mse\n"
+        "      --quant-percentile <p>      Default: 99.99\n"
+        "      --quant-weight-method <wm>  per_channel_minmax|per_channel_mse\n"
+        "      --calib-max-samples <n>     Cap calibration samples (0 = all)\n"
+        "      --layer-override <spec>     Per-layer override pattern:k=v,... (repeatable)\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
         "      --no-quant-fusion | --no-onchip-chain | --compact-heads\n"
@@ -105,6 +127,14 @@ void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     std::string val = kv.substr(eq + 1);
     if (key == "pipeline") opts.pipeline = val;
     else if (key == "sample") opts.sample_path = val;
+    else if (key == "quant_profile") opts.quant_profile_path = val;
+    else if (key == "quant_method") opts.quant_method = val;
+    else if (key == "quant_percentile") opts.quant_percentile = std::stod(val);
+    else if (key == "quant_weight_method") opts.quant_weight_method = val;
+    else if (key == "calib_max_samples") opts.calib_max_samples = std::stoi(val);
+    else if (key == "quant_bias_correction") opts.quant_bias_correction = parse_bool_str(val);
+    else if (key == "quant_cle") opts.quant_cle = parse_bool_str(val);
+    else if (key == "layer_override") opts.layer_overrides.push_back(val);
     else if (key == "nms_threshold") opts.nms_threshold = parse_nms_threshold(val);
     else if (key == "compact_heads") opts.compact_heads = parse_bool_str(val);
     else if (key == "dual_bank") opts.dual_bank = parse_bool_str(val);
@@ -182,6 +212,50 @@ int main(int argc, char** argv) {
             std::cout << inspect_onnx_json(onnx_path).dump(2) << '\n';
             return 0;
         }
+        if (cmd == "quantize") {
+            std::string onnx_path;
+            std::string out_dir;
+            std::string input_profile;
+            QuantConfig qcfg;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--onnx") onnx_path = require_val(argc, argv, i);
+                else if (a == "--out") out_dir = require_val(argc, argv, i);
+                else if (a == "--pipeline") qcfg.pipeline = require_val(argc, argv, i);
+                else if (a == "--calib" || a == "--sample") qcfg.calib_path = require_val(argc, argv, i);
+                else if (a == "--method") qcfg.act_method = parse_act_calib_method(require_val(argc, argv, i));
+                else if (a == "--percentile") qcfg.percentile = std::stod(require_val(argc, argv, i));
+                else if (a == "--weight-method") qcfg.weight_method = parse_weight_quant_method(require_val(argc, argv, i));
+                else if (a == "--max-samples") qcfg.max_samples = std::stoi(require_val(argc, argv, i));
+                else if (a == "--hist-bins") qcfg.histogram_bins = std::stoi(require_val(argc, argv, i));
+                else if (a == "--layer-override") qcfg.overrides.push_back(parse_layer_override_spec(require_val(argc, argv, i)));
+                else if (a == "--profile") input_profile = require_val(argc, argv, i);
+                else if (a == "--bias-correction") qcfg.bias_correction = true;
+                else if (a == "--cle") qcfg.cle = true;
+                else if (a == "--sensitivity") qcfg.sensitivity_scan = true;
+                else if (a == "--sensitivity-top-k") qcfg.sensitivity_top_k = std::stoi(require_val(argc, argv, i));
+                else if (a == "--dump-outputs") qcfg.dump_outputs_path = require_val(argc, argv, i);
+                else if (a == "--json-events") json_events = true;
+                else if (a == "--json") {}
+                else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);
+            }
+            if (onnx_path.empty() || out_dir.empty()) {
+                throw CompilerError("ANF_E_CLI_ARG", "--onnx and --out are required for quantize");
+            }
+            EventCallback cb = nullptr;
+            if (json_events) {
+                cb = [](const std::string& type, const JsonValue& payload) {
+                    emit_ndjson_event(type, payload, std::cout);
+                };
+            }
+            auto res = quantize_onnx_model(onnx_path, out_dir, qcfg, input_profile, cb);
+            if (json_events) {
+                emit_ndjson_event("result", res, std::cout);
+            } else {
+                std::cout << res.dump(2) << '\n';
+            }
+            return 0;
+        }
         if (cmd == "compile") {
             CompileOptions opts;
             for (int i = 2; i < argc; ++i) {
@@ -190,7 +264,15 @@ int main(int argc, char** argv) {
                 else if (a == "--out") opts.out_dir = require_val(argc, argv, i);
                 else if (a == "--target") opts.target = require_val(argc, argv, i);
                 else if (a == "--pipeline") opts.pipeline = require_val(argc, argv, i);
-                else if (a == "--sample") opts.sample_path = require_val(argc, argv, i);
+                else if (a == "--sample" || a == "--calib") opts.sample_path = require_val(argc, argv, i);
+                else if (a == "--quant-profile") opts.quant_profile_path = require_val(argc, argv, i);
+                else if (a == "--quant-method") opts.quant_method = require_val(argc, argv, i);
+                else if (a == "--quant-percentile") opts.quant_percentile = std::stod(require_val(argc, argv, i));
+                else if (a == "--quant-weight-method") opts.quant_weight_method = require_val(argc, argv, i);
+                else if (a == "--calib-max-samples") opts.calib_max_samples = std::stoi(require_val(argc, argv, i));
+                else if (a == "--bias-correction") opts.quant_bias_correction = true;
+                else if (a == "--cle") opts.quant_cle = true;
+                else if (a == "--layer-override") opts.layer_overrides.push_back(require_val(argc, argv, i));
                 else if (a == "--dual-bank") opts.dual_bank = true;
                 else if (a == "--single-bank") opts.dual_bank = false;
                 else if (a == "--no-clear-tail") opts.opt_clear_tail = false;
