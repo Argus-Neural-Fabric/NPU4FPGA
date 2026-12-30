@@ -2267,12 +2267,14 @@ static void test_npz_and_calib_loader() {
 }
 
 static void test_quant_methods_and_overrides() {
-    // Distribution with 99.9% values in [0, 1.0] and 0.1% extreme outlier at 50.0
+    // Non-uniform realistic distribution with 99.98% mass in [0, ~5.0] and 0.02% extreme outlier at 50.0
     const int bins = 2048;
     const double absmax = 50.0;
     std::vector<uint64_t> hist(bins, 0ULL);
-    for (int i = 0; i < 40; ++i) hist[i] = 2500ULL;  // ~100,000 samples in [0, ~1.0]
-    hist[bins - 1] = 10ULL;                          // 10 extreme outliers near 50.0
+    for (int i = 1; i < 200; ++i) {
+        hist[i] = static_cast<uint64_t>(std::max(1.0, 4000.0 * std::exp(-static_cast<double>(i) / 35.0)));
+    }
+    hist[bins - 1] = 10ULL;                          // extreme outliers near 50.0
 
     double s_mm = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::MinMax);
     double s_p99 = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::Percentile, 99.9);
@@ -2440,6 +2442,118 @@ static void test_unified_classification_bn_add_vm() {
               << qout.at("summary").at("output_sqnr_db").as_double() << " dB, VM=PASS)\n";
 }
 
+static void test_m3_cle_bias_correction_and_sensitivity() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_m3_cle_bc_sens";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "imbalanced_2conv.onnx";
+    auto q_base_dir = tmp_dir / "q_base";
+    auto q_m3_dir = tmp_dir / "q_m3";
+    auto bundle_dir = tmp_dir / "bundle";
+
+    std::vector<uint8_t> graph;
+    pb_emit::write_str(graph, 2, "imbalanced_2conv");
+    const int C = 16, H = 8, W = 8;
+    auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+    pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+    // Conv1 has 40x channel imbalance (ch 0 = 8.0, ch 1..15 = 0.2), Conv2 inverts it (ch 0 = 0.05, ch 1..15 = 2.0)
+    std::vector<float> w1(static_cast<size_t>(C) * C, 0.0f);
+    std::vector<float> b1(C, 0.0f);
+    std::vector<float> w2(static_cast<size_t>(C) * C, 0.0f);
+    std::vector<float> b2(C, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        float g1 = (o == 0) ? 8.0f : 0.2f;
+        b1[o] = 0.1f * g1;
+        for (int i = 0; i < C; ++i) {
+            w1[static_cast<size_t>(o) * C + i] = ((o == i) ? 1.0f : 0.05f) * g1;
+            float g2 = (i == 0) ? 0.05f : 2.0f;
+            w2[static_cast<size_t>(o) * C + i] = ((o == i) ? 1.0f : ((o + i) % 3 - 1) * 0.1f) * g2;
+        }
+        b2[o] = 0.05f * static_cast<float>(o - 7);
+    }
+    auto add_init = [&](const std::string& n, const std::vector<int64_t>& d, const std::vector<float>& v) {
+        auto t = pb_emit::make_float_tensor(n, d, v);
+        pb_emit::write_bytes(graph, 5, t.data(), t.size());
+    };
+    add_init("w1", {C, C, 1, 1}, w1);
+    add_init("b1", {C}, b1);
+    add_init("w2", {C, C, 1, 1}, w2);
+    add_init("b2", {C}, b2);
+
+    auto c1 = pb_emit::make_node("Conv", "conv1", {"x", "w1", "b1"}, {"c1"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    });
+    auto r1 = pb_emit::make_node("Relu", "relu1", {"c1"}, {"r1"});
+    auto c2 = pb_emit::make_node("Conv", "conv2", {"r1", "w2", "b2"}, {"y"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    });
+    pb_emit::write_bytes(graph, 1, c1.data(), c1.size());
+    pb_emit::write_bytes(graph, 1, r1.data(), r1.size());
+    pb_emit::write_bytes(graph, 1, c2.data(), c2.size());
+
+    auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+    pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+    std::vector<uint8_t> model_bytes;
+    pb_emit::write_int(model_bytes, 1, 8);
+    pb_emit::write_bytes(model_bytes, 7, graph.data(), graph.size());
+    {
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(model_bytes, 8, oi.data(), oi.size());
+    }
+    {
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(model_bytes.data()), static_cast<std::streamsize>(model_bytes.size()));
+    }
+
+    // 4-sample calibration batch
+    std::vector<float> batch(static_cast<size_t>(4) * C * H * W);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i] = static_cast<float>(std::cos(static_cast<double>(i) * 0.17) + 0.5);
+    }
+    auto calib_path = tmp_dir / "calib4.npy";
+    write_npy(calib_path.string(), "<f4", {4, C, H, W}, batch.data(), batch.size() * sizeof(float));
+
+    QuantConfig base_cfg;
+    base_cfg.pipeline = "detection";
+    base_cfg.calib_path = calib_path.string();
+    base_cfg.act_method = ActCalibMethod::MinMax;
+    auto base_res = quantize_onnx_model(onnx_path.string(), q_base_dir.string(), base_cfg);
+
+    QuantConfig m3_cfg = base_cfg;
+    m3_cfg.cle = true;
+    m3_cfg.bias_correction = true;
+    m3_cfg.sensitivity_scan = true;
+    auto m3_res = quantize_onnx_model(onnx_path.string(), q_m3_dir.string(), m3_cfg);
+
+    double sqnr_base = base_res.at("summary").at("output_sqnr_db").as_double();
+    double sqnr_m3 = m3_res.at("summary").at("output_sqnr_db").as_double();
+    ANF_CHECK(sqnr_m3 > sqnr_base + 5.0);  // CLE + BC dramatically improves imbalanced channels!
+    ANF_CHECK(m3_res.at("summary").at("sensitivity_scanned").as_bool());
+    const auto& larr = m3_res.at("report").at("layers").as_array();
+    ANF_CHECK(larr[0].contains("sensitivity_sqnr_db"));
+    ANF_CHECK(larr[0].contains("suggestion"));
+
+    // Compile with frozen CLE+BC quant_profile and verify bit-exact on AnfVm!
+    CompileOptions copts;
+    copts.onnx_path = onnx_path.string();
+    copts.out_dir = bundle_dir.string();
+    copts.pipeline = "detection";
+    copts.sample_path = calib_path.string();
+    copts.quant_profile_path = (q_m3_dir / "quant_profile.json").string();
+    (void)compile_kv260(copts);
+    ANF_CHECK(verify_bundle_vm(bundle_dir.string()).at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_m3_cle_bias_correction_and_sensitivity (base=" << sqnr_base
+              << " dB -> CLE+BC=" << sqnr_m3 << " dB, VM=PASS)\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
@@ -2449,6 +2563,7 @@ int main() {
     test_npz_and_calib_loader();
     test_quant_methods_and_overrides();
     test_unified_classification_bn_add_vm();
+    test_m3_cle_bias_correction_and_sensitivity();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();
