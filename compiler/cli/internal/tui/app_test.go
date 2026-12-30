@@ -11,6 +11,7 @@ import (
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 )
 
 func testSchema() *coreclient.SchemaDocument {
@@ -403,5 +404,135 @@ func TestContractBadgeAfterCompilation(t *testing.T) {
 	m.loc.CycleLocale()
 	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "Pending") {
 		t.Fatal(badge)
+	}
+}
+
+func TestQuantBtopWorkbenchWideNarrowModalsDiffAndASCII(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(nil, testSchema(), loc, "yolov5.onnx", t.TempDir())
+	m.quant.outDir = t.TempDir()
+	m.width = 140
+	m.height = 38
+
+	// Jump to Quantize workbench with '6'
+	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
+	m = u.(Model)
+	if m.activeTab != tabQuant {
+		t.Fatalf("expected tabQuant, got %v", m.activeTab)
+	}
+	emptyView := m.View()
+	if !strings.Contains(emptyView, "尚未运行量化分析") {
+		t.Fatalf("expected Chinese empty quant workbench view, got:\n%s", emptyView)
+	}
+
+	makeRep := func(sqnr0, sqnr1 float64) *quantreport.Report {
+		hist := make([]float64, 32)
+		hist[14], hist[15], hist[16] = 0.25, 0.50, 0.25
+		return &quantreport.Report{
+			QuantReportSchema: 1,
+			CoreVersion:       "1.1.0",
+			ModelPath:         "yolov5.onnx",
+			Summary: quantreport.Summary{
+				Pipeline:        "detection",
+				CalibMode:       "images_dir",
+				CalibSamples:    16,
+				ActMethod:       "entropy",
+				WeightMethod:    "per_channel_minmax",
+				TotalLayers:     2,
+				MeanSQNRdB:      (sqnr0 + sqnr1) / 2,
+				MinSQNRdB:       sqnr1,
+				WorstSQNRLayer:  "head_conv",
+				OutputSQNRdB:    sqnr1,
+				OutputCosineSim: 0.998,
+				PassCount:       1,
+				HighRiskCount:   1,
+			},
+			Layers: []quantreport.LayerMetrics{
+				{OpIdx: 0, Name: "stem_conv", OpType: "Conv", OutName: "t0", MethodUsed: "entropy", OutScale: 0.02, SQNRdB: sqnr0, CosineSim: 0.999, ClipRate: 0.001, DynamicRangeUtil: 0.95, RiskLevel: "PASS", HistLo: -1, HistHi: 1, FP32Hist: hist, INT8Hist: hist},
+				{OpIdx: 1, Name: "head_conv", OpType: "Conv", OutName: "t1", MethodUsed: "entropy", OutScale: 0.08, SQNRdB: sqnr1, CosineSim: 0.972, ClipRate: 0.06, DynamicRangeUtil: 1.0, RiskLevel: "HIGH_RISK", HistLo: -3, HistHi: 3, FP32Hist: hist, INT8Hist: hist},
+			},
+		}
+	}
+
+	m.SetQuantReport(makeRep(28.0, 12.5))
+	m.SetQuantReport(makeRep(30.0, 18.5)) // prevReport now populated for Diff!
+
+	// Wide 3-pane Bento view (140x38)
+	wide := m.View()
+	for _, want := range []string{"量化全局遥测", "逐层诊断指标", "全网 SQNR 趋势曲线", "激活分布直方图与详情", "stem_conv", "head_conv"} {
+		if !strings.Contains(wide, want) {
+			t.Fatalf("expected %q in wide btop quant view", want)
+		}
+	}
+
+	// Narrow SSH view (80x24) renders cleanly without panic or overflow
+	m.width = 80
+	m.height = 24
+	narrow := m.View()
+	if !strings.Contains(narrow, "stem_conv") {
+		t.Fatalf("expected narrow view to show layers")
+	}
+
+	// Sort by SQNR ascending ('s'): head_conv (18.5 dB) moves to index 0
+	m.width = 140
+	m.height = 38
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	m = u.(Model)
+	fl := m.filteredQuantLayers()
+	if len(fl) != 2 || fl[0].Name != "head_conv" {
+		t.Fatalf("expected head_conv first after SQNR ascending sort, got %+v", fl)
+	}
+
+	// Filter HIGH_RISK ('f' twice: risk -> high)
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	m = u.(Model)
+	if len(m.filteredQuantLayers()) != 1 {
+		t.Fatalf("expected 1 HIGH_RISK layer, got %d", len(m.filteredQuantLayers()))
+	}
+
+	// Open floating layer override modal ('enter'), cycle act method, save!
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = u.(Model)
+	if m.quant.modal != qModalLayerOverride {
+		t.Fatalf("expected override modal open")
+	}
+	modalView := m.View()
+	if !strings.Contains(modalView, "单层量化策略覆写") {
+		t.Fatalf("expected override modal title in view")
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}) // cycle ActMethod -> minmax
+	m = u.(Model)
+	m.quant.modalCursor = 5 // Save
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = u.(Model)
+	if m.quant.modal != qModalNone || m.quant.overrides["head_conv"].ActMethod != "minmax" {
+		t.Fatalf("expected head_conv override saved, got %+v", m.quant.overrides)
+	}
+
+	// Toggle Diff mode ('d') and ASCII mode ('A') and English ('L')
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
+	m = u.(Model)
+	diffASCII := m.View()
+	if !strings.Contains(diffASCII, "[DIFF]") || !strings.Contains(diffASCII, "+6.00") || !strings.Contains(diffASCII, "ASCII") {
+		t.Fatalf("expected DIFF (+6.00) and ASCII mode in English view, got:\n%s", diffASCII)
+	}
+
+	// Export HTML & bind quant_profile ('e')
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
+	m = u.(Model)
+	if _, err := os.Stat(filepath.Join(m.quant.outDir, "quant_report.html")); err != nil {
+		t.Fatalf("expected exported HTML report: %v", err)
+	}
+	if m.params["quant_profile"] == "" {
+		t.Fatalf("expected quant_profile bound in compile params")
 	}
 }

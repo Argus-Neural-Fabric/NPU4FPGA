@@ -16,6 +16,7 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/btop"
 )
 
 type tabID int
@@ -26,6 +27,7 @@ const (
 	tabLogs
 	tabAnalysis
 	tabCompat
+	tabQuant
 )
 
 type inspectDoneMsg struct {
@@ -74,6 +76,8 @@ type Model struct {
 	compatBundleDir  string
 	compatHWManifest string
 	compatReport     *compat.Report
+	quant            quantState
+	asciiMode        bool
 }
 
 var (
@@ -253,6 +257,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		statusKey:       "status.ready",
 		logs:            []string{},
 		compatBundleDir: initialOut,
+		quant:           newQuantState(),
 	}
 	m.resetParamsFromSchema()
 	if client != nil {
@@ -554,6 +559,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case quantDoneMsg:
+		m.handleQuantDone(msg)
+		return m, nil
+
 	case compileDoneMsg:
 		m.busy = false
 		m.evCh = nil
@@ -632,18 +641,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		if m.activeTab == tabQuant {
+			if handled, cmd := m.handleQuantKey(msg); handled {
+				return m, cmd
+			}
+		}
+
 		switch key {
 		case "ctrl+c", "q":
 			return m, tea.Quit
 		case "L", "l":
 			m.loc.CycleLocale()
 			return m, nil
+		case "A":
+			m.asciiMode = !m.asciiMode
+			return m, nil
 		case "tab":
-			m.activeTab = (m.activeTab + 1) % 5
+			m.activeTab = (m.activeTab + 1) % 6
 			m.cursor = 0
 			return m, nil
 		case "shift+tab":
-			m.activeTab = (m.activeTab + 4) % 5
+			m.activeTab = (m.activeTab + 5) % 6
 			m.cursor = 0
 			return m, nil
 		case "1":
@@ -659,6 +677,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "5":
 			m.activeTab = tabCompat
 			m.cursor = 0
+		case "6", "Q":
+			m.activeTab = tabQuant
+			return m, nil
 		case "a":
 			m.runCompatAnalysis()
 			m.activeTab = tabCompat
@@ -972,15 +993,34 @@ func (m Model) renderFooter(outerW int) string {
 	}
 	statusLine := fmt.Sprintf(" %s: %s", mutedStyle.Render(m.loc.T("label.status")), status)
 
-	hints := []struct{ k, v string }{
-		{"Tab", m.loc.T("key.tabs")},
-		{"↑/↓", m.loc.T("key.move")},
-		{"Enter", m.loc.T("key.edit")},
-		{"i", m.loc.T("key.inspect")},
-		{"c", m.loc.T("key.compile")},
-		{"a", m.loc.T("key.compat")},
-		{"L", m.loc.T("key.lang")},
-		{"q", m.loc.T("key.quit")},
+	var hints []struct{ k, v string }
+	if m.activeTab == tabQuant {
+		hints = []struct{ k, v string }{
+			{"↑/↓", m.loc.T("key.move")},
+			{"Enter", "ovr"},
+			{"o", "cfg"},
+			{"r", "run"},
+			{"s", "sort"},
+			{"f", "flt"},
+			{"/", "find"},
+			{"d", "diff"},
+			{"e", "exp"},
+			{"A", "ascii"},
+			{"L", m.loc.T("key.lang")},
+			{"q", m.loc.T("key.quit")},
+		}
+	} else {
+		hints = []struct{ k, v string }{
+			{"Tab", m.loc.T("key.tabs")},
+			{"↑/↓", m.loc.T("key.move")},
+			{"Enter", m.loc.T("key.edit")},
+			{"i", m.loc.T("key.inspect")},
+			{"c", m.loc.T("key.compile")},
+			{"6", m.loc.T("key.quant")},
+			{"a", m.loc.T("key.compat")},
+			{"L", m.loc.T("key.lang")},
+			{"q", m.loc.T("key.quit")},
+		}
 	}
 	var parts []string
 	for _, h := range hints {
@@ -993,8 +1033,6 @@ func (m Model) renderFooter(outerW int) string {
 func (m Model) View() string {
 	outerW, innerW := m.boxWidths()
 
-	hero := m.renderHero(outerW)
-
 	tabs := []struct {
 		id  tabID
 		key string
@@ -1004,6 +1042,7 @@ func (m Model) View() string {
 		{tabLogs, "tab.logs"},
 		{tabAnalysis, "tab.analysis"},
 		{tabCompat, "tab.compat"},
+		{tabQuant, "tab.quant"},
 	}
 	var tabLine []string
 	for i, tb := range tabs {
@@ -1015,24 +1054,46 @@ func (m Model) View() string {
 		}
 	}
 	tabBar := strings.Join(tabLine, " ")
+	footer := m.renderFooter(outerW)
+
+	// Quantize tab uses full-height btop Bento dashboard directly below compact tab bar
+	if m.activeTab == tabQuant {
+		availH := m.height - 4
+		if availH < 14 {
+			availH = 14
+		}
+		qBody := m.renderQuantTab(outerW, availH)
+		frame := strings.Join([]string{tabBar, qBody, footer}, "\n")
+		if m.height > 0 {
+			return lipgloss.NewStyle().MaxWidth(m.width).Height(m.height).Render(frame)
+		}
+		return frame
+	}
+
+	hero := m.renderHero(outerW)
 
 	var body string
+	tabTitle := ""
 	switch m.activeTab {
 	case tabCompile:
 		body = m.renderCompileTab(innerW)
+		tabTitle = m.loc.T("tab.compile")
 	case tabParams:
 		body = m.renderParamsTab(innerW)
+		tabTitle = m.loc.T("tab.params")
 	case tabLogs:
 		body = m.renderLogsTab(innerW)
+		tabTitle = m.loc.T("tab.logs")
 	case tabAnalysis:
 		body = m.renderAnalysisTab(innerW)
+		tabTitle = m.loc.T("tab.analysis")
 	case tabCompat:
 		body = m.renderCompatTab(innerW)
+		tabTitle = m.loc.T("tab.compat")
 	}
 
-	// lipgloss Width() sets width inside border (including horizontal padding).
-	box := borderStyle.Width(outerW - 2).Render(body)
-	footer := m.renderFooter(outerW)
+	// Unified btop-style titled rounded frame across all workbench tabs.
+	box := btop.TitledBox(tabTitle, m.loc.T("app.lang_name"), body, outerW, 0, btop.ColBorder, btop.ColAccent, m.asciiMode)
 
 	frame := strings.Join([]string{
 		hero,
@@ -1233,15 +1294,7 @@ func renderGauge(label string, used, capVal float64, innerW int) string {
 	if pct > 100 {
 		pct = 100
 	}
-	barW := 22
-	filled := int(pct * float64(barW) / 100.0)
-	barColor := okStyle
-	if pct > 90 {
-		barColor = errStyle
-	} else if pct > 75 {
-		barColor = warnStyle
-	}
-	bar := barColor.Render(strings.Repeat("█", filled)) + dimStyle.Render(strings.Repeat("░", barW-filled))
+	bar := btop.GradientBar(pct/100.0, 22, false, false)
 	row := fmt.Sprintf("  %s [%s] %5.1f%% (%.1f / %.1f KiB)",
 		padDisplay(label, 24), bar, pct, used/1024.0, capVal/1024.0)
 	return truncateDisplay(row, innerW)

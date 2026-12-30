@@ -206,6 +206,7 @@ func main() {
 	dumpOutputs := fs.String("dump-outputs", "", "Export dequantized & FP32 reference outputs (.npz)")
 	htmlReportPath := fs.String("html", "", "Explicit output path for offline HTML report (default <out>/quant_report.html)")
 	noHTML := fs.Bool("no-html", false, "Skip generating offline HTML report")
+	asciiTUI := fs.Bool("ascii", false, "Use pure ASCII fallback for TUI borders and charts")
 	compareReport := fs.String("compare", "", "Compare against baseline quant_report.json")
 	var layerOverrides paramList
 	fs.Var(&layerOverrides, "layer-override", "Per-layer override pattern:k=v,... (repeatable)")
@@ -664,6 +665,7 @@ func main() {
 		}
 		model.SetPipelineOptions(*pipeline, *compactHeads, threshold)
 		model.SetIgnoreCompat(*ignoreCompat)
+		model.SetASCIIMode(*asciiTUI)
 		p := tea.NewProgram(model, tea.WithAltScreen())
 		if _, err := p.Run(); err != nil {
 			fatal(loc, err)
