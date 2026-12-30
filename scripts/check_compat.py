@@ -148,6 +148,8 @@ def check_compiler(root: Path, compat: dict, strict_all: bool, errors: list, not
     exp_cli = compat["components"]["compiler_cli"]["version"]
     exp_schema = int(compat["contracts"]["core_schema"]["current"])
     exp_bschema = int(compat["contracts"]["bundle_schema"]["current"])
+    exp_qpschema = int(compat["contracts"]["quant_profile_schema"]["current"])
+    exp_qrschema = int(compat["contracts"]["quant_report_schema"]["current"])
     exp_isa_maj = int(compat["contracts"]["isa"]["major"])
     exp_isa_min = int(compat["contracts"]["isa"]["minor"])
     exp_hw_min = compat["contracts"]["hw_abi"]["runtime_min"]
@@ -183,6 +185,8 @@ def check_compiler(root: Path, compat: dict, strict_all: bool, errors: list, not
         int_checks = {
             "kCoreSchemaVersion": exp_schema,
             "kBundleSchemaVersion": exp_bschema,
+            "kQuantProfileSchemaVersion": exp_qpschema,
+            "kQuantReportSchemaVersion": exp_qrschema,
             "kIsaMajor": exp_isa_maj,
             "kIsaMinor": exp_isa_min,
         }
@@ -220,6 +224,10 @@ def check_compiler(root: Path, compat: dict, strict_all: bool, errors: list, not
             "CoreSchemaMax": int(compat["contracts"]["core_schema"]["max"]),
             "BundleSchemaMin": int(compat["contracts"]["bundle_schema"]["min"]),
             "BundleSchemaMax": int(compat["contracts"]["bundle_schema"]["max"]),
+            "QuantProfileSchemaMin": int(compat["contracts"]["quant_profile_schema"]["min"]),
+            "QuantProfileSchemaMax": int(compat["contracts"]["quant_profile_schema"]["max"]),
+            "QuantReportSchemaMin": int(compat["contracts"]["quant_report_schema"]["min"]),
+            "QuantReportSchemaMax": int(compat["contracts"]["quant_report_schema"]["max"]),
             "ISAMajor": exp_isa_maj,
             "ISAMinorMin": exp_isa_min,
         }

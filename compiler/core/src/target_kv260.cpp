@@ -86,6 +86,8 @@ JsonValue TargetRegistry::schema_document() const {
     JsonValue doc = JsonValue::object();
     doc.set("schema_version", version::kCoreSchemaVersion);
     doc.set("bundle_schema_version", version::kBundleSchemaVersion);
+    doc.set("quant_profile_schema_version", version::kQuantProfileSchemaVersion);
+    doc.set("quant_report_schema_version", version::kQuantReportSchemaVersion);
     doc.set("core_version", version::kCoreVersion);
     doc.set("isa", version::kIsaName);
     doc.set("isa_major", version::kIsaMajor);

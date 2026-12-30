@@ -23,17 +23,21 @@ var (
 // Compatibility contract constants mirroring repository root `compat.json`.
 // Verified by `scripts/check_compat.py`.
 const (
-	CoreSchemaMin   = 1
-	CoreSchemaMax   = 1
-	CoreVerMin      = "1.0.0"
-	CoreVerMax      = "1.1.999"
-	BundleSchemaMin = 1
-	BundleSchemaMax = 1
-	HWAbiMin        = "1.0.0"
-	HWAbiMax        = "1.1.999"
-	ISAMajor        = 1
-	ISAMinorMin     = 0
-	ISAMinorMax     = 0
+	CoreSchemaMin         = 1
+	CoreSchemaMax         = 1
+	CoreVerMin            = "1.0.0"
+	CoreVerMax            = "1.1.999"
+	BundleSchemaMin       = 1
+	BundleSchemaMax       = 1
+	QuantProfileSchemaMin = 1
+	QuantProfileSchemaMax = 1
+	QuantReportSchemaMin  = 1
+	QuantReportSchemaMax  = 1
+	HWAbiMin              = "1.0.0"
+	HWAbiMax              = "1.1.999"
+	ISAMajor              = 1
+	ISAMinorMin           = 0
+	ISAMinorMax           = 0
 )
 
 // Status represents a single compatibility check outcome.

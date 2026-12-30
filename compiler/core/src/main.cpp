@@ -149,6 +149,8 @@ int main(int argc, char** argv) {
                 v.set("core_version", version::kCoreVersion);
                 v.set("schema_version", version::kCoreSchemaVersion);
                 v.set("bundle_schema_version", version::kBundleSchemaVersion);
+                v.set("quant_profile_schema_version", version::kQuantProfileSchemaVersion);
+                v.set("quant_report_schema_version", version::kQuantReportSchemaVersion);
                 v.set("isa", version::kIsaName);
                 v.set("isa_major", version::kIsaMajor);
                 v.set("isa_minor", version::kIsaMinor);

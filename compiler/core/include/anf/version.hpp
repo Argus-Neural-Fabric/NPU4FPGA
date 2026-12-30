@@ -4,9 +4,11 @@
 // Mirror of repository root `compat.json` (verified by `scripts/check_compat.py`).
 namespace anf::version {
 
-constexpr const char* kCoreVersion         = "1.1.0";
-constexpr int         kCoreSchemaVersion   = 1;
-constexpr int         kBundleSchemaVersion = 1;
+constexpr const char* kCoreVersion               = "1.1.0";
+constexpr int         kCoreSchemaVersion         = 1;
+constexpr int         kBundleSchemaVersion       = 1;
+constexpr int         kQuantProfileSchemaVersion = 1;
+constexpr int         kQuantReportSchemaVersion  = 1;
 
 constexpr const char* kIsaName             = "ANF-ISA-v1";
 constexpr int         kIsaMajor            = 1;

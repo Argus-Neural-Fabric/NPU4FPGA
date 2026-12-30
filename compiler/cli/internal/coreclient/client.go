@@ -23,9 +23,11 @@ type Client struct {
 
 // SchemaDocument mirrors `anf-cc targets --json`.
 type SchemaDocument struct {
-	SchemaVersion       int            `json:"schema_version"`
-	BundleSchemaVersion int            `json:"bundle_schema_version,omitempty"`
-	CoreVersion         string         `json:"core_version"`
+	SchemaVersion             int            `json:"schema_version"`
+	BundleSchemaVersion       int            `json:"bundle_schema_version,omitempty"`
+	QuantProfileSchemaVersion int            `json:"quant_profile_schema_version,omitempty"`
+	QuantReportSchemaVersion  int            `json:"quant_report_schema_version,omitempty"`
+	CoreVersion               string         `json:"core_version"`
 	ISA                 string         `json:"isa,omitempty"`
 	ISAMajor            int            `json:"isa_major,omitempty"`
 	ISAMinor            int            `json:"isa_minor,omitempty"`
