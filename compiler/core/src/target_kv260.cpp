@@ -127,7 +127,7 @@ public:
             "Conv", "ConvTranspose", "BatchNormalization", "Relu", "Sigmoid",
             "HardSwish", "LeakyRelu", "SiLU", "Add", "MaxPool", "AveragePool",
             "GlobalAveragePool", "Flatten", "Reshape", "Gemm", "Resize", "Split",
-            "Concat", "Constant"
+            "Concat", "Constant", "QuantizeLinear", "DequantizeLinear"
         };
     }
 

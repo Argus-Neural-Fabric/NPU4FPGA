@@ -1472,7 +1472,6 @@ QuantGraph build_quant_graph(const onnx::Model& model,
                              const std::map<std::string, std::vector<int64_t>>& shapes,
                              const std::string& pipeline_req) {
     const auto& graph = model.graph;
-    const auto& nodes = graph.nodes;
     auto const_map = graph.initializers;
 
     std::string effective = (pipeline_req.empty() || pipeline_req == "auto")
@@ -1501,13 +1500,131 @@ QuantGraph build_quant_graph(const onnx::Model& model,
         throw CompilerError("ANF_E_SHAPE", "Expected static batch-one 4D NCHW input");
     }
 
+    // Collect Constant nodes before QDQ stripping
+    for (const auto& n : graph.nodes) {
+        if (n.op_type == "Constant") {
+            auto* va = n.find_attr("value");
+            if (va && !n.outputs.empty()) const_map[n.outputs[0]] = va->t;
+        }
+    }
+
+    // Strip and validate QuantizeLinear / DequantizeLinear (QAT/QDQ ONNX import, M4)
+    std::vector<onnx::Node> nodes;
+    nodes.reserve(graph.nodes.size());
+    std::map<std::string, std::string> act_alias;
+    std::map<std::string, std::vector<double>> const_qdq_scales;
+    std::map<std::string, std::string> output_redirect;
+
+    auto resolve_act = [&](const std::string& name) -> std::string {
+        std::string cur = name;
+        while (act_alias.count(cur)) cur = act_alias.at(cur);
+        return cur;
+    };
+
+    for (const auto& orig_n : graph.nodes) {
+        if (orig_n.op_type == "QuantizeLinear" || orig_n.op_type == "DequantizeLinear") {
+            qg.has_qdq = true;
+            if (orig_n.inputs.size() < 2 || orig_n.outputs.empty()) {
+                throw CompilerError("ANF_E_QDQ_FORMAT", "Malformed QDQ node: " + orig_n.name);
+            }
+            // Enforce strict symmetry (zero_point == 0) required by ANF-ISA v1
+            if (orig_n.inputs.size() >= 3 && !orig_n.inputs[2].empty() && const_map.count(orig_n.inputs[2])) {
+                auto zps = const_map.at(orig_n.inputs[2]).to_double();
+                for (double z : zps) {
+                    if (z != 0.0) {
+                        throw CompilerError(
+                            "ANF_E_QDQ_ASYMMETRIC",
+                            "QDQ node '" + orig_n.name + "' (" + orig_n.op_type +
+                                ") has non-zero zero_point=" + std::to_string(z) +
+                                "; ANF-ISA v1 requires symmetric INT8 (zero_point == 0)");
+                    }
+                }
+            }
+            if (!const_map.count(orig_n.inputs[1])) {
+                throw CompilerError("ANF_E_QDQ_FORMAT", "Missing constant scale tensor for QDQ node: " + orig_n.name);
+            }
+            auto scales = const_map.at(orig_n.inputs[1]).to_double();
+            for (double sc : scales) {
+                if (!(sc > 0.0) || !std::isfinite(sc)) {
+                    throw CompilerError("ANF_E_QDQ_FORMAT", "Non-positive QDQ scale at node: " + orig_n.name);
+                }
+            }
+
+            std::string src = resolve_act(orig_n.inputs[0]);
+            std::string out_n = orig_n.outputs[0];
+            if (const_map.count(src)) {
+                const auto& st = const_map.at(src);
+                if (orig_n.op_type == "DequantizeLinear" &&
+                    (st.data_type == onnx::DataType::INT8 ||
+                     st.data_type == onnx::DataType::UINT8 ||
+                     st.data_type == onnx::DataType::INT32)) {
+                    auto vals = st.to_double();
+                    int axis = static_cast<int>(orig_n.get_int("axis", 0));
+                    if (axis < 0) axis += static_cast<int>(st.dims.size());
+                    std::vector<double> dq(vals.size(), 0.0);
+                    if (scales.size() == 1) {
+                        for (size_t k = 0; k < vals.size(); ++k) dq[k] = vals[k] * scales[0];
+                    } else if (!st.dims.empty() && axis >= 0 && axis < static_cast<int>(st.dims.size())) {
+                        size_t inner = 1;
+                        for (size_t d = static_cast<size_t>(axis) + 1; d < st.dims.size(); ++d) {
+                            inner *= static_cast<size_t>(st.dims[d]);
+                        }
+                        size_t dim_ax = static_cast<size_t>(st.dims[axis]);
+                        for (size_t k = 0; k < vals.size(); ++k) {
+                            size_t ch = (k / inner) % dim_ax;
+                            dq[k] = vals[k] * scales[ch % scales.size()];
+                        }
+                    } else {
+                        for (size_t k = 0; k < vals.size(); ++k) dq[k] = vals[k] * scales[0];
+                    }
+                    onnx::TensorData td;
+                    td.name = out_n;
+                    td.data_type = onnx::DataType::DOUBLE;
+                    td.dims = st.dims;
+                    td.raw_bytes.resize(dq.size() * sizeof(double));
+                    std::memcpy(td.raw_bytes.data(), dq.data(), td.raw_bytes.size());
+                    const_map[out_n] = std::move(td);
+                } else {
+                    const_map[out_n] = st;
+                    const_map[out_n].name = out_n;
+                }
+                const_qdq_scales[out_n] = scales;
+            } else {
+                act_alias[out_n] = src;
+                qg.qdq_act_scales[src] = scales[0];
+                qg.qdq_act_scales[out_n] = scales[0];
+                if (output_set.count(out_n)) {
+                    output_redirect[src] = out_n;
+                }
+            }
+            continue;
+        }
+        onnx::Node n = orig_n;
+        for (auto& inp : n.inputs) {
+            if (!inp.empty() && !const_map.count(inp)) inp = resolve_act(inp);
+        }
+        nodes.push_back(std::move(n));
+    }
+
+    if (!output_redirect.empty()) {
+        for (auto& n : nodes) {
+            for (auto& o : n.outputs) {
+                if (output_redirect.count(o)) o = output_redirect.at(o);
+            }
+            for (auto& inp : n.inputs) {
+                if (output_redirect.count(inp)) inp = output_redirect.at(inp);
+            }
+        }
+        for (const auto& kv : output_redirect) {
+            if (qg.qdq_act_scales.count(kv.first)) {
+                qg.qdq_act_scales[kv.second] = qg.qdq_act_scales.at(kv.first);
+            }
+        }
+    }
+
     std::map<std::string, std::vector<size_t>> raw_consumers;
     for (size_t i = 0; i < nodes.size(); ++i) {
         for (const auto& k : nodes[i].inputs) raw_consumers[k].push_back(i);
-        if (nodes[i].op_type == "Constant") {
-            auto* va = nodes[i].find_attr("value");
-            if (va) const_map[nodes[i].outputs[0]] = va->t;
-        }
     }
 
     auto following_raw = [&](const std::string& key) -> int {
@@ -1608,6 +1725,18 @@ QuantGraph build_quant_graph(const onnx::Model& model,
             op.out_h = ho * op.folded.block;
             op.out_w = wo * op.folded.block;
             op.out_c = op.folded.co_eff / (op.folded.block * op.folded.block);
+            if (const_qdq_scales.count(node.inputs[1])) {
+                const auto& ws = const_qdq_scales.at(node.inputs[1]);
+                std::vector<double> expanded(op.folded.co_eff, ws[0]);
+                if (static_cast<int>(ws.size()) == op.folded.co_eff) {
+                    expanded = ws;
+                } else if (op.folded.block > 1 && static_cast<int>(ws.size()) == op.out_c) {
+                    for (int t = 0; t < op.folded.block * op.folded.block; ++t) {
+                        for (int oc = 0; oc < op.out_c; ++oc) expanded[t * op.out_c + oc] = ws[oc];
+                    }
+                }
+                qg.qdq_weight_scales[op.idx] = std::move(expanded);
+            }
             hwc_map[out_name] = {op.out_h, op.out_w, op.out_c};
             qg.ops.push_back(std::move(op));
         } else if (op_type == "Gemm") {
@@ -1656,6 +1785,12 @@ QuantGraph build_quant_graph(const onnx::Model& model,
             op.out_h = 1;
             op.out_w = 1;
             op.out_c = co;
+            if (const_qdq_scales.count(node.inputs[1])) {
+                const auto& ws = const_qdq_scales.at(node.inputs[1]);
+                std::vector<double> expanded(co, ws[0]);
+                if (static_cast<int>(ws.size()) == co) expanded = ws;
+                qg.qdq_weight_scales[op.idx] = std::move(expanded);
+            }
             hwc_map[out_name] = {1, 1, co};
             qg.ops.push_back(std::move(op));
         } else if (op_type == "Add") {
@@ -2181,6 +2316,8 @@ QuantExecutionResult run_quantization(
     double input_scale = 1.0;
     if (frozen_profile != nullptr) {
         input_scale = frozen_profile->input_scale;
+    } else if (qg.qdq_act_scales.count(qg.input_name)) {
+        input_scale = qg.qdq_act_scales.at(qg.input_name);
     } else {
         input_scale = solve_activation_scale_from_hist(
             input_stats.abs_hist, input_stats.absmax, cfg.act_method, cfg.percentile);
@@ -2253,6 +2390,10 @@ QuantExecutionResult run_quantization(
             int wp486_clamped = 0;
             bool use_frozen_ws = (fp_layer && fp_layer->has_conv_params &&
                                   static_cast<int>(fp_layer->weight_scales.size()) == co);
+            bool use_qdq_ws = (!use_frozen_ws && !pol.overridden &&
+                               qg.qdq_weight_scales.count(op.idx) &&
+                               static_cast<int>(qg.qdq_weight_scales.at(op.idx).size()) == co);
+            if (use_qdq_ws) lp.weight_method = "qdq_import";
 
             for (int oc = 0; oc < co; ++oc) {
                 const double* w_oc = fw.w.data() + static_cast<size_t>(oc) * ci * kh * kw;
@@ -2268,6 +2409,8 @@ QuantExecutionResult run_quantization(
                 double s = floor_s;
                 if (use_frozen_ws) {
                     s = std::max(fp_layer->weight_scales[oc], floor_s);
+                } else if (use_qdq_ws) {
+                    s = std::max(qg.qdq_weight_scales.at(op.idx)[oc], floor_s);
                 } else if (pol.weight_method == WeightQuantMethod::PerChannelMSE) {
                     s = solve_weight_channel_scale_mse(w_oc, klen, w_amax, floor_s);
                 } else {
@@ -2312,6 +2455,9 @@ QuantExecutionResult run_quantization(
                 pre_scale = fp_layer->pre_act_scale;
             } else if (pol.fixed_out_scale.has_value() && (!op.has_act || op.relu)) {
                 pre_scale = *pol.fixed_out_scale;
+            } else if (!pol.overridden && qg.qdq_act_scales.count(op.out_name) && (!op.has_act || op.relu)) {
+                pre_scale = qg.qdq_act_scales.at(op.out_name);
+                lp.act_method = "qdq_import";
             } else if (exact_v11_single_minmax) {
                 pre_scale = compute_acc_peak_scale(
                     res.sample0_int8_tensors.at(op.inputs[0]), x_scale, qw_ohwi,
@@ -2358,6 +2504,9 @@ QuantExecutionResult run_quantization(
                 } else {
                     if (pol.fixed_out_scale.has_value()) {
                         out_scale = *pol.fixed_out_scale;
+                    } else if (!pol.overridden && qg.qdq_act_scales.count(op.out_name)) {
+                        out_scale = qg.qdq_act_scales.at(op.out_name);
+                        lp.act_method = "qdq_import";
                     } else if (op.act_kind == "Sigmoid") {
                         out_scale = 1.0 / 127.0;
                     } else if (op.act_kind == "Relu6") {

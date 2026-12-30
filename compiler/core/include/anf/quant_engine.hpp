@@ -127,6 +127,9 @@ struct QuantGraph {
     std::vector<int64_t> input_shape;  // [1, C, H, W]
     std::vector<std::string> output_names;
     std::vector<QuantGraphOp> ops;
+    bool has_qdq = false;
+    std::map<std::string, double> qdq_act_scales;
+    std::map<int, std::vector<double>> qdq_weight_scales;  // keyed by op_idx
 };
 
 // Build unified QuantGraph from an ONNX model (fusing BN + activations).

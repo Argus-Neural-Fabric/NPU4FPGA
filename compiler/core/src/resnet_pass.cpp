@@ -125,7 +125,7 @@ std::vector<IssueDetail> collect_issues(const onnx::Model& model, const std::str
         "Conv", "ConvTranspose", "BatchNormalization", "Relu", "Sigmoid",
         "HardSwish", "LeakyRelu", "SiLU", "Add", "MaxPool", "AveragePool",
         "GlobalAveragePool", "Flatten", "Reshape", "Gemm", "Resize",
-        "Split", "Concat", "Constant"
+        "Split", "Concat", "Constant", "QuantizeLinear", "DequantizeLinear"
     };
     static const std::set<std::string> kDetectionOnlyOps = {
         "ConvTranspose", "Resize", "Split", "Concat"
@@ -233,6 +233,38 @@ std::vector<IssueDetail> collect_issues(const onnx::Model& model, const std::str
                 d.hint_key = "compat.hint.resize_mode";
                 d.detail = "Resize mode='" + mode + "' is not supported (only mode='nearest' is supported)";
                 issues.push_back(std::move(d));
+            }
+        } else if (n.op_type == "QuantizeLinear" || n.op_type == "DequantizeLinear") {
+            if (n.inputs.size() >= 3 && !n.inputs[2].empty()) {
+                const onnx::TensorData* zp_t = nullptr;
+                auto it = model.graph.initializers.find(n.inputs[2]);
+                if (it != model.graph.initializers.end()) {
+                    zp_t = &it->second;
+                } else {
+                    auto pit = producer_idx.find(n.inputs[2]);
+                    if (pit != producer_idx.end() && nodes[pit->second].op_type == "Constant") {
+                        auto* va = nodes[pit->second].find_attr("value");
+                        if (va) zp_t = &va->t;
+                    }
+                }
+                if (zp_t != nullptr) {
+                    auto zps = zp_t->to_double();
+                    bool non_zero = false;
+                    for (double v : zps) {
+                        if (v != 0.0) { non_zero = true; break; }
+                    }
+                    if (non_zero) {
+                        IssueDetail d;
+                        d.node_index = static_cast<int>(i);
+                        d.node_name = n.name;
+                        d.op_type = n.op_type;
+                        d.output = out0;
+                        d.reason_key = "compat.reason.qdq_asymmetric";
+                        d.hint_key = "compat.hint.qdq_symmetric";
+                        d.detail = n.op_type + " has non-zero zero_point (ANF-ISA v1 requires symmetric zero_point == 0)";
+                        issues.push_back(std::move(d));
+                    }
+                }
             }
         }
     }

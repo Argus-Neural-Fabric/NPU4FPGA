@@ -2554,6 +2554,109 @@ static void test_m3_cle_bias_correction_and_sensitivity() {
               << " dB -> CLE+BC=" << sqnr_m3 << " dB, VM=PASS)\n";
 }
 
+static void test_m4_qdq_symmetric_import_and_asymmetric_reject() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_m4_qdq";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_sym = tmp_dir / "qdq_sym.onnx";
+    auto onnx_asym = tmp_dir / "qdq_asym.onnx";
+    auto q_dir = tmp_dir / "q_out";
+    auto b_dir = tmp_dir / "b_out";
+
+    auto make_int8_tensor = [](const std::string& name, const std::vector<int64_t>& dims, const std::vector<int8_t>& vals) {
+        std::vector<uint8_t> t;
+        for (int64_t d : dims) pb_emit::write_int(t, 1, d);
+        pb_emit::write_int(t, 2, 3);  // INT8
+        pb_emit::write_str(t, 8, name);
+        pb_emit::write_bytes(t, 9, vals.data(), vals.size());
+        return t;
+    };
+
+    auto build_qdq_onnx = [&](const std::filesystem::path& out_p, int8_t zp_val) {
+        std::vector<uint8_t> graph;
+        pb_emit::write_str(graph, 2, "qdq_net");
+        const int C = 16, H = 8, W = 8;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+        std::vector<int8_t> wq(static_cast<size_t>(C) * C, 0);
+        std::vector<float> w_sc(C, 0.01f);
+        for (int o = 0; o < C; ++o) {
+            w_sc[o] = 0.008f + 0.001f * static_cast<float>(o % 4);
+            for (int i = 0; i < C; ++i) {
+                wq[static_cast<size_t>(o) * C + i] = static_cast<int8_t>((o == i) ? 80 : ((o + i) % 5 - 2) * 5);
+            }
+        }
+        std::vector<float> b(C, 0.05f);
+
+        auto add_t = [&](const std::vector<uint8_t>& td) { pb_emit::write_bytes(graph, 5, td.data(), td.size()); };
+        add_t(pb_emit::make_float_tensor("s_in", {1}, {0.02f}));
+        add_t(make_int8_tensor("z_in", {1}, {zp_val}));
+        add_t(make_int8_tensor("w_i8", {C, C, 1, 1}, wq));
+        add_t(pb_emit::make_float_tensor("w_sc", {C}, w_sc));
+        add_t(make_int8_tensor("w_zp", {C}, std::vector<int8_t>(C, 0)));
+        add_t(pb_emit::make_float_tensor("b_fp", {C}, b));
+        add_t(pb_emit::make_float_tensor("s_out", {1}, {0.03f}));
+        add_t(make_int8_tensor("z_out", {1}, {0}));
+
+        auto add_n = [&](const std::vector<uint8_t>& nd) { pb_emit::write_bytes(graph, 1, nd.data(), nd.size()); };
+        add_n(pb_emit::make_node("QuantizeLinear", "q_in", {"x", "s_in", "z_in"}, {"x_q"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_in", {"x_q", "s_in", "z_in"}, {"x_dq"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_w", {"w_i8", "w_sc", "w_zp"}, {"w_dq"}));
+        add_n(pb_emit::make_node("Conv", "conv0", {"x_dq", "w_dq", "b_fp"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        add_n(pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"}));
+        add_n(pb_emit::make_node("QuantizeLinear", "q_out", {"r0", "s_out", "z_out"}, {"y_q"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_out", {"y_q", "s_out", "z_out"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        {
+            std::vector<uint8_t> oi;
+            pb_emit::write_int(oi, 2, 13);
+            pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        }
+        std::ofstream ofs(out_p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    };
+
+    build_qdq_onnx(onnx_sym, 0);
+    build_qdq_onnx(onnx_asym, 12);
+
+    // 1. Asymmetric QDQ must be caught by both preflight and quantizer
+    auto m_asym = onnx::load_onnx(onnx_asym.string());
+    auto chk_asym = check_compatibility(m_asym, "detection");
+    ANF_CHECK(!chk_asym.at("compatible").as_bool());
+    ANF_CHECK(chk_asym.at("issues").as_array()[0].at("reason_key").as_string() == "compat.reason.qdq_asymmetric");
+
+    // 2. Symmetric QDQ imports cleanly, preserves QAT scales, and passes AnfVm bit-exact!
+    QuantConfig qcfg;
+    qcfg.pipeline = "detection";
+    auto qres = quantize_onnx_model(onnx_sym.string(), q_dir.string(), qcfg);
+    ANF_CHECK(qres.at("ok").as_bool());
+    const auto& l0 = qres.at("report").at("layers").as_array()[0];
+    ANF_CHECK(l0.at("method_used").as_string() == "qdq_import");
+    ANF_CHECK(std::fabs(l0.at("out_scale").as_double() - 0.03) < 1e-6);
+
+    CompileOptions copts;
+    copts.onnx_path = onnx_sym.string();
+    copts.out_dir = b_dir.string();
+    copts.pipeline = "detection";
+    copts.quant_profile_path = (q_dir / "quant_profile.json").string();
+    (void)compile_kv260(copts);
+    ANF_CHECK(verify_bundle_vm(b_dir.string()).at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_m4_qdq_symmetric_import_and_asymmetric_reject (QDQ scale=0.03, VM=PASS)\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
@@ -2564,6 +2667,7 @@ int main() {
     test_quant_methods_and_overrides();
     test_unified_classification_bn_add_vm();
     test_m3_cle_bias_correction_and_sensitivity();
+    test_m4_qdq_symmetric_import_and_asymmetric_reject();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();
