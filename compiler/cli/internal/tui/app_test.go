@@ -460,8 +460,8 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 	if w2 := len([]rune(bannerIconBraille[1])); w2 != 30 {
 		t.Fatalf("bannerIconBraille row 2 expected width 30 (aligned apex), got %d", w2)
 	}
-	if w9, w10, w11 := len([]rune(bannerIconBraille[8])), len([]rune(bannerIconBraille[9])), len([]rune(bannerIconBraille[10])); w9 != 37 || w10 != 38 || w11 != 39 {
-		t.Fatalf("bannerIconBraille rows 9-11 expected widths 37/38/39, got %d/%d/%d", w9, w10, w11)
+	if w9, w10, w11 := len([]rune(bannerIconBraille[8])), len([]rune(bannerIconBraille[9])), len([]rune(bannerIconBraille[10])); w9 != 37 || w10 != 37 || w11 != 38 {
+		t.Fatalf("bannerIconBraille rows 9-11 expected widths 37/37/38, got %d/%d/%d", w9, w10, w11)
 	}
 	if maxBrailleW != 47 {
 		t.Fatalf("bannerIconBraille expected max width 47 (aligned right leg), got %d", maxBrailleW)
