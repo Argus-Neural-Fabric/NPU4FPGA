@@ -233,7 +233,7 @@ func (p *InspectPlugin) RenderPane(paneID string, w, h int, focused bool) string
 			pathVal = fg(th.Dim, false).Render(loc.T("label.no_model"))
 		}
 		var lines []string
-		lines = append(lines, "ONNX: "+workbench.Truncate(pathVal, maxInt(10, innerW-6)))
+		lines = append(lines, "ONNX: "+pathVal)
 		if p.s.ModelInfo != nil {
 			lines = append(lines,
 				fmt.Sprintf("%s: %.0f   %s: %.0f   %s: %.0f   %s: %s",
@@ -241,7 +241,7 @@ func (p *InspectPlugin) RenderPane(paneID string, w, h int, focused bool) string
 					loc.T("label.params_count"), asNum(p.s.ModelInfo["parameter_count"]),
 					loc.T("label.opset"), asNum(p.s.ModelInfo["opset_version"]),
 					loc.T("label.suggested_pipeline"), fg(th.Accent, true).Render(valueOrDash(asStr(p.s.ModelInfo["suggested_pipeline"])))),
-				workbench.Truncate(formatIOTensors(p.s.ModelInfo["inputs"], p.s.ModelInfo["outputs"]), innerW),
+				formatIOTensors(p.s.ModelInfo["inputs"], p.s.ModelInfo["outputs"]),
 			)
 		} else {
 			lines = append(lines, fg(th.Muted, false).Render(loc.T("inspect.empty_hint")))

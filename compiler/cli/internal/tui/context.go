@@ -395,9 +395,9 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 					if it.Overridden {
 						badge = fg(th.Amber, true).Render("[WARN*]")
 					}
-					lines = append(lines, workbench.Truncate(fmt.Sprintf(" %s %s  %s → %s", badge, s.Loc.T(it.TitleKey), it.Actual, it.Expected), innerW))
+					lines = append(lines, fmt.Sprintf(" %s %s  %s → %s", badge, s.Loc.T(it.TitleKey), it.Actual, it.Expected))
 					if it.SuggestionKey != "" && it.Status != compat.StatusPass {
-						lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate("        → "+s.Loc.T(it.SuggestionKey), innerW)))
+						lines = append(lines, fg(th.Muted, false).Render("        → "+s.Loc.T(it.SuggestionKey)))
 					}
 				}
 			}
@@ -424,7 +424,6 @@ func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.Cus
 		},
 		Render: func(w, h int, th workbench.Theme, ascii bool) string {
 			mw := minInt(64, maxInt(42, w-8))
-			innerW := mw - 4
 			coreVer, coreSchema, bundleSchema, isaName := "-", "-", "-", fmt.Sprintf("ANF-ISA-v%d.%d", compat.ISAMajor, compat.ISAMinorMin)
 			if s.Schema != nil {
 				if s.Schema.CoreVersion != "" {
@@ -447,7 +446,7 @@ func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.Cus
 				fg(th.Muted, false).Render(s.Loc.T("app.subtitle")),
 				"",
 				fmt.Sprintf("  Frontend : v%s (git=%s)", compat.FrontendVersion, compat.GitCommit),
-				fmt.Sprintf("  Core     : %s (%s)", coreVer, workbench.Truncate(coreBin, maxInt(12, innerW-18))),
+				fmt.Sprintf("  Core     : %s (%s)", coreVer, coreBin),
 				fmt.Sprintf("  Schema   : Core %s / Bundle %s", coreSchema, bundleSchema),
 				fmt.Sprintf("  HW ABI   : v%s .. v%s", compat.HWAbiMin, compat.HWAbiMax),
 				fmt.Sprintf("  ISA      : %s", isaName),

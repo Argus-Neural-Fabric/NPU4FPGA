@@ -187,7 +187,7 @@ func (p *AnalyzePlugin) RenderPane(paneID string, w, h int, focused bool) string
 			asNum(ddr["total_wr_bytes"])/(1024*1024),
 			asNum(ddr["ops_per_byte"]))
 		actions := workbench.Mnemonic(loc.T("action.bundle"), 'b', th, false) + " " + workbench.Mnemonic(loc.T("action.run"), 'r', th, false)
-		return workbench.TitledBox(loc.T("nav.analyze"), actions, workbench.SliceColumns(kpi, 0, innerW), w, h, focused, th, ascii)
+		return workbench.TitledBox(loc.T("nav.analyze"), actions, kpi, w, h, focused, th, ascii)
 
 	case "analyze_mem":
 		barW := maxInt(8, minInt(22, innerW-36))
@@ -200,8 +200,8 @@ func (p *AnalyzePlugin) RenderPane(paneID string, w, h int, focused bool) string
 				pct = 1
 			}
 			bar := workbench.GradientBar(pct, barW, false, th, ascii)
-			return workbench.SliceColumns(fmt.Sprintf("%-16s %s %5.1f%% (%.0f/%.0f KiB)",
-				workbench.Truncate(label, 16), bar, pct*100.0, used/1024.0, capVal/1024.0), 0, innerW)
+			return fmt.Sprintf("%-16s %s %5.1f%% (%.0f/%.0f KiB)",
+				workbench.Truncate(label, 16), bar, pct*100.0, used/1024.0, capVal/1024.0)
 		}
 		lines := []string{
 			fg(th.Accent, true).Render(loc.T("metric.section.memory")),

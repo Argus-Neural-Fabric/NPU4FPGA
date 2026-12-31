@@ -14,10 +14,11 @@ import (
 
 // HomePlugin renders the landing page with the centered ASCII banner (the only page displaying it).
 type HomePlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	tree   *workbench.SplitNode
-	onOpen func(kind string) tea.Cmd
+	s          *CompilerSession
+	host       workbench.WorkbenchHost
+	tree       *workbench.SplitNode
+	onOpen     func(kind string) tea.Cmd
+	bannerMode HomeBannerMode
 }
 
 func newHomePlugin(s *CompilerSession, onOpen func(kind string) tea.Cmd) *HomePlugin {
@@ -35,7 +36,21 @@ func (p *HomePlugin) Init(host workbench.WorkbenchHost)        { p.host = host }
 func (p *HomePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 	return p.tree, map[string]bool{"home_canvas": true}
 }
-func (p *HomePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
+func (p *HomePlugin) ContextMenu() *workbench.ContextMenuSpec {
+	loc := p.host.Loc()
+	mIcon := p.bannerMode == HomeBannerIconAndText
+	mText := p.bannerMode == HomeBannerTextOnly
+	mOff := p.bannerMode == HomeBannerOff
+	return &workbench.ContextMenuSpec{
+		Label: loc.T("menu.context.home_banner"),
+		Key:   'B',
+		Items: []workbench.MenuItemSpec{
+			{Key: 'i', Label: loc.T("menu.item.banner_icon_text"), Checked: &mIcon, Run: func() tea.Cmd { p.bannerMode = HomeBannerIconAndText; return nil }},
+			{Key: 't', Label: loc.T("menu.item.banner_text_only"), Checked: &mText, Run: func() tea.Cmd { p.bannerMode = HomeBannerTextOnly; return nil }},
+			{Key: 'h', Label: loc.T("menu.item.banner_off"), Checked: &mOff, Run: func() tea.Cmd { p.bannerMode = HomeBannerOff; return nil }},
+		},
+	}
+}
 func (p *HomePlugin) HasBlockingInput() bool                  { return false }
 func (p *HomePlugin) HandleMsg(_ tea.Msg) tea.Cmd             { return nil }
 func (p *HomePlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
@@ -48,6 +63,7 @@ func (p *HomePlugin) Actions() []workbench.ActionSpec {
 		{ID: "home.open_report", Scope: "page:home", Key: "q", MenuRune: 'q', LabelKey: "home.open_report", DescKey: "desc.open_report", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("report") }},
 		{ID: "home.next_inspect", Scope: "page:home", Key: "n", MenuRune: 'n', LabelKey: "home.go_inspect", DescKey: "desc.next_step", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.host.Navigate("inspect"); return nil }},
 		{ID: "home.compat", Scope: "page:home", Key: "c", MenuRune: 'c', LabelKey: "home.check_compat", DescKey: "desc.compat", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.RunCompatAnalysis(); p.host.OpenCustomModal("compat"); return nil }},
+		{ID: "home.cycle_banner", Scope: "page:home", Key: "g", MenuRune: 'g', LabelKey: "action.cycle_banner", DescKey: "desc.cycle_banner", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.bannerMode = (p.bannerMode + 1) % 3; return nil }},
 	}
 }
 
@@ -66,21 +82,42 @@ func (p *HomePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 		p.s.RunCompatAnalysis()
 		p.host.OpenCustomModal("compat")
 		return true, nil
+	case "g":
+		p.bannerMode = (p.bannerMode + 1) % 3
+		return true, nil
 	}
 	return false, nil
+}
+
+func (p *HomePlugin) bannerAndLayout(w, h int) (bannerBlock string, topPad, cardsTop, cardsH int) {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+
+	tgt := "-"
+	if t := p.s.CurrentTarget(); t != nil {
+		tgt = p.s.FormatTargetLabel(t.ID)
+	}
+	subtitle := fmt.Sprintf("NPU4FPGA Compiler  ·  v%s  ·  %s/%s  ·  %s: %s",
+		compat.FrontendVersion, runtime.GOOS, runtime.GOARCH, loc.T("label.hero_target"), tgt)
+	bannerBlock = renderHomeBannerBlock(w, h, p.bannerMode, ascii, subtitle, th)
+	bannerH := len(strings.Split(bannerBlock, "\n"))
+
+	topPad = 0
+	if p.bannerMode != HomeBannerOff && h > bannerH+10 {
+		topPad = minInt(3, (h-bannerH-9)/3)
+	}
+	gapAfter := 1
+	cardsTop = topPad + bannerH + gapAfter
+	cardsH = maxInt(7, h-bannerH-topPad-gapAfter)
+	return
 }
 
 func (p *HomePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	if ev.Msg.Action != tea.MouseActionPress || ev.Msg.Button != tea.MouseButtonLeft {
 		return nil
 	}
-	compact := ev.W < 62 || ev.H < 20
-	bannerH := len(strings.Split(renderCenteredBanner(ev.W, compact, p.host.Theme()), "\n")) + 1
-	topPad := 0
-	if ev.H > bannerH+10 {
-		topPad = minInt(3, (ev.H-bannerH-9)/3)
-	}
-	cardsTop := topPad + bannerH + 1
+	_, _, cardsTop, _ := p.bannerAndLayout(ev.W, ev.H)
 	row := ev.LocalY - cardsTop - 1 // inside top border of card
 	if row < 0 {
 		return nil
@@ -112,23 +149,7 @@ func (p *HomePlugin) RenderPane(_ string, w, h int, _ bool) string {
 	loc := p.host.Loc()
 	ascii := p.host.ASCIIMode()
 
-	compact := w < 62 || h < 20
-	banner := renderCenteredBanner(w, compact, th)
-	tgt := "-"
-	if t := p.s.CurrentTarget(); t != nil {
-		tgt = t.ID
-	}
-	subtitle := fmt.Sprintf("NPU4FPGA Compiler  ·  v%s  ·  %s/%s  ·  %s: %s",
-		compat.FrontendVersion, runtime.GOOS, runtime.GOARCH, loc.T("label.hero_target"), tgt)
-	subPad := maxInt(0, (w-lipgloss.Width(subtitle))/2)
-	bannerBlock := banner + "\n" + strings.Repeat(" ", subPad) + fg(th.Muted, false).Render(subtitle)
-	bannerH := len(strings.Split(bannerBlock, "\n"))
-
-	topPad := 0
-	if h > bannerH+10 {
-		topPad = minInt(3, (h-bannerH-9)/3)
-	}
-	cardsH := maxInt(7, h-bannerH-topPad-2)
+	bannerBlock, topPad, _, cardsH := p.bannerAndLayout(w, h)
 
 	quickLines := []string{
 		" " + workbench.Mnemonic(loc.T("home.open_onnx"), 'o', th, false),

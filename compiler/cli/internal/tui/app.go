@@ -127,7 +127,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					sel := i == s.TargetIdx
 					items = append(items, workbench.MenuItemSpec{
 						Key:     rune('1' + i),
-						Label:   t.ID,
+						Label:   s.FormatTargetLabel(t.ID),
 						Checked: &sel,
 						Detail:  t.DisplayName,
 						Run: func() tea.Cmd {

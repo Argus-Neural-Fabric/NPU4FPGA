@@ -481,7 +481,7 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 		}
 		sampleRaw := asStr(p.s.Params["sample"])
 		lines := []string{
-			fg(th.Muted, false).Render(loc.T("label.target")+": ") + workbench.Truncate(tgt, maxInt(8, innerW-12)),
+			fg(th.Muted, false).Render(loc.T("label.target")+": ") + tgt,
 			bindRow(workbench.Mnemonic(loc.T("action.path"), 'p', th, false)+" ONNX : ", p.s.ONNXPath, "", p.s.ONNXPath != ""),
 			bindRow(workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false)+" : ", profRaw, profStyled, profRaw != ""),
 			bindRow(workbench.Mnemonic(loc.T("action.calib"), 'c', th, false)+" : ", sampleRaw, "", sampleRaw != ""),

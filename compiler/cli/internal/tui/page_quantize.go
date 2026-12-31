@@ -1411,7 +1411,6 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 	th := p.host.Theme()
 	loc := p.host.Loc()
 	ascii := p.host.ASCIIMode()
-	innerW := maxInt(10, w-4)
 	s := p.report.Summary
 
 	sqnrCol := workbench.GradientColor(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/35.0)), true)
@@ -1442,7 +1441,7 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 		workbench.Mnemonic(loc.T("action.export_report"), 'e', th, false),
 		workbench.Mnemonic(loc.T("action.bind_compile"), 'b', th, false),
 	}, " ")
-	return workbench.TitledBox(loc.T("quant.pane.telemetry"), meta, workbench.SliceColumns(line, 0, innerW), w, h, false, th, ascii)
+	return workbench.TitledBox(loc.T("quant.pane.telemetry"), meta, line, w, h, false, th, ascii)
 }
 
 func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
@@ -1570,13 +1569,13 @@ func (p *QuantizePlugin) renderDetailPane(w, h int, focused bool) string {
 	barW := maxInt(6, minInt(16, innerW-32))
 	utilBar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, l.DynamicRangeUtil)), barW, true, th, ascii)
 	lines := []string{
-		fmt.Sprintf("#%d %s (%s) %s", l.OpIdx, fg(th.Accent, true).Render(workbench.Truncate(l.Name, maxInt(8, innerW-20))), l.OpType, p.riskBadge(l.RiskLevel)),
+		fmt.Sprintf("#%d %s (%s) %s", l.OpIdx, fg(th.Accent, true).Render(l.Name), l.OpType, p.riskBadge(l.RiskLevel)),
 		fmt.Sprintf("Scale %.2e · Sh %d · MSE %.2e · Max %.3f", l.OutScale, l.Shift, l.MSE, l.MaxAbsErr),
 		fmt.Sprintf("%s %s %3.0f%%  Clip %.2f%%  Sat %.2f%%", loc.T("quant.detail.util"), utilBar, l.DynamicRangeUtil*100.0, l.ClipRate*100.0, l.SaturationRate*100.0),
-		fmt.Sprintf("WP486 %d · %s: %s", l.WP486ClampedCount, loc.T("quant.detail.override"), workbench.Truncate(ovTxt, maxInt(8, innerW-22))),
+		fmt.Sprintf("WP486 %d · %s: %s", l.WP486ClampedCount, loc.T("quant.detail.override"), ovTxt),
 	}
 	if l.SensitivitySQNRdB != nil {
-		lines = append(lines, fmt.Sprintf("%s %.2f dB · %s", loc.T("quant.detail.sens"), *l.SensitivitySQNRdB, workbench.Truncate(l.Suggestion, maxInt(8, innerW-22))))
+		lines = append(lines, fmt.Sprintf("%s %.2f dB · %s", loc.T("quant.detail.sens"), *l.SensitivitySQNRdB, l.Suggestion))
 	}
 	availRows := maxInt(1, h-2)
 	maxDS := maxInt(0, len(lines)-availRows)

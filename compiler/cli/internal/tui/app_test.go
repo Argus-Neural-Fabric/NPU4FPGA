@@ -136,10 +136,13 @@ func TestTopMenusToggleSettingsAndContextMenu(t *testing.T) {
 	m := NewModel(nil, testSchema(), loc, "det.onnx", "out_dir")
 	m.WB.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
 
-	// Home has NO contextual Quantize menu
+	// Home has NO contextual Quantize menu, and DOES have Home Banner (B) context menu
 	hv := m.View()
 	if strings.Contains(hv, "量化工具") {
 		t.Fatalf("expected no Quantize context menu on Home")
+	}
+	if !strings.Contains(hv, "首页横幅") {
+		t.Fatalf("expected Home Banner context menu on Home, got:\n%s", hv)
 	}
 
 	// Open File with F, close with F again!
@@ -434,5 +437,72 @@ func TestSixBugFixesAndUXPolish(t *testing.T) {
 	av := workbench.StripANSI(m.View())
 	if !strings.Contains(av, "K26 SOM (kv260)") {
 		t.Fatalf("expected 'K26 SOM (kv260)' in Analyze view, got:\n%s", av)
+	}
+}
+
+func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
+	// Verify Braille icon has zero U+2800 blank braille runes and zero trailing spaces
+	if len(bannerIconBraille) != 20 || len(bannerIconASCII) != 20 {
+		t.Fatalf("expected 20-line icons, got braille=%d ascii=%d", len(bannerIconBraille), len(bannerIconASCII))
+	}
+	for i, ln := range bannerIconBraille {
+		if strings.ContainsRune(ln, '\u2800') {
+			t.Fatalf("bannerIconBraille line %d contains U+2800 blank braille", i+1)
+		}
+		if strings.HasSuffix(ln, " ") {
+			t.Fatalf("bannerIconBraille line %d has trailing space", i+1)
+		}
+	}
+	for i, ln := range bannerIconASCII {
+		if strings.HasSuffix(ln, " ") || len(ln) > 45 {
+			t.Fatalf("bannerIconASCII line %d unexpected trailing space or width %d", i+1, len(ln))
+		}
+	}
+
+	// Verify ANF slant alignment (all 5 lines width 24, row 1 starts with 4 spaces)
+	if len(bannerANFLines) != 5 || !strings.HasPrefix(bannerANFLines[0], "    ___") {
+		t.Fatalf("unexpected bannerANFLines[0]: %q", bannerANFLines[0])
+	}
+	for i, ln := range bannerANFLines {
+		if len(ln) != 24 {
+			t.Fatalf("bannerANFLines[%d] expected len 24, got %d: %q", i, len(ln), ln)
+		}
+	}
+
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(nil, testSchema(), loc, "det.onnx", "out_dir")
+	m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: 42})
+
+	// Default mode: glowing Braille icon + ANF Compiler + K26 SOM (kv260) (not raw ": kv260")
+	vIcon := workbench.StripANSI(m.View())
+	if !strings.Contains(vIcon, "⢠⣤⣤⣤⣤⣤⣤⡄") || !strings.Contains(vIcon, "/ ____/___") {
+		t.Fatalf("expected Braille icon + Compiler art text in default Home mode")
+	}
+	if !strings.Contains(vIcon, "K26 SOM (kv260)") || strings.Contains(vIcon, "目标: kv260") {
+		t.Fatalf("expected K26 SOM (kv260) label on Home subtitle, got:\n%s", vIcon)
+	}
+	// ASCII fallback swaps to pure ASCII icon
+	m.SetASCIIMode(true)
+	vASCII := workbench.StripANSI(m.View())
+	if !strings.Contains(vASCII, "o---(*)---o") || strings.Contains(vASCII, "⢠⣤⣤⣤⣤⣤⣤⡄") {
+		t.Fatalf("expected ASCII icon when ASCII mode is enabled")
+	}
+	m.SetASCIIMode(false)
+
+	// Switch via Home contextual menu (B) -> Text Only ('t') -> Hide ('h')
+	m.Update(keyRune('B'))
+	m.Update(keyRune('t'))
+	vText := workbench.StripANSI(m.View())
+	if strings.Contains(vText, "⢠⣤⣤⣤⣤⣤⣤⡄") || !strings.Contains(vText, "/ ____/___") {
+		t.Fatalf("expected text-only mode without Braille icon")
+	}
+	m.Update(keyRune('B'))
+	m.Update(keyRune('h'))
+	vOff := workbench.StripANSI(m.View())
+	if strings.Contains(vOff, "/ ____/___") || !strings.Contains(vOff, "K26 SOM (kv260)") {
+		t.Fatalf("expected hidden banner mode keeping subtitle strip")
 	}
 }

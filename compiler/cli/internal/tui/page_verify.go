@@ -193,7 +193,7 @@ func (p *VerifyPlugin) RenderPane(paneID string, w, h int, focused bool) string 
 			badge = fg(th.Red, true).Render(fmt.Sprintf("✗ FAIL (%.0f mismatches)", bad))
 		}
 		summary := fmt.Sprintf("%s │ Instr %.0f │ Bytes %.0f │ %s", badge, ins, bc, p.s.ShortBase(p.s.OutDir))
-		return workbench.TitledBox(loc.T("nav.verify"), actions, workbench.SliceColumns(summary, 0, innerW), w, h, focused || !passed, th, ascii)
+		return workbench.TitledBox(loc.T("nav.verify"), actions, summary, w, h, focused || !passed, th, ascii)
 	}
 
 	divCh := "─"
