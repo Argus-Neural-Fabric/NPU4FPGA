@@ -186,8 +186,11 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					s.RunCompatAnalysis()
 					return nil
 				}},
-				{Key: 'c', Label: loc.T("menu.item.open_config"), Detail: ".anf", Run: func() tea.Cmd {
-					return m.OpenConfigInEditor()
+				{Key: 'c', Label: loc.T("menu.item.open_config_ws"), Detail: ".anf", Run: func() tea.Cmd {
+					return m.OpenConfigInEditor(false)
+				}},
+				{Key: 'o', Label: loc.T("menu.item.open_config_global"), Detail: "~/.anf", Run: func() tea.Cmd {
+					return m.OpenConfigInEditor(true)
 				}},
 				{Key: 's', Label: loc.T("menu.item.save_config_ws"), Run: func() tea.Cmd {
 					_ = m.SavePersistentConfig(false)

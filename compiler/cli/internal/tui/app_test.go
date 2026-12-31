@@ -780,3 +780,81 @@ func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
 		t.Fatalf("expected reopened archive project MyProj2, got %q", m.Session.ProjectName)
 	}
 }
+
+func TestProjectModalExactMouseHitsAndGlobalConfigEditor(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	m := NewModel(nil, testSchema(), zhLoc, "", filepath.Join(wsDir, "bundle_out"))
+	m.Session.WorkDir = wsDir
+
+	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
+		t.Fatalf("ActionRegistry validation failed: %v", errs)
+	}
+
+	// Verify OpenConfigInEditor(true) creates ~/.anf/compiler_cfg.json template
+	_ = m.OpenConfigInEditor(true)
+	globalCfgPath := filepath.Join(fakeHome, ".anf", "compiler_cfg.json")
+	if _, err := os.Stat(globalCfgPath); err != nil {
+		t.Fatalf("expected global config template created at %s: %v", globalCfgPath, err)
+	}
+
+	findRow := func(rendered, needle string) int {
+		lines := strings.Split(workbench.StripANSI(rendered), "\n")
+		for i, ln := range lines {
+			if strings.Contains(ln, needle) {
+				return i
+			}
+		}
+		t.Fatalf("could not find %q in rendered view:\n%s", needle, workbench.StripANSI(rendered))
+		return -1
+	}
+
+	// Test exact mouse hits on BOTH even (42) and odd (43) terminal heights
+	for _, h := range []int{42, 43} {
+		m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: h})
+
+		// New Project modal: clicking exact "工程目录" row opens PathPicker ("选择工程目录")
+		m.OpenNewProjectModal()
+		vNew := m.View()
+		dirRow := findRow(vNew, "工程目录")
+		m.Update(tea.MouseMsg{X: 65, Y: dirRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		vPick := workbench.StripANSI(m.View())
+		if !strings.Contains(vPick, "选择工程目录") {
+			t.Fatalf("H=%d: clicking exact '工程目录' row (%d) did not open PathPicker, got:\n%s", h, dirRow, vPick)
+		}
+		// Close picker -> back in New Project modal; click exact "创建 / 保存工程" row
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.projState.newDir = filepath.Join(wsDir, "click_proj_"+string(rune('0'+h%10)))
+		m.projState.newName = "ClickProj"
+		createRow := findRow(m.View(), "创建 / 保存工程")
+		m.Update(tea.MouseMsg{X: 65, Y: createRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if m.Session.ProjectName != "ClickProj" {
+			t.Fatalf("H=%d: clicking exact '创建 / 保存工程' row (%d) did not create project", h, createRow)
+		}
+
+		// Export Project modal: clicking exact "输出路径" row opens export dir PathPicker
+		m.OpenExportProjectModal()
+		vExp := m.View()
+		outRow := findRow(vExp, "输出路径")
+		m.Update(tea.MouseMsg{X: 65, Y: outRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		vExpPick := workbench.StripANSI(m.View())
+		if !strings.Contains(vExpPick, "选择工程包导出目录") {
+			t.Fatalf("H=%d: clicking exact '输出路径' row (%d) did not open export PathPicker, got:\n%s", h, outRow, vExpPick)
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		expZip := filepath.Join(wsDir, "click_export_"+string(rune('0'+h%10))+".anfproj.zip")
+		m.projState.expOutZip = expZip
+		expRow := findRow(m.View(), "立即导出工程包")
+		m.Update(tea.MouseMsg{X: 65, Y: expRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if _, err := os.Stat(expZip); err != nil {
+			t.Fatalf("H=%d: clicking exact '立即导出工程包' row (%d) did not export archive: %v", h, expRow, err)
+		}
+	}
+}

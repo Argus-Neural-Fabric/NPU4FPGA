@@ -890,6 +890,23 @@ func Marquee(text string, maxW int, tick int) string {
 }
 
 // CenterOverlay places a floating modal box centered in a viewport of (width x height).
+// CenterBounds returns the integer top-left (mx, my) used by CenterOverlay.
+// Sharing this helper guarantees mouse hit-testing matches rendered modal positions
+// identically on both even and odd terminal dimensions.
+func CenterBounds(totalW, totalH, boxW, boxH int) (mx, my int) {
+	if totalW < 20 {
+		totalW = 20
+	}
+	if totalH < 10 {
+		totalH = 10
+	}
+	mx = max(0, (totalW-boxW)/2)
+	my = max(0, (totalH-boxH)/2)
+	return mx, my
+}
+
+// CenterOverlay places modal centered inside width x height using exact integer offsets
+// matching CenterBounds (avoiding lipgloss.Place float rounding drift on odd dimensions).
 func CenterOverlay(modal string, width, height int) string {
 	if width < 20 {
 		width = 20
@@ -897,9 +914,35 @@ func CenterOverlay(modal string, width, height int) string {
 	if height < 10 {
 		height = 10
 	}
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal,
-		lipgloss.WithWhitespaceChars(" "),
-	)
+	rawLines := strings.Split(modal, "\n")
+	boxH := len(rawLines)
+	boxW := 0
+	for _, ln := range rawLines {
+		if lw := lipgloss.Width(ln); lw > boxW {
+			boxW = lw
+		}
+	}
+	mx, my := CenterBounds(width, height, boxW, boxH)
+	leftPad := strings.Repeat(" ", mx)
+	blankLine := strings.Repeat(" ", width)
+
+	out := make([]string, 0, height)
+	for y := 0; y < height; y++ {
+		idx := y - my
+		if idx < 0 || idx >= boxH {
+			out = append(out, blankLine)
+			continue
+		}
+		line := leftPad + rawLines[idx]
+		rem := width - lipgloss.Width(line)
+		if rem > 0 {
+			line += strings.Repeat(" ", rem)
+		} else if rem < 0 {
+			line = SliceColumns(line, 0, width)
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 // SliceColumns extracts visual columns [start, end) from an ANSI-styled line safely.

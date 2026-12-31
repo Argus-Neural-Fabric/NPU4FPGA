@@ -436,14 +436,51 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 	return nil
 }
 
+func existingOrParentDir(p string) string {
+	cur := coreclient.SanitizeInputPath(p)
+	if cur == "" {
+		return "."
+	}
+	for {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "."
+		}
+		cur = parent
+	}
+}
+
+func projectNewBox(w, h int) (mw, mh int) {
+	return minInt(74, maxInt(48, w-8)), 8 // 6 inner lines + 2 borders
+}
+
+func projectExportBox(w, h int) (mw, mh int) {
+	return minInt(76, maxInt(50, w-8)), 9 // 7 inner lines + 2 borders
+}
+
+func (m *Model) projectRiskBodyAndBox(w, h int) (body []string, mw, mh int) {
+	mw = minInt(82, maxInt(54, w-6))
+	innerW := mw - 4
+	for _, ln := range m.projState.riskLines {
+		body = append(body, workbench.WrapDisplay(ln, innerW)...)
+	}
+	maxBody := maxInt(2, (h-4)-6)
+	if len(body) > maxBody {
+		body = append(body[:maxBody-1], "…")
+	}
+	mh = len(body) + 6 // body + blank + divider + 2 button lines + 2 borders
+	return body, mw, mh
+}
+
 func (m *Model) registerProjectModals() {
 	m.WB.RegisterModal(workbench.CustomModal{
 		ID: "project_new",
 		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
-			mw := minInt(74, maxInt(48, w-8))
-			mh := 10
-			mx := maxInt(0, (w-mw)/2)
-			my := maxInt(0, (h-mh)/2)
+			mw, mh := projectNewBox(w, h)
+			mx, my := workbench.CenterBounds(w, h, mw, mh)
 			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 				return nil
 			}
@@ -465,8 +502,12 @@ func (m *Model) registerProjectModals() {
 					m.projState.newEdit = true
 					m.projState.newBuf = m.projState.newName
 				case 1:
-					m.projState.newEdit = true
-					m.projState.newBuf = m.projState.newDir
+					m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+						if sel != "" {
+							m.projState.newDir = sel
+						}
+						return nil
+					})
 				case 2:
 					m.WB.CloseModal()
 					return m.CreateOrSaveProject(m.projState.newDir, m.projState.newName, false)
@@ -514,14 +555,23 @@ func (m *Model) registerProjectModals() {
 				if m.projState.newCursor < 3 {
 					m.projState.newCursor++
 				}
+			case "e":
+				if m.projState.newCursor == 1 {
+					m.projState.newEdit = true
+					m.projState.newBuf = m.projState.newDir
+				}
 			case "enter", " ":
 				switch m.projState.newCursor {
 				case 0:
 					m.projState.newEdit = true
 					m.projState.newBuf = m.projState.newName
 				case 1:
-					m.projState.newEdit = true
-					m.projState.newBuf = m.projState.newDir
+					m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+						if sel != "" {
+							m.projState.newDir = sel
+						}
+						return nil
+					})
 				case 2:
 					m.WB.CloseModal()
 					return true, m.CreateOrSaveProject(m.projState.newDir, m.projState.newName, false)
@@ -533,20 +583,32 @@ func (m *Model) registerProjectModals() {
 		},
 		Render: func(w, h int, th workbench.Theme, ascii bool) string {
 			loc := m.Session.Loc
-			mw := minInt(74, maxInt(48, w-8))
+			mw, mh := projectNewBox(w, h)
 			innerW := mw - 4
-			valAvail := maxInt(10, innerW-22)
+			browseTag := loc.T("project.btn_browse")
+			browseW := lipgloss.Width(browseTag) + 1
 			row := func(idx int, label, val string) string {
 				ptr := "  "
 				if m.projState.newCursor == idx {
 					ptr = "▸ "
 				}
-				if m.projState.newCursor == idx && m.projState.newEdit {
-					val = workbench.TailFit(m.projState.newBuf, valAvail-1) + "█"
-				} else if idx == 1 {
-					val = workbench.TailFit(val, valAvail)
+				prefix := ptr + workbench.PadRight(label, 16) + " : "
+				pw := lipgloss.Width(prefix)
+				if idx == 1 && !m.projState.newEdit {
+					valAvail := maxInt(8, innerW-pw-browseW)
+					left := prefix + workbench.TailFit(val, valAvail)
+					gap := maxInt(1, innerW-lipgloss.Width(left)-lipgloss.Width(browseTag))
+					txt := left + strings.Repeat(" ", gap) + browseTag
+					if m.projState.newCursor == idx {
+						return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
+					}
+					return left + strings.Repeat(" ", gap) + fg(th.Accent, false).Render(browseTag)
 				}
-				txt := ptr + workbench.PadRight(label, 16) + " : " + val
+				valAvail := maxInt(10, innerW-pw)
+				if m.projState.newCursor == idx && m.projState.newEdit {
+					val = workbench.TailFit(m.projState.newBuf, maxInt(4, valAvail-1)) + "█"
+				}
+				txt := prefix + val
 				if m.projState.newCursor == idx {
 					return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW))
 				}
@@ -560,7 +622,7 @@ func (m *Model) registerProjectModals() {
 				"",
 				fg(th.Muted, false).Render(loc.T("project.modal_hint")),
 			}
-			box := workbench.TitledBox(loc.T("project.new_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
+			box := workbench.TitledBox(loc.T("project.new_title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
 			return workbench.CenterOverlay(box, w, h)
 		},
 	})
@@ -568,10 +630,8 @@ func (m *Model) registerProjectModals() {
 	m.WB.RegisterModal(workbench.CustomModal{
 		ID: "project_export",
 		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
-			mw := minInt(76, maxInt(50, w-8))
-			mh := 11
-			mx := maxInt(0, (w-mw)/2)
-			my := maxInt(0, (h-mh)/2)
+			mw, mh := projectExportBox(w, h)
+			mx, my := workbench.CenterBounds(w, h, mw, mh)
 			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 				return nil
 			}
@@ -598,8 +658,16 @@ func (m *Model) registerProjectModals() {
 				case 1:
 					m.projState.expIncludeCalib = !m.projState.expIncludeCalib
 				case 2:
-					m.projState.expEdit = true
-					m.projState.expBuf = m.projState.expOutZip
+					baseName := filepath.Base(m.projState.expOutZip)
+					if baseName == "" || baseName == "." {
+						baseName = "anf_project" + project.ArchiveExt
+					}
+					m.WB.OpenPicker(m.Session.Loc.T("picker.open_export_dir"), existingOrParentDir(filepath.Dir(m.projState.expOutZip)), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+						if sel != "" {
+							m.projState.expOutZip = filepath.Join(sel, baseName)
+						}
+						return nil
+					})
 				case 3:
 					m.WB.CloseModal()
 					return m.ExecuteExportPackage(project.ExportOptions{
@@ -647,6 +715,11 @@ func (m *Model) registerProjectModals() {
 				if m.projState.expCursor < 4 {
 					m.projState.expCursor++
 				}
+			case "e":
+				if m.projState.expCursor == 2 {
+					m.projState.expEdit = true
+					m.projState.expBuf = m.projState.expOutZip
+				}
 			case "enter", " ":
 				switch m.projState.expCursor {
 				case 0:
@@ -658,8 +731,16 @@ func (m *Model) registerProjectModals() {
 				case 1:
 					m.projState.expIncludeCalib = !m.projState.expIncludeCalib
 				case 2:
-					m.projState.expEdit = true
-					m.projState.expBuf = m.projState.expOutZip
+					baseName := filepath.Base(m.projState.expOutZip)
+					if baseName == "" || baseName == "." {
+						baseName = "anf_project" + project.ArchiveExt
+					}
+					m.WB.OpenPicker(m.Session.Loc.T("picker.open_export_dir"), existingOrParentDir(filepath.Dir(m.projState.expOutZip)), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+						if sel != "" {
+							m.projState.expOutZip = filepath.Join(sel, baseName)
+						}
+						return nil
+					})
 				case 3:
 					m.WB.CloseModal()
 					return true, m.ExecuteExportPackage(project.ExportOptions{
@@ -675,9 +756,10 @@ func (m *Model) registerProjectModals() {
 		},
 		Render: func(w, h int, th workbench.Theme, ascii bool) string {
 			loc := m.Session.Loc
-			mw := minInt(76, maxInt(50, w-8))
+			mw, mh := projectExportBox(w, h)
 			innerW := mw - 4
-			valAvail := maxInt(10, innerW-24)
+			browseTag := loc.T("project.btn_browse")
+			browseW := lipgloss.Width(browseTag) + 1
 			modeStr := loc.T("project.export_light")
 			if m.projState.expMode == project.ExportFullPortable {
 				modeStr = loc.T("project.export_full")
@@ -691,12 +773,23 @@ func (m *Model) registerProjectModals() {
 				if m.projState.expCursor == idx {
 					ptr = "▸ "
 				}
-				if m.projState.expCursor == idx && m.projState.expEdit {
-					val = workbench.TailFit(m.projState.expBuf, valAvail-1) + "█"
-				} else if idx == 2 {
-					val = workbench.TailFit(val, valAvail)
+				prefix := ptr + workbench.PadRight(label, 18) + " : "
+				pw := lipgloss.Width(prefix)
+				if idx == 2 && !m.projState.expEdit {
+					valAvail := maxInt(8, innerW-pw-browseW)
+					left := prefix + workbench.TailFit(val, valAvail)
+					gap := maxInt(1, innerW-lipgloss.Width(left)-lipgloss.Width(browseTag))
+					txt := left + strings.Repeat(" ", gap) + browseTag
+					if m.projState.expCursor == idx {
+						return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
+					}
+					return left + strings.Repeat(" ", gap) + fg(th.Accent, false).Render(browseTag)
 				}
-				txt := ptr + workbench.PadRight(label, 18) + " : " + val
+				valAvail := maxInt(10, innerW-pw)
+				if m.projState.expCursor == idx && m.projState.expEdit {
+					val = workbench.TailFit(m.projState.expBuf, maxInt(4, valAvail-1)) + "█"
+				}
+				txt := prefix + val
 				if m.projState.expCursor == idx {
 					return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW))
 				}
@@ -711,7 +804,7 @@ func (m *Model) registerProjectModals() {
 				"",
 				fg(th.Muted, false).Render(loc.T("project.modal_hint")),
 			}
-			box := workbench.TitledBox(loc.T("project.export_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
+			box := workbench.TitledBox(loc.T("project.export_title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
 			return workbench.CenterOverlay(box, w, h)
 		},
 	})
@@ -722,14 +815,8 @@ func (m *Model) registerProjectModals() {
 			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 				return nil
 			}
-			mw := minInt(82, maxInt(54, w-6))
-			var body []string
-			for _, ln := range m.projState.riskLines {
-				body = append(body, workbench.WrapDisplay(ln, mw-4)...)
-			}
-			mh := minInt(h-4, len(body)+6)
-			mx := maxInt(0, (w-mw)/2)
-			my := maxInt(0, (h-mh)/2)
+			_, mw, mh := m.projectRiskBodyAndBox(w, h)
+			mx, my := workbench.CenterBounds(w, h, mw, mh)
 			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
 				m.WB.CloseModal()
 				return nil
@@ -772,23 +859,20 @@ func (m *Model) registerProjectModals() {
 			return true, nil
 		},
 		Render: func(w, h int, th workbench.Theme, ascii bool) string {
-			mw := minInt(82, maxInt(54, w-6))
+			body, mw, mh := m.projectRiskBodyAndBox(w, h)
 			innerW := mw - 4
 			accentCol := th.Amber
 			if m.projState.riskSevere {
 				accentCol = th.Red
 			}
 			var lines []string
-			for _, ln := range m.projState.riskLines {
-				wrapped := workbench.WrapDisplay(ln, innerW)
-				for _, wl := range wrapped {
-					if strings.HasPrefix(wl, " [SEVERE]") {
-						lines = append(lines, fg(th.Red, true).Render(wl))
-					} else if strings.HasPrefix(wl, " [WARN]") {
-						lines = append(lines, fg(th.Amber, true).Render(wl))
-					} else {
-						lines = append(lines, wl)
-					}
+			for _, wl := range body {
+				if strings.HasPrefix(wl, " [SEVERE]") {
+					lines = append(lines, fg(th.Red, true).Render(wl))
+				} else if strings.HasPrefix(wl, " [WARN]") {
+					lines = append(lines, fg(th.Amber, true).Render(wl))
+				} else {
+					lines = append(lines, wl)
 				}
 			}
 			divCh := "─"
@@ -815,7 +899,7 @@ func (m *Model) registerProjectModals() {
 			customTh := th
 			customTh.BorderFocus = accentCol
 			customTh.Accent = accentCol
-			box := workbench.TitledBox(m.projState.riskTitle, "Esc", strings.Join(lines, "\n"), mw, minInt(h-4, len(lines)+2), true, customTh, ascii)
+			box := workbench.TitledBox(m.projState.riskTitle, "Esc", strings.Join(lines, "\n"), mw, mh, true, customTh, ascii)
 			return workbench.CenterOverlay(box, w, h)
 		},
 	})

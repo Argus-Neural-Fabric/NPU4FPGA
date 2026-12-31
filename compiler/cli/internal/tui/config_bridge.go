@@ -182,37 +182,43 @@ func (m *Model) SavePersistentConfig(global bool) error {
 	return nil
 }
 
-// OpenConfigInEditor ensures .anf/compiler_cfg.json exists (creating a full null JSONC template on first run)
+// OpenConfigInEditor ensures either the workspace (.anf/compiler_cfg.json) or global
+// (~/.anf/compiler_cfg.json) config exists (creating a full null JSONC template on first run)
 // and launches $VISUAL / $EDITOR / OS fallback editor via Bubble Tea ExecProcess, then reloads on exit.
-func (m *Model) OpenConfigInEditor() tea.Cmd {
-	wsPath := config.WorkspaceConfigPath(m.activeWorkDir())
-	if wsPath == "" {
+func (m *Model) OpenConfigInEditor(global bool) tea.Cmd {
+	var cfgPath string
+	if global {
+		cfgPath = config.GlobalConfigPath()
+	} else {
+		cfgPath = config.WorkspaceConfigPath(m.activeWorkDir())
+	}
+	if cfgPath == "" {
 		return nil
 	}
-	created, err := config.EnsureTemplateFile(wsPath)
+	created, err := config.EnsureTemplateFile(cfgPath)
 	if err != nil {
 		m.WB.SetError(err.Error())
 		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 		return nil
 	}
 	if created {
-		m.WB.Log(m.Session.Loc.TFallback("log.cfg_created", "Generated full config template: {path}", map[string]any{"path": wsPath}))
+		m.WB.Log(m.Session.Loc.TFallback("log.cfg_created", "Generated full config template: {path}", map[string]any{"path": cfgPath}))
 	}
-	absPath, _ := filepath.Abs(wsPath)
+	absPath, _ := filepath.Abs(cfgPath)
 	if absPath != "" {
-		wsPath = absPath
+		cfgPath = absPath
 	}
 
 	bin, args := workbench.ResolveEditorCommand()
 	if bin == "" {
-		msg := m.Session.Loc.TFallback("log.cfg_no_editor", "No editor found ($EDITOR/$VISUAL). Edit manually: {path}", map[string]any{"path": wsPath})
+		msg := m.Session.Loc.TFallback("log.cfg_no_editor", "No editor found ($EDITOR/$VISUAL). Edit manually: {path}", map[string]any{"path": cfgPath})
 		m.WB.Log(msg)
 		m.WB.SetError(msg)
 		return nil
 	}
-	cmdArgs := append(append([]string{}, args...), wsPath)
+	cmdArgs := append(append([]string{}, args...), cfgPath)
 	c := exec.Command(bin, cmdArgs...)
 	return tea.ExecProcess(c, func(err error) tea.Msg {
-		return configEditorDoneMsg{path: wsPath, err: err}
+		return configEditorDoneMsg{path: cfgPath, err: err}
 	})
 }
