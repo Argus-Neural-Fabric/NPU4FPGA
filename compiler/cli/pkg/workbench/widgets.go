@@ -229,11 +229,21 @@ func TitledBoxCustom(title, rightMeta, body string, width, height int, borderCol
 		topLine = SliceColumns(topLine, 0, width)
 	}
 	botLine := bSty.Render(bl + strings.Repeat(hz, innerW) + br)
-
 	rawLines := strings.Split(body, "\n")
 	innerH := height - 2
 	if innerH < 1 {
 		innerH = 1
+	}
+	if len(rawLines) > innerH {
+		moreTxt := fmt.Sprintf("▼ +%d", len(rawLines)-innerH)
+		if ascii {
+			moreTxt = fmt.Sprintf("v +%d", len(rawLines)-innerH)
+		}
+		moreSeg := " " + mSty.Render(moreTxt) + " " + bSty.Render(hz)
+		mw := lipgloss.Width(moreSeg)
+		if mw < innerW-2 {
+			botLine = bSty.Render(bl+strings.Repeat(hz, innerW-mw)) + moreSeg + bSty.Render(br)
+		}
 	}
 
 	contentW := innerW - 2
@@ -248,7 +258,11 @@ func TitledBoxCustom(title, rightMeta, body string, width, height int, borderCol
 			ln = rawLines[i]
 		}
 		if lipgloss.Width(ln) > contentW {
-			ln = SliceColumns(ln, 0, contentW)
+			if contentW >= 2 {
+				ln = SliceColumns(ln, 0, contentW-1) + mSty.Render("…")
+			} else {
+				ln = SliceColumns(ln, 0, contentW)
+			}
 		}
 		padded := " " + PadRight(ln, contentW) + " "
 		if lipgloss.Width(padded) > innerW {
@@ -585,6 +599,45 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, th Theme, a
 		rows = append(rows, sb.String())
 	}
 	return strings.Join(rows, "\n")
+}
+
+// Marquee smoothly ping-pongs overflowing text horizontally across maxW display columns (CJK-safe).
+func Marquee(text string, maxW int, tick int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	totalW := lipgloss.Width(text)
+	if totalW <= maxW {
+		return text
+	}
+	overflow := totalW - maxW
+	const pauseTicks = 6
+	span := pauseTicks + overflow + pauseTicks + overflow
+	if span <= 0 {
+		return Truncate(text, maxW)
+	}
+	pos := tick % span
+	if pos < 0 {
+		pos += span
+	}
+	var offset int
+	switch {
+	case pos < pauseTicks:
+		offset = 0
+	case pos < pauseTicks+overflow:
+		offset = pos - pauseTicks
+	case pos < pauseTicks+overflow+pauseTicks:
+		offset = overflow
+	default:
+		offset = overflow - (pos - (pauseTicks + overflow + pauseTicks))
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > overflow {
+		offset = overflow
+	}
+	return PadRight(SliceColumns(text, offset, offset+maxW), maxW)
 }
 
 // CenterOverlay places a floating modal box centered in a viewport of (width x height).

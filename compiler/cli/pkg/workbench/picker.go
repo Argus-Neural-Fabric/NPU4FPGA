@@ -273,6 +273,11 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 	}
 
 	localY := msg.Y - my
+	localX := msg.X - mx
+	// Top border right-aligned Esc button
+	if localY == 0 && localX >= mw-12 {
+		return false, "", true
+	}
 	// Row 1 = editable path bar
 	if localY == 1 {
 		p.EditingInput = true

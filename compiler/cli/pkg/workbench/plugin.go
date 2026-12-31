@@ -69,6 +69,7 @@ type WorkbenchHost interface {
 	Bus() *EventBus
 	Width() int
 	Height() int
+	UITick() int
 	Log(line string)
 	SetError(msg string)
 	SetStatus(i18nKey string)
@@ -95,13 +96,15 @@ type PagePlugin interface {
 	HasBlockingInput() bool
 	HandleKey(msg tea.KeyMsg, focusedPane string) (bool, tea.Cmd)
 	HandleMouse(ev PaneMouseEvent) tea.Cmd
+	HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd
 	HandleMsg(msg tea.Msg) tea.Cmd
 	RenderModal(w, h int) string
 }
 
 // CustomModal allows host apps to plug in domain modals (e.g. Compatibility, About).
 type CustomModal struct {
-	ID        string
-	HandleKey func(msg tea.KeyMsg) (bool, tea.Cmd)
-	Render    func(w, h int, th Theme, ascii bool) string
+	ID          string
+	HandleKey   func(msg tea.KeyMsg) (bool, tea.Cmd)
+	HandleMouse func(msg tea.MouseMsg, w, h int) tea.Cmd
+	Render      func(w, h int, th Theme, ascii bool) string
 }

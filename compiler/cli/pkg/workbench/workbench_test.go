@@ -57,6 +57,7 @@ func (d *dummyPage) HandleKey(_ tea.KeyMsg, _ string) (bool, tea.Cmd) {
 	return false, nil
 }
 func (d *dummyPage) HandleMouse(_ PaneMouseEvent) tea.Cmd { return nil }
+func (d *dummyPage) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (d *dummyPage) HandleMsg(_ tea.Msg) tea.Cmd          { return nil }
 func (d *dummyPage) RenderModal(_, _ int) string          { return "" }
 
@@ -242,5 +243,49 @@ func TestPathPickerMouseSupport(t *testing.T) {
 	_, _, canc := p.HandleMouse(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
 	if !canc {
 		t.Fatal("expected outside click to cancel")
+	}
+}
+
+func TestSpinnerTickOverflowIndicatorsMarqueeAndThemeMouse(t *testing.T) {
+	// Horizontal … and vertical ▼ +N overflow indicators
+	box := TitledBox("Title", "", "superlongline_abcdefghijklmnopqrstuvwxyz\nline2\nline3\nline4", 24, 4, false, ThemeByID("slate_cyan"), false)
+	stripped := StripANSI(box)
+	if !strings.Contains(stripped, "…") {
+		t.Fatalf("expected horizontal ellipsis indicator in:\n%s", stripped)
+	}
+	if !strings.Contains(stripped, "▼ +2") {
+		t.Fatalf("expected vertical overflow badge '▼ +2' in:\n%s", stripped)
+	}
+
+	// Marquee scrolls overflowing text across ticks
+	txt := "校准数据集 (.npy/.npz/目录)"
+	m0 := Marquee(txt, 14, 0)
+	mLater := Marquee(txt, 14, 12)
+	if m0 == mLater {
+		t.Fatalf("expected marquee to shift text between tick 0 (%q) and tick 12 (%q)", m0, mLater)
+	}
+
+	// Spinner auto-ticks on BeginTask without manual command wiring
+	loc := fakeLoc{"menu.file": "File", "menu.edit": "Edit", "menu.view": "View", "menu.settings": "Settings", "menu.help": "Help", "nav.title": "Flow", "console.title": "Log", "console.ready": "Ready", "status.ready": "Ready", "theme.title": "Theme", "theme.cat.aesthetic": "Style", "theme.cat.functional": "Func", "theme.hint": "hint"}
+	wb := New(Config{AppName: "Test", Loc: loc})
+	wb.BeginTask("x", "status.ready")
+	before := wb.spinnerFrame
+	wb.Update(tickMsg{})
+	if wb.spinnerFrame != before+1 {
+		t.Fatalf("expected spinnerFrame increment on tickMsg when busy")
+	}
+
+	// ThemeModal mouse wheel preview + top-right Esc click reverts
+	wb.themeModalOpen = true
+	wb.savedThemeIdx = 0
+	wb.themeCursor = 0
+	wb.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	if wb.themeCursor != 1 || wb.themeIdx != 1 {
+		t.Fatalf("expected wheel down to preview theme 1, got cursor=%d idx=%d", wb.themeCursor, wb.themeIdx)
+	}
+	mx, my, mw, _, _ := wb.themeModalLayout()
+	wb.Update(tea.MouseMsg{X: mx + mw - 3, Y: my, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if wb.themeModalOpen || wb.themeIdx != 0 {
+		t.Fatalf("expected clicking Esc to close and revert theme, open=%v idx=%d", wb.themeModalOpen, wb.themeIdx)
 	}
 }

@@ -78,6 +78,10 @@ type Workbench struct {
 	picker         PathPicker
 	palette        CommandPalette
 	spinnerFrame   int
+	uiTick         int
+	tickRunning    bool
+	lastThemeClick int
+	lastThemeAt    time.Time
 
 	// Dragging split dividers
 	draggingDivID  string
@@ -180,6 +184,7 @@ func (w *Workbench) Loc() Translator       { return w.cfg.Loc }
 func (w *Workbench) Bus() *EventBus        { return w.bus }
 func (w *Workbench) Width() int            { return w.width }
 func (w *Workbench) Height() int           { return w.height }
+func (w *Workbench) UITick() int           { return w.uiTick }
 func (w *Workbench) SetError(msg string)   { w.lastErr = msg }
 func (w *Workbench) SetStatus(key string)  { w.statusKey = key }
 func (w *Workbench) UpdateProgress(p int)  { w.progress = p }
@@ -561,7 +566,20 @@ func (w *Workbench) consoleLabel() string {
 
 // Init implements tea.Model.
 func (w *Workbench) Init() tea.Cmd {
-	return nil
+	w.tickRunning = true
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+func (w *Workbench) ensureTickCmd() tea.Cmd {
+	if w.tickRunning {
+		return nil
+	}
+	w.tickRunning = true
+	d := 260 * time.Millisecond
+	if w.busy {
+		d = 120 * time.Millisecond
+	}
+	return tea.Tick(d, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
 // Update implements tea.Model.
@@ -570,20 +588,33 @@ func (w *Workbench) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		w.width = msg.Width
 		w.height = msg.Height
-		return w, nil
+		return w, w.ensureTickCmd()
 
 	case tickMsg:
+		w.uiTick++
 		if w.busy {
 			w.spinnerFrame++
-			return w, tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
 		}
-		return w, nil
+		d := 260 * time.Millisecond
+		if w.busy {
+			d = 120 * time.Millisecond
+		}
+		w.tickRunning = true
+		return w, tea.Tick(d, func(time.Time) tea.Msg { return tickMsg{} })
 
 	case tea.MouseMsg:
-		return w, w.handleMouse(msg)
+		cmd := w.handleMouse(msg)
+		if tc := w.ensureTickCmd(); tc != nil {
+			return w, tea.Batch(cmd, tc)
+		}
+		return w, cmd
 
 	case tea.KeyMsg:
-		return w, w.handleKey(msg)
+		cmd := w.handleKey(msg)
+		if tc := w.ensureTickCmd(); tc != nil {
+			return w, tea.Batch(cmd, tc)
+		}
+		return w, cmd
 	}
 
 	// Route custom backend messages to ALL plugins so background tasks complete even if user navigated away.
@@ -593,8 +624,8 @@ func (w *Workbench) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	}
-	if w.busy && len(cmds) == 0 {
-		return w, nil
+	if tc := w.ensureTickCmd(); tc != nil {
+		cmds = append(cmds, tc)
 	}
 	return w, tea.Batch(cmds...)
 }
@@ -865,7 +896,26 @@ func (w *Workbench) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 	if w.themeModalOpen {
+		return w.handleThemeModalMouse(msg)
+	}
+	if w.customModalID != "" {
+		if cm, ok := w.customModals[w.customModalID]; ok && cm.HandleMouse != nil {
+			return cm.HandleMouse(msg, w.width, w.height)
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			w.customModalID = ""
+		}
 		return nil
+	}
+	// Block background panes completely when active page shows a floating modal!
+	if p := w.activePage(); p != nil {
+		mb := w.mainBounds()
+		if p.RenderModal(mb.W, mb.H) != "" {
+			tmsg := msg
+			tmsg.X = msg.X - mb.X
+			tmsg.Y = msg.Y - mb.Y
+			return p.HandleModalMouse(tmsg, mb.W, mb.H)
+		}
 	}
 
 	// Ongoing divider drag
@@ -1173,7 +1223,8 @@ func (w *Workbench) renderDropdown(menu MenuID) (string, int) {
 	if len(items) == 0 {
 		return "", x
 	}
-	maxW := 26
+	maxW := 30
+	maxCap := min(74, max(44, w.width-4))
 	for _, it := range items {
 		lbl := it.Label
 		if it.Key != 0 {
@@ -1181,14 +1232,14 @@ func (w *Workbench) renderDropdown(menu MenuID) (string, int) {
 		}
 		rw := 4 + lipgloss.Width(lbl)
 		if it.Detail != "" {
-			rw += 2 + lipgloss.Width(it.Detail)
+			rw += 2 + min(34, lipgloss.Width(it.Detail))
 		}
 		if rw > maxW {
 			maxW = rw
 		}
 	}
-	if maxW > 50 {
-		maxW = 50
+	if maxW > maxCap {
+		maxW = maxCap
 	}
 	innerW := maxW
 	var lines []string
@@ -1207,7 +1258,19 @@ func (w *Workbench) renderDropdown(menu MenuID) (string, int) {
 		}
 		det := ""
 		if it.Detail != "" {
-			det = lipgloss.NewStyle().Foreground(th.Muted).Render(Truncate(it.Detail, 16))
+			detBudget := max(8, innerW-(2+lipgloss.Width(lbl))-2)
+			if detBudget > 36 {
+				detBudget = 36
+			}
+			dTxt := it.Detail
+			if lipgloss.Width(dTxt) > detBudget {
+				if i == w.menuCursor {
+					dTxt = Marquee(dTxt, detBudget, w.uiTick)
+				} else {
+					dTxt = Truncate(dTxt, detBudget)
+				}
+			}
+			det = lipgloss.NewStyle().Foreground(th.Muted).Render(dTxt)
 		}
 		gap := innerW - (2 + lipgloss.Width(lbl)) - lipgloss.Width(det)
 		if gap < 1 {
@@ -1350,10 +1413,81 @@ func (w *Workbench) renderConsole(width int) string {
 	return TitledBox(title, meta, strings.Join(lines, "\n"), width, ch, w.busy, th, w.asciiMode)
 }
 
+func (w *Workbench) themeModalLayout() (mx, my, mw, mh int, rowToTheme []int) {
+	themes := Themes()
+	mw = min(56, max(38, w.width-8))
+	lastCat := ""
+	row := 0
+	for i, t := range themes {
+		if t.Category != lastCat {
+			lastCat = t.Category
+			if row > 0 {
+				rowToTheme = append(rowToTheme, -1)
+				row++
+			}
+			rowToTheme = append(rowToTheme, -1)
+			row++
+		}
+		rowToTheme = append(rowToTheme, i)
+		row++
+	}
+	rowToTheme = append(rowToTheme, -1, -1) // blank + hint
+	mh = len(rowToTheme) + 2
+	mx = max(0, (w.width-mw)/2)
+	my = max(0, (w.height-mh)/2)
+	return
+}
+
+func (w *Workbench) handleThemeModalMouse(msg tea.MouseMsg) tea.Cmd {
+	themes := Themes()
+	mx, my, mw, mh, rowMap := w.themeModalLayout()
+	if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+		if msg.Button == tea.MouseButtonWheelUp && w.themeCursor > 0 {
+			w.themeCursor--
+			w.themeIdx = w.themeCursor
+		} else if msg.Button == tea.MouseButtonWheelDown && w.themeCursor+1 < len(themes) {
+			w.themeCursor++
+			w.themeIdx = w.themeCursor
+		}
+		return nil
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+	// Click outside or on top-right Esc closes & reverts
+	if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+		w.themeIdx = w.savedThemeIdx
+		w.themeModalOpen = false
+		return nil
+	}
+	localY := msg.Y - my
+	localX := msg.X - mx
+	if localY == 0 && localX >= mw-9 {
+		w.themeIdx = w.savedThemeIdx
+		w.themeModalOpen = false
+		return nil
+	}
+	rowIdx := localY - 1
+	if rowIdx >= 0 && rowIdx < len(rowMap) && rowMap[rowIdx] >= 0 {
+		ti := rowMap[rowIdx]
+		now := time.Now()
+		isDouble := (ti == w.lastThemeClick && now.Sub(w.lastThemeAt) < 480*time.Millisecond)
+		already := (ti == w.themeCursor)
+		w.themeCursor = ti
+		w.themeIdx = ti
+		w.lastThemeClick = ti
+		w.lastThemeAt = now
+		if isDouble || already {
+			w.themeModalOpen = false
+		}
+	}
+	return nil
+}
+
 func (w *Workbench) renderThemeModal() string {
 	th := w.Theme()
 	themes := Themes()
-	mw := min(56, max(38, w.width-8))
+	_, _, mw, mh, _ := w.themeModalLayout()
 	innerW := mw - 4
 	var lines []string
 	lastCat := ""
@@ -1380,7 +1514,7 @@ func (w *Workbench) renderThemeModal() string {
 		lines = append(lines, row)
 	}
 	lines = append(lines, "", lipgloss.NewStyle().Foreground(th.Dim).Render(w.cfg.Loc.T("theme.hint")))
-	box := TitledBox(w.cfg.Loc.T("theme.title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, w.asciiMode)
+	box := TitledBox(w.cfg.Loc.T("theme.title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, w.asciiMode)
 	return CenterOverlay(box, w.width, w.height)
 }
 
