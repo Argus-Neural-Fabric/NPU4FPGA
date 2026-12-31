@@ -233,6 +233,7 @@ func (w *Workbench) activePage() PagePlugin {
 }
 
 func (w *Workbench) OpenPicker(title, initialPath string, mode PickerMode, exts []string, onPick func(string) tea.Cmd) {
+	w.picker.Loc = w.cfg.Loc
 	w.picker.Open(title, initialPath, mode, exts, onPick)
 }
 

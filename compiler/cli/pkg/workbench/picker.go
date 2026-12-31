@@ -43,9 +43,23 @@ type PathPicker struct {
 	Scroll        int
 	EditingInput  bool
 	ErrMsg        string
+	Loc           Translator
 	OnPick        func(string) tea.Cmd
 	lastClickIdx  int
 	lastClickTime time.Time
+}
+
+func (p *PathPicker) tr(key, def string, vars ...map[string]any) string {
+	if p.Loc == nil {
+		out := def
+		if len(vars) > 0 && vars[0] != nil {
+			for k, v := range vars[0] {
+				out = strings.ReplaceAll(out, "{"+k+"}", fmt.Sprint(v))
+			}
+		}
+		return out
+	}
+	return p.Loc.TFallback(key, def, vars...)
 }
 
 // Open initializes the picker at initialPath (or cwd if empty/missing).
@@ -251,14 +265,15 @@ type pickerSeg struct {
 
 func (p *PathPicker) bottomSegments(th Theme) []pickerSeg {
 	var segs []pickerSeg
-	segs = append(segs, pickerSeg{id: "input", text: Mnemonic("input", 'i', th, p.EditingInput)})
 	if p.Mode != PickerFile {
-		segs = append(segs, pickerSeg{id: "pick_dir", text: "Space:pick dir"})
+		lbl := p.tr("picker.btn_pick_dir", "[✓ Pick This Dir]")
+		segs = append(segs, pickerSeg{id: "pick_dir", text: lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render(lbl)})
 	}
 	segs = append(segs,
-		pickerSeg{id: "clear", text: "Ctrl+D:clear"},
-		pickerSeg{id: "complete", text: "Tab:complete"},
-		pickerSeg{id: "cancel", text: "Esc:cancel"},
+		pickerSeg{id: "input", text: Mnemonic(p.tr("picker.btn_input", "input"), 'i', th, p.EditingInput)},
+		pickerSeg{id: "clear", text: p.tr("picker.btn_clear", "[× Clear]")},
+		pickerSeg{id: "complete", text: p.tr("picker.btn_complete", "Tab:complete")},
+		pickerSeg{id: "cancel", text: p.tr("picker.btn_cancel", "Esc:cancel")},
 	)
 	return segs
 }
@@ -308,6 +323,13 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 		p.EditingInput = false
 		idx := p.Scroll + (localY - 3)
 		if idx >= 0 && idx < len(p.Entries) {
+			e := p.Entries[idx]
+			if p.Mode != PickerFile && e.IsDir && !e.IsParent {
+				tagW := lipgloss.Width(p.tr("picker.tag_pick", "[Pick]"))
+				if localX >= mw-2-tagW-2 {
+					return true, e.Path, false
+				}
+			}
 			now := time.Now()
 			isDouble := (idx == p.lastClickIdx && now.Sub(p.lastClickTime) < 480*time.Millisecond)
 			alreadySelected := (idx == p.Cursor)
@@ -393,13 +415,13 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 				if p.Mode != PickerDir {
 					return true, target, false
 				}
-				p.ErrMsg = "Not a directory"
+				p.ErrMsg = p.tr("picker.err_not_dir", "Not a directory")
 				return false, "", false
 			}
 			if p.Mode == PickerDir || p.Mode == PickerAny {
 				return true, target, false
 			}
-			p.ErrMsg = "Path does not exist"
+			p.ErrMsg = p.tr("picker.err_not_found", "Path does not exist")
 			return false, "", false
 		case "delete":
 		return true, "", false
@@ -532,12 +554,14 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	innerW := mw - 4
 	p.syncScroll(listH)
 
-	dirLabel := lipgloss.NewStyle().Foreground(th.Muted).Render("Path: ")
+	pathLbl := p.tr("picker.path_label", "Path: ")
+	dirLabel := lipgloss.NewStyle().Foreground(th.Muted).Render(pathLbl)
+	lblW := lipgloss.Width(pathLbl)
 	inputVal := p.Input
 	if p.EditingInput {
-		inputVal = TailFit(inputVal, max(4, innerW-7)) + "█"
+		inputVal = TailFit(inputVal, max(4, innerW-lblW-1)) + "█"
 	} else {
-		inputVal = TailFit(p.Dir, max(4, innerW-6))
+		inputVal = TailFit(p.Dir, max(4, innerW-lblW))
 	}
 	inputLine := dirLabel + lipgloss.NewStyle().Foreground(th.Text).Render(inputVal)
 	divCh := "─"
@@ -549,6 +573,8 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	var rows []string
 	rows = append(rows, inputLine, div)
 
+	pickTag := p.tr("picker.tag_pick", "[Pick]")
+	pickTagW := lipgloss.Width(pickTag)
 	end := p.Scroll + listH
 	if end > len(p.Entries) {
 		end = len(p.Entries)
@@ -567,7 +593,12 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 		} else {
 			label = e.Name
 		}
-		label = Truncate(label, innerW-4)
+		showPick := p.Mode != PickerFile && e.IsDir && !e.IsParent
+		maxLabelW := innerW - 4
+		if showPick {
+			maxLabelW -= pickTagW + 2
+		}
+		label = Truncate(label, max(8, maxLabelW))
 		var sty lipgloss.Style
 		if e.IsDir {
 			sty = lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
@@ -576,9 +607,20 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 		} else {
 			sty = lipgloss.NewStyle().Foreground(th.Dim)
 		}
-		ln := prefix + sty.Render(label)
+		var ln string
 		if i == p.Cursor {
-			ln = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(PadRight(prefix+label, innerW))
+			leftTxt := prefix + label
+			if showPick {
+				gap := max(1, innerW-lipgloss.Width(leftTxt)-pickTagW)
+				leftTxt += strings.Repeat(" ", gap) + pickTag
+			}
+			ln = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(PadRight(leftTxt, innerW))
+		} else {
+			ln = prefix + sty.Render(label)
+			if showPick {
+				gap := max(1, innerW-lipgloss.Width(prefix+label)-pickTagW)
+				ln += strings.Repeat(" ", gap) + lipgloss.NewStyle().Foreground(th.Green).Render(pickTag)
+			}
 		}
 		rows = append(rows, ln)
 	}
@@ -599,7 +641,7 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	}
 	rows = append(rows, lipgloss.NewStyle().Foreground(th.Muted).Render(SliceColumns(strings.Join(hints, "  "), 0, innerW)))
 
-	meta := fmt.Sprintf("%d items", len(p.Entries))
+	meta := p.tr("picker.items_count", "{count} items", map[string]any{"count": len(p.Entries)})
 	box := TitledBox(p.Title, meta, strings.Join(rows, "\n"), mw, mh, true, th, ascii)
 	return CenterOverlay(box, width, height)
 }

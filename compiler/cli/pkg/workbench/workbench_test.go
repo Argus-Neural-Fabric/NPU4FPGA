@@ -405,3 +405,68 @@ func TestGlobalTitledBoxAutoMarquee(t *testing.T) {
 		t.Fatalf("expected active cursor line to stay un-scrolled, got %q", boxCur)
 	}
 }
+
+func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
+	th := ThemeByID("slate_cyan")
+	fp32 := make([]float64, 32)
+	int8h := make([]float64, 32)
+	fp32[0] = 0.90
+	int8h[0] = 0.88
+	fp32[20] = 0.005 // tiny clipping tail hidden in linear, exposed in log!
+	int8h[31] = 0.025 // clipping pile-up
+
+	lin := StripANSI(DualHistogramChartMode(fp32, int8h, 32, 6, HistLinear, th, false))
+	lg := StripANSI(DualHistogramChartMode(fp32, int8h, 32, 6, HistLog, th, false))
+	df := StripANSI(DualHistogramChartMode(fp32, int8h, 32, 6, HistDiff, th, false))
+	if len(strings.Split(lin, "\n")) != 6 || len(strings.Split(lg, "\n")) != 6 || len(strings.Split(df, "\n")) != 6 {
+		t.Fatalf("expected exact 6 rows for all histogram modes")
+	}
+	if lin == lg {
+		t.Fatalf("expected Log mode to reveal small tails differently from Linear mode")
+	}
+	if !strings.Contains(df, "─") {
+		t.Fatalf("expected zero baseline axis in Diff mode:\n%s", df)
+	}
+
+	// Localized PathPicker + one-click folder pick on row [选择] tag and bottom [✓ 选择当前目录] button
+	root := t.TempDir()
+	sub := filepath.Join(root, "calib_imgs")
+	_ = os.MkdirAll(sub, 0o755)
+	loc := fakeLoc{
+		"picker.path_label":   "路径: ",
+		"picker.items_count":  "{count} 项",
+		"picker.btn_pick_dir": "[✓ 选择当前目录]",
+		"picker.btn_input":    "输入",
+		"picker.btn_clear":    "[× 清除]",
+		"picker.btn_complete": "Tab:补全",
+		"picker.btn_cancel":   "Esc:取消",
+		"picker.tag_pick":     "[选择]",
+	}
+	var p PathPicker
+	p.Loc = loc
+	p.Open("选择目录", root, PickerDir, nil, nil)
+	view := StripANSI(p.View(100, 30, th, false))
+	for _, want := range []string{"路径: ", "2 项", "[✓ 选择当前目录]", "[选择]", "Esc:取消"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected localized %q in PathPicker view:\n%s", want, view)
+		}
+	}
+	mx, my, mw, mh, _ := p.geometry(100, 30)
+	// Click right-aligned [选择] tag on calib_imgs row -> confirms sub in ONE click!
+	subIdx := -1
+	for i, e := range p.Entries {
+		if e.Name == "calib_imgs" {
+			subIdx = i
+			break
+		}
+	}
+	conf, sel, _ := p.HandleMouse(tea.MouseMsg{X: mx + mw - 4, Y: my + 3 + subIdx, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if !conf || sel != sub {
+		t.Fatalf("expected 1-click [选择] on directory row to confirm %q, got conf=%v sel=%q", sub, conf, sel)
+	}
+	// Click bottom [✓ 选择当前目录] button -> confirms root!
+	conf2, sel2, _ := p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: my + mh - 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if !conf2 || sel2 != root {
+		t.Fatalf("expected clicking [✓ 选择当前目录] to confirm %q, got conf=%v sel=%q", root, conf2, sel2)
+	}
+}

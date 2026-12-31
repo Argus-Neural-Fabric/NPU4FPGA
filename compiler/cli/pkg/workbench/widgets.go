@@ -17,6 +17,15 @@ func PadRight(s string, target int) string {
 	return s + strings.Repeat(" ", target-w)
 }
 
+// PadLeft pads s with leading ASCII spaces to reach exact terminal display width (CJK-safe).
+func PadLeft(s string, target int) string {
+	w := lipgloss.Width(s)
+	if w >= target {
+		return s
+	}
+	return strings.Repeat(" ", target-w) + s
+}
+
 // Truncate trims s to fit within maxW terminal cells without splitting UTF-8 runes.
 func Truncate(s string, maxW int) string {
 	if maxW <= 0 {
@@ -629,8 +638,22 @@ func renderASCIILineChart(values []float64, minV, maxV float64, width, height, h
 	return strings.Join(rows, "\n")
 }
 
-// DualHistogramChart renders overlaid FP32 vs Dequantized INT8 density bars.
+// HistMode controls how DualHistogramChartMode displays FP32 vs INT8 distributions.
+type HistMode int
+
+const (
+	HistLinear HistMode = iota // linear density overlay
+	HistLog                    // log10(1 + 1000*v) density overlay exposing clipping tails
+	HistDiff                   // signed residual (INT8 - FP32) centered around zero baseline
+)
+
+// DualHistogramChart renders overlaid FP32 vs Dequantized INT8 density bars (linear scale).
 func DualHistogramChart(fp32, int8Hist []float64, width, height int, th Theme, ascii bool) string {
+	return DualHistogramChartMode(fp32, int8Hist, width, height, HistLinear, th, ascii)
+}
+
+// DualHistogramChartMode renders FP32 vs INT8 distributions in Linear, Log, or Signed-Diff mode.
+func DualHistogramChartMode(fp32, int8Hist []float64, width, height int, mode HistMode, th Theme, ascii bool) string {
 	if width < 8 {
 		width = 8
 	}
@@ -641,13 +664,106 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, th Theme, a
 		return lipgloss.NewStyle().Foreground(th.Dim).Render("No histogram")
 	}
 
+	if mode == HistDiff {
+		diff := make([]float64, len(fp32))
+		maxAbs := 1e-9
+		for i := range fp32 {
+			iv := 0.0
+			if i < len(int8Hist) {
+				iv = int8Hist[i]
+			}
+			d := iv - fp32[i]
+			diff[i] = d
+			if math.Abs(d) > maxAbs {
+				maxAbs = math.Abs(d)
+			}
+		}
+		vals := make([]float64, width)
+		for c := 0; c < width; c++ {
+			i0 := c * len(diff) / width
+			i1 := (c + 1) * len(diff) / width
+			if i1 <= i0 {
+				i1 = i0 + 1
+			}
+			if i1 > len(diff) {
+				i1 = len(diff)
+			}
+			best := 0.0
+			for i := i0; i < i1; i++ {
+				if math.Abs(diff[i]) > math.Abs(best) {
+					best = diff[i]
+				}
+			}
+			vals[c] = best / maxAbs
+		}
+		mid := height / 2
+		posSty := lipgloss.NewStyle().Foreground(th.Amber)
+		negSty := lipgloss.NewStyle().Foreground(th.Accent)
+		axisSty := lipgloss.NewStyle().Foreground(th.Dim)
+		upHalf := float64(max(1, mid))
+		dnHalf := float64(max(1, height-1-mid))
+		axisCh := "─"
+		posCh, negCh := "█", "█"
+		if ascii {
+			axisCh = "-"
+			posCh, negCh = "+", "-"
+		}
+		var rows []string
+		for r := 0; r < height; r++ {
+			var sb strings.Builder
+			for c := 0; c < width; c++ {
+				v := vals[c]
+				switch {
+				case r == mid:
+					if v > 0.06 {
+						sb.WriteString(posSty.Render(posCh))
+					} else if v < -0.06 {
+						sb.WriteString(negSty.Render(negCh))
+					} else {
+						sb.WriteString(axisSty.Render(axisCh))
+					}
+				case r < mid:
+					thresh := float64(mid-r) / upHalf
+					if v >= thresh*0.85 {
+						sb.WriteString(posSty.Render(posCh))
+					} else {
+						sb.WriteString(" ")
+					}
+				default:
+					thresh := float64(r-mid) / dnHalf
+					if -v >= thresh*0.85 {
+						sb.WriteString(negSty.Render(negCh))
+					} else {
+						sb.WriteString(" ")
+					}
+				}
+			}
+			rows = append(rows, sb.String())
+		}
+		return strings.Join(rows, "\n")
+	}
+
+	transform := func(v float64) float64 {
+		if v < 0 {
+			return 0
+		}
+		if mode == HistLog {
+			return math.Log10(1.0 + 1000.0*v)
+		}
+		return v
+	}
+
 	maxV := 1e-9
 	for i := range fp32 {
-		if fp32[i] > maxV {
-			maxV = fp32[i]
+		fv := transform(fp32[i])
+		if fv > maxV {
+			maxV = fv
 		}
-		if i < len(int8Hist) && int8Hist[i] > maxV {
-			maxV = int8Hist[i]
+		if i < len(int8Hist) {
+			qv := transform(int8Hist[i])
+			if qv > maxV {
+				maxV = qv
+			}
 		}
 	}
 
@@ -667,8 +783,9 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, th Theme, a
 			}
 			mx := 0.0
 			for i := i0; i < i1; i++ {
-				if src[i] > mx {
-					mx = src[i]
+				tv := transform(src[i])
+				if tv > mx {
+					mx = tv
 				}
 			}
 			out[c] = mx / maxV
