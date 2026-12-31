@@ -1,0 +1,246 @@
+package workbench
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+type fakeLoc map[string]string
+
+func (f fakeLoc) T(key string, _ ...map[string]any) string {
+	if v, ok := f[key]; ok {
+		return v
+	}
+	return key
+}
+func (f fakeLoc) TFallback(key, def string, _ ...map[string]any) string {
+	if v, ok := f[key]; ok {
+		return v
+	}
+	return def
+}
+func (f fakeLoc) Active() string      { return "en-US" }
+func (f fakeLoc) CycleLocale() string { return "en-US" }
+
+type dummyPage struct {
+	id   string
+	name string
+	tree *SplitNode
+	vis  map[string]bool
+	ctx  *ContextMenuSpec
+	ran  bool
+}
+
+func (d *dummyPage) ID() string                      { return d.id }
+func (d *dummyPage) Title(_ Translator) string       { return d.name }
+func (d *dummyPage) Status() StepStatus              { return StatusPass }
+func (d *dummyPage) Init(_ WorkbenchHost)            {}
+func (d *dummyPage) Layout() (*SplitNode, map[string]bool) {
+	return d.tree, d.vis
+}
+func (d *dummyPage) RenderPane(paneID string, w, h int, focused bool) string {
+	return TitledBox(paneID, "", "content", w, h, focused, ThemeByID("slate_cyan"), false)
+}
+func (d *dummyPage) Actions() []ActionSpec {
+	return []ActionSpec{
+		{ID: d.id + ".act", Scope: "page:" + d.id, Key: "r", MenuRune: 'r', LabelKey: "Run " + d.id, Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { d.ran = true; return nil }},
+	}
+}
+func (d *dummyPage) ContextMenu() *ContextMenuSpec { return d.ctx }
+func (d *dummyPage) HasBlockingInput() bool        { return false }
+func (d *dummyPage) HandleKey(_ tea.KeyMsg, _ string) (bool, tea.Cmd) {
+	return false, nil
+}
+func (d *dummyPage) HandleMouse(_ PaneMouseEvent) tea.Cmd { return nil }
+func (d *dummyPage) HandleMsg(_ tea.Msg) tea.Cmd          { return nil }
+func (d *dummyPage) RenderModal(_, _ int) string          { return "" }
+
+func TestThemesGradientAndTitledBoxNoWrap(t *testing.T) {
+	th := ThemeByID("slate_cyan")
+	bar := GradientBar(1.0, 18, true, th, false)
+	if lipgloss.Width(bar) != 18 {
+		t.Fatalf("expected bar width 18, got %d", lipgloss.Width(bar))
+	}
+	if strings.Count(StripANSI(bar), "█") != 18 {
+		t.Fatalf("expected 18 filled blocks, got %q", StripANSI(bar))
+	}
+
+	// RightMeta containing ANSI Mnemonics & CJK must NEVER wrap top border past width
+	meta := Mnemonic("运行", 'r', th, false) + " " + Mnemonic("选项", 'o', th, false) + " " + Mnemonic("校准集", 'c', th, false) + " " + Mnemonic("导出报告", 'e', th, false)
+	box := TitledBox("量化摘要", meta, "line1", 46, 4, true, th, false)
+	lines := strings.Split(box, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected exact height 4 (no wrapped top border), got %d:\n%s", len(lines), box)
+	}
+	for i, ln := range lines {
+		if w := lipgloss.Width(ln); w != 46 {
+			t.Fatalf("line %d expected width 46, got %d: %q", i, w, StripANSI(ln))
+		}
+	}
+}
+
+func TestSplitTreeComputeResizeAndCollapse(t *testing.T) {
+	tree := HSplit("root", 0.5, Leaf("left"), VSplit("right", 0.5, Leaf("top"), Leaf("bot")))
+	vis := map[string]bool{"left": true, "top": true, "bot": true}
+	bounds := Rect{X: 0, Y: 0, W: 101, H: 31}
+
+	panes, divs := tree.Compute(bounds, vis)
+	if len(panes) != 3 || len(divs) != 2 {
+		t.Fatalf("expected 3 panes & 2 dividers, got %d panes %d divs", len(panes), len(divs))
+	}
+	// Resize via keyboard
+	oldW := panes["left"].W
+	if !tree.ResizeFocused("left", SplitHorizontal, 0.1) {
+		t.Fatal("expected ResizeFocused to succeed")
+	}
+	panes2, _ := tree.Compute(bounds, vis)
+	if panes2["left"].W <= oldW {
+		t.Fatalf("expected left pane wider after +0.1, %d -> %d", oldW, panes2["left"].W)
+	}
+	// Reset restores default
+	tree.ResetNode("root")
+	panes3, _ := tree.Compute(bounds, vis)
+	if panes3["left"].W != oldW {
+		t.Fatalf("expected left pane restored to %d, got %d", oldW, panes3["left"].W)
+	}
+	// Hiding "bot" collapses VSplit and gives full height to "top"
+	vis["bot"] = false
+	panes4, divs4 := tree.Compute(bounds, vis)
+	if len(panes4) != 2 || len(divs4) != 1 || panes4["top"].H != bounds.H {
+		t.Fatalf("expected collapsed VSplit with full-height top, got panes=%v divs=%v", panes4, divs4)
+	}
+}
+
+func TestRegistryRejectsJKAndPaletteExecutes(t *testing.T) {
+	reg := NewRegistry()
+	reg.Add(ActionSpec{ID: "bad", Scope: "page:x", MenuRune: 'k', InEditMenu: true, InHelp: true})
+	if errs := reg.Validate(); len(errs) == 0 {
+		t.Fatal("expected Validate to catch forbidden menu rune 'k'")
+	}
+
+	loc := fakeLoc{"menu.file": "File", "menu.edit": "Edit", "menu.view": "View", "menu.settings": "Settings", "menu.help": "Help", "nav.title": "Flow", "console.title": "Log", "console.ready": "Ready", "status.ready": "Ready"}
+	wb := New(Config{AppName: "Test", Loc: loc})
+	p1 := &dummyPage{id: "home", name: "Home", tree: Leaf("h")}
+	p2 := &dummyPage{
+		id: "quant", name: "Quant", tree: HSplit("q", 0.5, Leaf("a"), Leaf("b")),
+		ctx: &ContextMenuSpec{Label: "Tools", Key: 'X', Items: []MenuItemSpec{{Key: 'r', Label: "Reset"}}},
+	}
+	wb.RegisterPage(p1)
+	wb.RegisterPage(p2)
+
+	// Toggle File menu open & closed with F -> F!
+	wb.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	if wb.openMenu != MenuFile {
+		t.Fatalf("expected MenuFile open")
+	}
+	wb.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'F'}})
+	if wb.openMenu != MenuNone {
+		t.Fatalf("expected second F to close MenuFile")
+	}
+
+	// Context menu absent on home, present on quant
+	defsHome, _ := wb.topMenus()
+	for _, d := range defsHome {
+		if d.context {
+			t.Fatal("expected no context menu on home")
+		}
+	}
+	wb.Navigate("quant")
+	defsQ, _ := wb.topMenus()
+	foundCtx := false
+	for _, d := range defsQ {
+		if d.context && d.key == 'X' {
+			foundCtx = true
+		}
+	}
+	if !foundCtx {
+		t.Fatal("expected contextual accent menu X on quant")
+	}
+
+	// Command Palette search & Enter executes action
+	wb.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if !wb.palette.Active {
+		t.Fatal("expected Command Palette open")
+	}
+	for _, r := range "Run quant" {
+		wb.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	wb.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !p2.ran || wb.palette.Active {
+		t.Fatalf("expected Command Palette Enter to run action and close, ran=%v active=%v", p2.ran, wb.palette.Active)
+	}
+}
+
+func TestAtomicSwapDirPreservesAndReplaces(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "out")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "data.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stage, cleanup, err := MakeStageDir(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "data.txt"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Abort without swapping -> original preserved
+	cleanup()
+	got, _ := os.ReadFile(filepath.Join(target, "data.txt"))
+	if string(got) != "old" {
+		t.Fatalf("expected original preserved after abort, got %q", got)
+	}
+
+	// Successful swap -> replaced atomically
+	stage2, cleanup2, err := MakeStageDir(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup2()
+	if err := os.WriteFile(filepath.Join(stage2, "data.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicSwapDir(stage2, target); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := os.ReadFile(filepath.Join(target, "data.txt"))
+	if string(got2) != "new" {
+		t.Fatalf("expected replaced content 'new', got %q", got2)
+	}
+}
+
+func TestPathPickerMouseSupport(t *testing.T) {
+	root := t.TempDir()
+	f := filepath.Join(root, "a.onnx")
+	_ = os.WriteFile(f, []byte("x"), 0o644)
+	var p PathPicker
+	p.Open("Pick", root, PickerFile, []string{".onnx"}, nil)
+	mx, my, _, _, _ := p.geometry(100, 30)
+	// First click on row 0 selects it; second click activates/confirms it
+	idx := 0
+	for i, e := range p.Entries {
+		if e.Name == "a.onnx" {
+			idx = i
+			break
+		}
+	}
+	y := my + 3 + idx
+	p.HandleMouse(tea.MouseMsg{X: mx + 5, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	conf, sel, _ := p.HandleMouse(tea.MouseMsg{X: mx + 5, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if !conf || sel != f {
+		t.Fatalf("expected double-click confirm %q, got conf=%v sel=%q", f, conf, sel)
+	}
+	// Click outside cancels
+	_, _, canc := p.HandleMouse(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if !canc {
+		t.Fatal("expected outside click to cancel")
+	}
+}
