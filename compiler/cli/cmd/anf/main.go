@@ -741,7 +741,9 @@ func main() {
 		if visited["ascii"] {
 			model.SetASCIIMode(*asciiTUI)
 		}
-		_ = projectPath // wired to model.OpenProjectPath in Step 3
+		if *projectPath != "" {
+			_ = model.OpenProjectPath(*projectPath)
+		}
 		p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 		if _, err := p.Run(); err != nil {
 			fatal(loc, err)

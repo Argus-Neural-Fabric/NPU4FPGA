@@ -12,6 +12,7 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
@@ -66,6 +67,12 @@ type CompilerSession struct {
 	CompileRes         map[string]any
 	LatestQuantProfile string
 	VerifyAfterCompile bool
+
+	// Active Project state
+	ProjectDir      string
+	ProjectName     string
+	ProjectManifest *project.Manifest
+	ProjectCompat   *project.CompatEval
 
 	// Modal editing state for Compat modal
 	CompatCursor int

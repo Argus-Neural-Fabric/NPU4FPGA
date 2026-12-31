@@ -17,12 +17,13 @@ type Model struct {
 	WB      *workbench.Workbench
 	Session *CompilerSession
 
-	home     *HomePlugin
-	inspect  *InspectPlugin
-	quantize *QuantizePlugin
-	compile  *CompilePlugin
-	analyze  *AnalyzePlugin
-	verify   *VerifyPlugin
+	home      *HomePlugin
+	inspect   *InspectPlugin
+	quantize  *QuantizePlugin
+	compile   *CompilePlugin
+	analyze   *AnalyzePlugin
+	verify    *VerifyPlugin
+	projState *projectModalState
 }
 
 // NewModel creates the ANF Compiler Workbench assembled on top of pkg/workbench.
@@ -47,7 +48,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 	s.ResetParamsFromSchema()
 	s.RunCompatAnalysis()
 
-	m := Model{Session: s}
+	m := Model{Session: s, projState: &projectModalState{}}
 	m.inspect = newInspectPlugin(s)
 	m.quantize = newQuantizePlugin(s)
 	m.compile = newCompilePlugin(s)
@@ -91,6 +92,19 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 				m.WB.Log("Loaded quant report: " + sel)
 				return nil
 			})
+		case "new_project":
+			m.OpenNewProjectModal()
+		case "open_project":
+			m.WB.OpenPicker(loc.T("picker.open_project"), m.activeWorkDir(), workbench.PickerAny, []string{".json", ".zip"}, func(sel string) tea.Cmd {
+				if sel == "" {
+					return nil
+				}
+				return m.OpenProjectPath(sel)
+			})
+		case "save_project":
+			return m.SaveActiveProject()
+		case "export_project":
+			m.OpenExportProjectModal()
 		}
 		return nil
 	}
@@ -101,13 +115,24 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		Loc:          loc,
 		AboutModalID: "about",
 		ContextSummary: func() string {
+			base := s.ShortBase(s.ONNXPath)
 			if s.ONNXPath == "" {
-				return ""
+				base = ""
 			}
-			return s.ShortBase(s.ONNXPath)
+			if s.ProjectName != "" {
+				if base != "" {
+					return "[" + s.ProjectName + "] " + base
+				}
+				return "[" + s.ProjectName + "]"
+			}
+			return base
 		},
 		FileItems: func() []workbench.MenuItemSpec {
 			return []workbench.MenuItemSpec{
+				{Key: 'n', Label: loc.T("menu.item.new_project"), Run: func() tea.Cmd { return openGlobal("new_project") }},
+				{Key: 'p', Label: loc.T("menu.item.open_project"), Run: func() tea.Cmd { return openGlobal("open_project") }},
+				{Key: 's', Label: loc.T("menu.item.save_project"), Run: func() tea.Cmd { return openGlobal("save_project") }},
+				{Key: 'x', Label: loc.T("menu.item.export_project"), Run: func() tea.Cmd { return openGlobal("export_project") }},
 				{Key: 'o', Label: loc.T("menu.item.open_onnx"), Run: func() tea.Cmd { return openGlobal("onnx") }},
 				{Key: 'b', Label: loc.T("menu.item.open_bundle"), Run: func() tea.Cmd { return openGlobal("bundle") }},
 				{Key: 'q', Label: loc.T("menu.item.open_report"), Run: func() tea.Cmd { return openGlobal("report") }},
@@ -181,6 +206,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 
 	m.WB.RegisterModal(s.CompatModal(m.WB))
 	m.WB.RegisterModal(s.AboutModal(m.WB))
+	m.registerProjectModals()
 	m.WB.RegisterPage(m.home)
 	m.WB.RegisterPage(m.inspect)
 	m.WB.RegisterPage(m.quantize)

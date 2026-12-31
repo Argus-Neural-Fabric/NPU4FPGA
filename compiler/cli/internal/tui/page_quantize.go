@@ -16,6 +16,7 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/calibprep"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/config"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -119,11 +120,12 @@ type QuantizePlugin struct {
 	dumpOutputs    string
 
 	// Reports & overrides
-	overrides  map[string]layerOverrideDraft
-	report     *quantreport.Report
-	prevReport *quantreport.Report
-	profPath   string
-	htmlPath   string
+	overrides            map[string]layerOverrideDraft
+	report               *quantreport.Report
+	prevReport           *quantreport.Report
+	profPath             string
+	htmlPath             string
+	crossVersionBaseline bool
 
 	// Layout & pane visibility
 	presetLayout quantLayoutPreset
@@ -483,6 +485,145 @@ func (p *QuantizePlugin) ApplyConfig(cfg config.QuantizeConfig) {
 	}
 	p.riskDraft = p.riskThresh
 	p.syncStatusFromReport()
+}
+
+// ExportProjectSpec converts current quantization configuration, overrides, thresholds, and snapshot paths
+// into a portable project.QuantizeSpec relative to projectDir when possible.
+func (p *QuantizePlugin) ExportProjectSpec(projectDir string) project.QuantizeSpec {
+	ovs := make(map[string]project.LayerOverrideSpec, len(p.overrides))
+	for k, d := range p.overrides {
+		ovs[k] = project.LayerOverrideSpec{
+			LayerName:    d.LayerName,
+			OutName:      d.OutName,
+			ActMethod:    d.ActMethod,
+			Percentile:   d.Percentile,
+			WeightMethod: d.WeightMethod,
+			FixedScale:   d.FixedScale,
+			BiasCorrect:  d.BiasCorrect,
+		}
+	}
+	var snap project.QuantSnapshotRef
+	if p.profPath != "" {
+		snap.ProfilePath = project.RelOrClean(projectDir, p.profPath)
+		if h, err := project.FileSHA256(p.profPath); err == nil {
+			snap.ProfileSHA256 = h
+		}
+	}
+	if p.outDir != "" && p.report != nil {
+		repPath := filepath.Join(p.outDir, "quant_report.json")
+		snap.ReportPath = project.RelOrClean(projectDir, repPath)
+		if h, err := project.FileSHA256(repPath); err == nil {
+			snap.ReportSHA256 = h
+		}
+	}
+	if p.htmlPath != "" {
+		snap.HTMLPath = project.RelOrClean(projectDir, p.htmlPath)
+	}
+	if p.s != nil && p.s.Schema != nil {
+		snap.GeneratedByCoreVersion = p.s.Schema.CoreVersion
+	}
+	return project.QuantizeSpec{
+		OutDir:         project.RelOrClean(projectDir, p.outDir),
+		CalibPath:      project.RelOrClean(projectDir, p.calibPath),
+		Preset:         p.preset,
+		ActMethod:      p.actMethod,
+		Percentile:     p.percentile,
+		WeightMethod:   p.weightMethod,
+		MaxSamples:     p.maxSamples,
+		BiasCorrection: p.biasCorrection,
+		CLE:            p.cle,
+		Sensitivity:    p.sensitivity,
+		UseCache:       p.useCache,
+		DumpOutputs:    project.RelOrClean(projectDir, p.dumpOutputs),
+		Overrides:      ovs,
+		RiskThresholds: project.RiskThresholdsSpec{
+			PassSQNR:    p.riskThresh.PassSQNR,
+			WarnSQNR:    p.riskThresh.WarnSQNR,
+			PassCos:     p.riskThresh.PassCos,
+			WarnCos:     p.riskThresh.WarnCos,
+			WarnClipPct: p.riskThresh.WarnClipPct,
+			HighClipPct: p.riskThresh.HighClipPct,
+		},
+		Snapshot: snap,
+	}
+}
+
+// ApplyProjectSpec restores quantization settings, overrides, and frozen snapshots from a project.
+func (p *QuantizePlugin) ApplyProjectSpec(projectDir string, spec project.QuantizeSpec, markCrossVersion bool) {
+	if spec.OutDir != "" {
+		p.outDir = project.ResolvePath(projectDir, spec.OutDir)
+	}
+	if spec.CalibPath != "" {
+		p.calibPath = project.ResolvePath(projectDir, spec.CalibPath)
+	} else {
+		p.calibPath = ""
+	}
+	if spec.Preset != "" {
+		p.preset = spec.Preset
+	}
+	if spec.ActMethod != "" {
+		p.actMethod = spec.ActMethod
+	}
+	if spec.Percentile > 50 && spec.Percentile <= 100 {
+		p.percentile = spec.Percentile
+	}
+	if spec.WeightMethod != "" {
+		p.weightMethod = spec.WeightMethod
+	}
+	p.maxSamples = spec.MaxSamples
+	p.biasCorrection = spec.BiasCorrection
+	p.cle = spec.CLE
+	p.sensitivity = spec.Sensitivity
+	p.useCache = spec.UseCache
+	if spec.DumpOutputs != "" {
+		p.dumpOutputs = project.ResolvePath(projectDir, spec.DumpOutputs)
+	} else {
+		p.dumpOutputs = ""
+	}
+	p.overrides = make(map[string]layerOverrideDraft, len(spec.Overrides))
+	for k, ov := range spec.Overrides {
+		p.overrides[k] = layerOverrideDraft{
+			LayerName:    ov.LayerName,
+			OutName:      ov.OutName,
+			ActMethod:    ov.ActMethod,
+			Percentile:   ov.Percentile,
+			WeightMethod: ov.WeightMethod,
+			FixedScale:   ov.FixedScale,
+			BiasCorrect:  ov.BiasCorrect,
+		}
+	}
+	if spec.RiskThresholds.PassSQNR > 0 {
+		p.riskThresh = riskThresholds{
+			PassSQNR:    spec.RiskThresholds.PassSQNR,
+			WarnSQNR:    spec.RiskThresholds.WarnSQNR,
+			PassCos:     spec.RiskThresholds.PassCos,
+			WarnCos:     spec.RiskThresholds.WarnCos,
+			WarnClipPct: spec.RiskThresholds.WarnClipPct,
+			HighClipPct: spec.RiskThresholds.HighClipPct,
+		}
+		p.riskDraft = p.riskThresh
+	}
+	if spec.Snapshot.ProfilePath != "" {
+		p.profPath = project.ResolvePath(projectDir, spec.Snapshot.ProfilePath)
+	} else {
+		p.profPath = ""
+	}
+	if spec.Snapshot.HTMLPath != "" {
+		p.htmlPath = project.ResolvePath(projectDir, spec.Snapshot.HTMLPath)
+	} else {
+		p.htmlPath = ""
+	}
+	p.report = nil
+	p.prevReport = nil
+	if spec.Snapshot.ReportPath != "" {
+		if rep, err := quantreport.LoadReport(project.ResolvePath(projectDir, spec.Snapshot.ReportPath)); err == nil {
+			p.SetReport(rep)
+		}
+	}
+	p.crossVersionBaseline = markCrossVersion && p.report != nil
+	if p.crossVersionBaseline {
+		p.prevReport = p.report
+	}
 }
 func (p *QuantizePlugin) HasBlockingInput() bool {
 	return p.ovrOpen || p.riskOpen || p.searchMode || p.cfgEdit
@@ -890,6 +1031,12 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.report = m.report
 		p.profPath = m.profPath
 		p.htmlPath = m.htmlPath
+		if p.crossVersionBaseline && p.prevReport != nil {
+			p.diffMode = true
+			p.crossVersionBaseline = false
+			p.host.Log(p.host.Loc().TFallback("log.project_diff_auto",
+				"Cross-version re-quantize detected: enabled Diff against pre-upgrade baseline report."))
+		}
 		if m.profPath != "" {
 			p.s.LatestQuantProfile = m.profPath
 			p.host.Bus().Publish("quant.completed", m.profPath)

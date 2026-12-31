@@ -87,6 +87,8 @@ func (p *HomePlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *HomePlugin) Actions() []workbench.ActionSpec {
 	return []workbench.ActionSpec{
+		{ID: "home.new_project", Scope: "page:home", Key: "w", MenuRune: 'w', LabelKey: "home.new_project", DescKey: "desc.new_project", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("new_project") }},
+		{ID: "home.open_project", Scope: "page:home", Key: "p", MenuRune: 'p', LabelKey: "home.open_project", DescKey: "desc.open_project", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("open_project") }},
 		{ID: "home.open_onnx", Scope: "page:home", Key: "o", MenuRune: 'o', LabelKey: "home.open_onnx", DescKey: "desc.open_onnx", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("onnx") }},
 		{ID: "home.open_bundle", Scope: "page:home", Key: "b", MenuRune: 'b', LabelKey: "home.open_bundle", DescKey: "desc.open_bundle", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("bundle") }},
 		{ID: "home.open_report", Scope: "page:home", Key: "q", MenuRune: 'q', LabelKey: "home.open_report", DescKey: "desc.open_report", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("report") }},
@@ -98,6 +100,10 @@ func (p *HomePlugin) Actions() []workbench.ActionSpec {
 
 func (p *HomePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 	switch msg.String() {
+	case "w":
+		return true, p.onOpen("new_project")
+	case "p":
+		return true, p.onOpen("open_project")
 	case "o":
 		return true, p.onOpen("onnx")
 	case "b":
@@ -162,12 +168,16 @@ func (p *HomePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	// Left card Quick Start rows
 	switch row {
 	case 0:
-		return p.onOpen("onnx")
+		return p.onOpen("new_project")
 	case 1:
-		return p.onOpen("bundle")
+		return p.onOpen("open_project")
 	case 2:
-		return p.onOpen("report")
+		return p.onOpen("onnx")
 	case 3:
+		return p.onOpen("bundle")
+	case 4:
+		return p.onOpen("report")
+	case 5:
 		p.host.Navigate("inspect")
 	}
 	return nil
@@ -181,12 +191,15 @@ func (p *HomePlugin) RenderPane(_ string, w, h int, _ bool) string {
 	bannerBlock, topPad, _, cardsH := p.bannerAndLayout(w, h)
 
 	quickLines := []string{
+		" " + workbench.Mnemonic(loc.T("home.new_project"), 'w', th, false),
+		" " + workbench.Mnemonic(loc.T("home.open_project"), 'p', th, false),
 		" " + workbench.Mnemonic(loc.T("home.open_onnx"), 'o', th, false),
 		" " + workbench.Mnemonic(loc.T("home.open_bundle"), 'b', th, false),
 		" " + workbench.Mnemonic(loc.T("home.open_report"), 'q', th, false),
 		" " + workbench.Mnemonic(loc.T("home.go_inspect"), 'n', th, false),
 		"",
 		fg(th.Dim, false).Render(" " + loc.T("home.workspace")),
+		"  Project : " + fg(th.Text, false).Render(valueOrDash(p.s.ProjectName)),
 		"  ONNX    : " + fg(th.Text, false).Render(p.s.ShortBase(p.s.ONNXPath)),
 		"  Profile : " + fg(th.Text, false).Render(p.s.ShortBase(asStr(p.s.Params["quant_profile"]))),
 		"  Bundle  : " + fg(th.Text, false).Render(valueOrDash(p.s.OutDir)),

@@ -1,7 +1,10 @@
 package tui
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +13,7 @@ import (
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -656,5 +660,123 @@ func TestRiskHintAndCompileProfileBindingPolicy(t *testing.T) {
 	}
 	if !strings.Contains(workbench.StripANSI(m.View()), "[自动]") {
 		t.Fatalf("expected [自动] badge after switching back")
+	}
+}
+
+func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	m := NewModel(nil, testSchema(), zhLoc, "", filepath.Join(wsDir, "bundle_out"))
+	m.Session.WorkDir = wsDir
+	m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: 42})
+
+	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
+		t.Fatalf("ActionRegistry validation failed: %v", errs)
+	}
+
+	// 1. Save persistent config to workspace, mutate state, reload -> restored!
+	m.WB.SetThemeByID("tokyo_night")
+	m.WB.SetShowNavigator(false)
+	m.WB.SetConsoleMode(workbench.ConsoleDocked)
+	m.home.SetBannerModeByName("text_only")
+	m.compile.SetProfilePolicyByName("keep_manual")
+	m.quantize.histMode = workbench.HistDiff
+	if err := m.SavePersistentConfig(false); err != nil {
+		t.Fatalf("SavePersistentConfig failed: %v", err)
+	}
+	m.WB.SetThemeByID("slate_cyan")
+	m.WB.SetShowNavigator(true)
+	m.home.SetBannerModeByName("icon_and_text")
+	m.compile.SetProfilePolicyByName("auto_latest")
+	m.quantize.histMode = workbench.HistLinear
+	_ = m.ReloadPersistentConfig()
+	if m.WB.ThemeID() != "tokyo_night" || m.WB.ShowNavigator() || m.home.BannerModeName() != "text_only" ||
+		m.compile.ProfilePolicyName() != "keep_manual" || m.quantize.histMode != workbench.HistDiff {
+		t.Fatalf("ReloadPersistentConfig did not restore all preferences: theme=%s nav=%v banner=%s policy=%s hist=%v",
+			m.WB.ThemeID(), m.WB.ShowNavigator(), m.home.BannerModeName(), m.compile.ProfilePolicyName(), m.quantize.histMode)
+	}
+
+	// 2. Create project + overwrite confirmation modal when directory already contains anf_project.json
+	projDir := filepath.Join(wsDir, "my_proj")
+	onnxPath := filepath.Join(projDir, "demo.onnx")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(onnxPath, []byte("onnx-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.Session.SetONNXPath(onnxPath)
+	m.CreateOrSaveProject(projDir, "MyProj", false)
+	if m.Session.ProjectName != "MyProj" {
+		t.Fatalf("expected active ProjectName=MyProj, got %q", m.Session.ProjectName)
+	}
+	// Attempting non-forced create in same directory MUST prompt overwrite modal (not silently overwrite!)
+	m.CreateOrSaveProject(projDir, "MyProj2", false)
+	ov := workbench.StripANSI(m.View())
+	if !strings.Contains(ov, "是否覆盖") {
+		t.Fatalf("expected overwrite confirmation modal, got:\n%s", ov)
+	}
+	// Confirm overwrite (Up selects row 0 = Confirm, Enter executes)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectName != "MyProj2" {
+		t.Fatalf("expected ProjectName updated to MyProj2 after confirm, got %q", m.Session.ProjectName)
+	}
+	if _, err := os.Stat(filepath.Join(projDir, "anf_project.json.bak")); err != nil {
+		t.Fatalf("expected .bak created on confirmed overwrite: %v", err)
+	}
+
+	// 3. Cross-version Severe Warning modal: unknown key + version diff NEVER loads silently
+	manPath := filepath.Join(projDir, "anf_project.json")
+	origRaw, _ := os.ReadFile(manPath)
+	var rawMap map[string]any
+	_ = json.Unmarshal(origRaw, &rawMap)
+	rawMap["future_setting"] = "mystery"
+	cb := rawMap["created_by"].(map[string]any)
+	cb["frontend_version"] = "2.5.0"
+	patched, _ := json.MarshalIndent(rawMap, "", "  ")
+	_ = os.WriteFile(manPath, patched, 0o644)
+
+	m.Session.ProjectDir = ""
+	m.Session.ProjectName = ""
+	m.OpenProjectPath(projDir)
+	if m.Session.ProjectName != "" {
+		t.Fatalf("cross-version project must NOT load silently before confirmation")
+	}
+	wv := workbench.StripANSI(m.View())
+	if !strings.Contains(wv, "严重兼容警告") || !strings.Contains(wv, "future_setting") || !strings.Contains(wv, "重建工程") {
+		t.Fatalf("expected severe warning modal with unknown key and rebuild recommendation, got:\n%s", wv)
+	}
+	// Explicitly confirm open anyway (in-memory only)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectName != "MyProj2" {
+		t.Fatalf("expected project loaded in memory after explicit confirm, got %q", m.Session.ProjectName)
+	}
+	afterRaw, _ := os.ReadFile(manPath)
+	if string(afterRaw) != string(patched) {
+		t.Fatalf("opening project in memory must NOT modify anf_project.json on disk")
+	}
+
+	// 4. Export full portable .anfproj.zip and re-open round-trip
+	zipPath := filepath.Join(wsDir, "shared.anfproj.zip")
+	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportFullPortable, OutputZipPath: zipPath}, false)
+	if _, err := os.Stat(zipPath); err != nil {
+		t.Fatalf("expected exported archive at %s: %v", zipPath, err)
+	}
+	m.Session.ProjectDir = ""
+	m.Session.ProjectName = ""
+	m.OpenProjectPath(zipPath)
+	// Because exported manifest inherited unknown field "future_setting", it again warns loudly instead of hiding it!
+	if !strings.Contains(workbench.StripANSI(m.View()), "future_setting") {
+		t.Fatalf("expected preserved unknown key warning when reopening exported archive")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectName != "MyProj2" {
+		t.Fatalf("expected reopened archive project MyProj2, got %q", m.Session.ProjectName)
 	}
 }
