@@ -91,6 +91,7 @@ type Workbench struct {
 	// Task / log lifecycle with cancellable context
 	busy         bool
 	busyStage    string
+	taskStart    time.Time
 	progress     int
 	statusKey    string
 	lastErr      string
@@ -241,6 +242,7 @@ func (w *Workbench) BeginTask(pageID, stageKey string) context.Context {
 	w.activeCancel = cancel
 	w.busy = true
 	w.busyStage = stageKey
+	w.taskStart = time.Now()
 	w.statusKey = stageKey
 	w.lastErr = ""
 	w.progress = 0
@@ -250,6 +252,30 @@ func (w *Workbench) BeginTask(pageID, stageKey string) context.Context {
 	return ctx
 }
 
+func (w *Workbench) pageTitle(pageID string) string {
+	for _, p := range w.plugins {
+		if p.ID() == pageID {
+			return p.Title(w.cfg.Loc)
+		}
+	}
+	return pageID
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.2fs", d.Seconds())
+	}
+	mins := int(d / time.Minute)
+	rem := d.Seconds() - float64(mins*60)
+	return fmt.Sprintf("%dm %.1fs", mins, rem)
+}
+
 func (w *Workbench) FinishTask(pageID string, err error, warn bool) {
 	if w.activeCancel != nil {
 		w.activeCancel()
@@ -257,6 +283,16 @@ func (w *Workbench) FinishTask(pageID string, err error, warn bool) {
 	}
 	w.busy = false
 	w.busyStage = ""
+	if !w.taskStart.IsZero() {
+		elapsed := formatElapsed(time.Since(w.taskStart))
+		w.taskStart = time.Time{}
+		task := w.pageTitle(pageID)
+		if err != nil {
+			w.Log(w.cfg.Loc.TFallback("log.task_elapsed_fail", "{task} failed (elapsed {elapsed})", map[string]any{"task": task, "elapsed": elapsed}))
+		} else {
+			w.Log(w.cfg.Loc.TFallback("log.task_elapsed_ok", "{task} completed (elapsed {elapsed})", map[string]any{"task": task, "elapsed": elapsed}))
+		}
+	}
 	if err != nil {
 		w.statusKey = "status.failed"
 		if w.consoleMode == ConsoleCollapsed || w.consoleMode == ConsoleHidden {

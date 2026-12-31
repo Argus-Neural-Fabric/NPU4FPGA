@@ -318,6 +318,8 @@ func (cp *CommandPalette) View(width, height int, items []ActionSpec, loc Transl
 	queryDisp := cp.Query
 	if queryDisp == "" {
 		queryDisp = lipgloss.NewStyle().Foreground(th.Dim).Render(searchHint)
+	} else {
+		queryDisp = TailFit(queryDisp, max(4, innerW-4))
 	}
 	rows := []string{
 		lipgloss.NewStyle().Foreground(th.Accent).Bold(true).Render("> ") + queryDisp + lipgloss.NewStyle().Foreground(th.Accent).Render("█"),

@@ -53,6 +53,22 @@ func Truncate(s string, maxW int) string {
 	return out.String()
 }
 
+// TailFit keeps the rightmost maxW visual columns of s (CJK- and ANSI-safe),
+// prefixing "…" when trimmed so editable path/input cursors stay visible.
+func TailFit(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	w := lipgloss.Width(s)
+	if w <= maxW {
+		return s
+	}
+	if maxW <= 1 {
+		return SliceColumns(s, w-maxW, w)
+	}
+	return "…" + SliceColumns(s, w-(maxW-1), w)
+}
+
 // WrapDisplay wraps s into lines whose visual display width does not exceed maxWidth (CJK-safe).
 func WrapDisplay(s string, maxWidth int) []string {
 	if maxWidth <= 0 {

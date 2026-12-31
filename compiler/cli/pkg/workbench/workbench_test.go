@@ -1,10 +1,12 @@
 package workbench
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -18,11 +20,17 @@ func (f fakeLoc) T(key string, _ ...map[string]any) string {
 	}
 	return key
 }
-func (f fakeLoc) TFallback(key, def string, _ ...map[string]any) string {
+func (f fakeLoc) TFallback(key, def string, vars ...map[string]any) string {
+	text := def
 	if v, ok := f[key]; ok {
-		return v
+		text = v
 	}
-	return def
+	if len(vars) > 0 && vars[0] != nil {
+		for k, v := range vars[0] {
+			text = strings.ReplaceAll(text, "{"+k+"}", fmt.Sprint(v))
+		}
+	}
+	return text
 }
 func (f fakeLoc) Active() string      { return "en-US" }
 func (f fakeLoc) CycleLocale() string { return "en-US" }
@@ -287,5 +295,74 @@ func TestSpinnerTickOverflowIndicatorsMarqueeAndThemeMouse(t *testing.T) {
 	wb.Update(tea.MouseMsg{X: mx + mw - 3, Y: my, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	if wb.themeModalOpen || wb.themeIdx != 0 {
 		t.Fatalf("expected clicking Esc to close and revert theme, open=%v idx=%d", wb.themeModalOpen, wb.themeIdx)
+	}
+}
+
+func TestTailFitPickerClearAndTaskElapsedLog(t *testing.T) {
+	// TailFit preserves rightmost columns with leading ellipsis (ASCII & CJK)
+	longASCII := `D:\workspace\very\deep\folder\models\yolov5s_det_640.onnx`
+	gotASCII := TailFit(longASCII, 22)
+	if lipgloss.Width(gotASCII) != 22 || !strings.HasPrefix(gotASCII, "…") || !strings.HasSuffix(gotASCII, "yolov5s_det_640.onnx") {
+		t.Fatalf("unexpected ASCII TailFit result %q (width=%d)", gotASCII, lipgloss.Width(gotASCII))
+	}
+	longCJK := "校准数据集/实验一/深度学习模型/最终版本.npy"
+	gotCJK := TailFit(longCJK, 16)
+	if lipgloss.Width(gotCJK) > 16 || !strings.HasPrefix(gotCJK, "…") || !strings.HasSuffix(gotCJK, ".npy") {
+		t.Fatalf("unexpected CJK TailFit result %q (width=%d)", gotCJK, lipgloss.Width(gotCJK))
+	}
+	if TailFit("short.onnx", 20) != "short.onnx" {
+		t.Fatalf("TailFit should not trim strings within maxW")
+	}
+
+	// PathPicker Ctrl+D, empty Enter in input mode, and clicking Ctrl+D:clear confirm ""
+	root := t.TempDir()
+	var p PathPicker
+	p.Open("Pick", root, PickerFile, []string{".onnx"}, nil)
+	conf, sel, canc := p.HandleKey(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if !conf || sel != "" || canc {
+		t.Fatalf("expected Ctrl+D to clear path, got conf=%v sel=%q canc=%v", conf, sel, canc)
+	}
+	p.EditingInput = true
+	p.Input = "   "
+	conf, sel, canc = p.HandleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if !conf || sel != "" || canc {
+		t.Fatalf("expected empty input Enter to clear path, got conf=%v sel=%q canc=%v", conf, sel, canc)
+	}
+	p.EditingInput = false
+	mx, my, _, mh, _ := p.geometry(100, 30)
+	pos := 0
+	clearX := -1
+	for i, seg := range p.bottomSegments(ThemeByID("slate_cyan")) {
+		if i > 0 {
+			pos += 2
+		}
+		if seg.id == "clear" {
+			clearX = mx + 2 + pos + 1
+			break
+		}
+		pos += lipgloss.Width(seg.text)
+	}
+	if clearX < 0 {
+		t.Fatal("clear segment not found")
+	}
+	conf, sel, canc = p.HandleMouse(tea.MouseMsg{X: clearX, Y: my + mh - 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if !conf || sel != "" || canc {
+		t.Fatalf("expected clicking Ctrl+D:clear to clear path, got conf=%v sel=%q canc=%v", conf, sel, canc)
+	}
+
+	// BeginTask -> FinishTask logs elapsed duration for both success and error
+	loc := fakeLoc{"log.task_elapsed_ok": "{task} completed (elapsed {elapsed})", "log.task_elapsed_fail": "{task} failed (elapsed {elapsed})"}
+	wb := New(Config{AppName: "Test", Loc: loc})
+	wb.RegisterPage(&dummyPage{id: "quantize", name: "Quantize", tree: Leaf("q")})
+	wb.BeginTask("quantize", "status.quantizing")
+	time.Sleep(15 * time.Millisecond)
+	wb.FinishTask("quantize", nil, false)
+	if len(wb.logs) == 0 || !strings.Contains(wb.logs[len(wb.logs)-1], "Quantize completed (elapsed ") || !strings.Contains(wb.logs[len(wb.logs)-1], "ms)") {
+		t.Fatalf("expected elapsed ms log on success, got %v", wb.logs)
+	}
+	wb.BeginTask("quantize", "status.quantizing")
+	wb.FinishTask("quantize", os.ErrNotExist, false)
+	if !strings.Contains(wb.logs[len(wb.logs)-1], "Quantize failed (elapsed ") {
+		t.Fatalf("expected elapsed log on failure, got %v", wb.logs)
 	}
 }

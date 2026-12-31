@@ -244,6 +244,25 @@ func (p *PathPicker) activateCursor() (confirmed bool, selectedPath string) {
 	return true, e.Path
 }
 
+type pickerSeg struct {
+	id   string
+	text string
+}
+
+func (p *PathPicker) bottomSegments(th Theme) []pickerSeg {
+	var segs []pickerSeg
+	segs = append(segs, pickerSeg{id: "input", text: Mnemonic("input", 'i', th, p.EditingInput)})
+	if p.Mode != PickerFile {
+		segs = append(segs, pickerSeg{id: "pick_dir", text: "Space:pick dir"})
+	}
+	segs = append(segs,
+		pickerSeg{id: "clear", text: "Ctrl+D:clear"},
+		pickerSeg{id: "complete", text: "Tab:complete"},
+		pickerSeg{id: "cancel", text: "Esc:cancel"},
+	)
+	return segs
+}
+
 // HandleMouse handles wheel scrolling, click-to-select, double-click enter/confirm, path-bar edit, and outside dismiss.
 func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed bool, selectedPath string, cancelled bool) {
 	mx, my, mw, mh, listH := p.geometry(viewW, viewH)
@@ -305,12 +324,31 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 	}
 	// Bottom action hint row
 	if localY == mh-2 {
-		localX := msg.X - mx - 2
-		if p.Mode != PickerFile && localX >= 10 && localX <= 30 {
-			return true, p.Dir, false
-		}
-		if localX > mw-18 {
-			return false, "", true
+		cx := msg.X - mx - 2
+		if cx >= 0 {
+			pos := 0
+			for i, seg := range p.bottomSegments(ThemeByID("slate_cyan")) {
+				if i > 0 {
+					pos += 2
+				}
+				sw := lipgloss.Width(seg.text)
+				if cx >= pos && cx < pos+sw {
+					switch seg.id {
+					case "input":
+						p.EditingInput = true
+						p.Input = p.Dir
+						return false, "", false
+					case "pick_dir":
+						return true, p.Dir, false
+					case "clear":
+						return true, "", false
+					case "cancel":
+						return false, "", true
+					}
+					return false, "", false
+				}
+				pos += sw
+			}
 		}
 	}
 	return false, "", false
@@ -319,6 +357,9 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 // HandleKey processes a key event while the picker is open.
 func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath string, cancelled bool) {
 	key := msg.String()
+	if key == "ctrl+d" {
+		return true, "", false
+	}
 	if key == "esc" {
 		if p.EditingInput {
 			p.EditingInput = false
@@ -337,7 +378,7 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 		case "enter":
 			target := strings.TrimSpace(p.Input)
 			if target == "" {
-				return false, "", false
+				return true, "", false
 			}
 			if info, err := os.Stat(target); err == nil {
 				if info.IsDir() {
@@ -360,7 +401,9 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 			}
 			p.ErrMsg = "Path does not exist"
 			return false, "", false
-		case "backspace":
+		case "delete":
+		return true, "", false
+	case "backspace":
 			r := []rune(p.Input)
 			if len(r) > 0 {
 				p.Input = string(r[:len(r)-1])
@@ -408,6 +451,8 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 	case "i":
 		p.EditingInput = true
 		p.Input = p.Dir
+	case "delete":
+		return true, "", false
 	case "backspace":
 		parent := filepath.Dir(p.Dir)
 		if parent != p.Dir {
@@ -490,9 +535,9 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	dirLabel := lipgloss.NewStyle().Foreground(th.Muted).Render("Path: ")
 	inputVal := p.Input
 	if p.EditingInput {
-		inputVal = Truncate(inputVal, innerW-8) + "█"
+		inputVal = TailFit(inputVal, max(4, innerW-7)) + "█"
 	} else {
-		inputVal = Truncate(p.Dir, innerW-6)
+		inputVal = TailFit(p.Dir, max(4, innerW-6))
 	}
 	inputLine := dirLabel + lipgloss.NewStyle().Foreground(th.Text).Render(inputVal)
 	divCh := "─"
@@ -547,12 +592,11 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 		rows = append(rows, div)
 	}
 
-	var hints []string
-	hints = append(hints, Mnemonic("input", 'i', th, p.EditingInput))
-	if p.Mode != PickerFile {
-		hints = append(hints, "Space:pick dir")
+	segs := p.bottomSegments(th)
+	hints := make([]string, len(segs))
+	for i, seg := range segs {
+		hints[i] = seg.text
 	}
-	hints = append(hints, "Tab:complete", "2xClick/Enter", "Esc:cancel")
 	rows = append(rows, lipgloss.NewStyle().Foreground(th.Muted).Render(SliceColumns(strings.Join(hints, "  "), 0, innerW)))
 
 	meta := fmt.Sprintf("%d items", len(p.Entries))
