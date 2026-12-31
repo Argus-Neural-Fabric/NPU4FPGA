@@ -43,10 +43,13 @@ func TestRenderHTMLAndCompare(t *testing.T) {
 	r2 := sampleReport(26.5)
 
 	htmlOut := RenderHTML(r2)
-	for _, want := range []string{"<svg", "ANF-Compiler Quantization Diagnostic Report", "conv_1", "percentile*", "badge-WARN"} {
+	for _, want := range []string{"<svg", "ANF-Compiler Quantization Diagnostic Report", "conv_1", "percentile*", "badge-WARN", "#ffffff", "Layer Inspector", "--layer-override"} {
 		if !strings.Contains(htmlOut, want) {
 			t.Fatalf("expected HTML to contain %q", want)
 		}
+	}
+	if strings.Contains(htmlOut, "#0b1120") {
+		t.Fatalf("expected flat light EDA HTML report without old dark cyber background")
 	}
 	outPath := filepath.Join(t.TempDir(), "report.html")
 	if err := WriteHTML(r2, outPath); err != nil {
