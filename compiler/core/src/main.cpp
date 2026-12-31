@@ -76,6 +76,8 @@ void print_usage() {
         "      --cle                       Apply cross-layer equalization\n"
         "      --sensitivity               Run per-layer isolation sensitivity scan\n"
         "      --dump-outputs <out.npz>    Export dequantized & FP32 reference outputs\n"
+        "      --cache-dir <dir>           Persistent incremental quantization cache dir\n"
+        "      --no-cache                  Bypass cache reads and force full recompute\n"
         "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
         "      --target <id>               Default: kv260\n"
@@ -235,6 +237,8 @@ int main(int argc, char** argv) {
                 else if (a == "--sensitivity") qcfg.sensitivity_scan = true;
                 else if (a == "--sensitivity-top-k") qcfg.sensitivity_top_k = std::stoi(require_val(argc, argv, i));
                 else if (a == "--dump-outputs") qcfg.dump_outputs_path = require_val(argc, argv, i);
+                else if (a == "--cache-dir") qcfg.cache_dir = require_val(argc, argv, i);
+                else if (a == "--no-cache") qcfg.no_cache = true;
                 else if (a == "--json-events") json_events = true;
                 else if (a == "--json") {}
                 else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);

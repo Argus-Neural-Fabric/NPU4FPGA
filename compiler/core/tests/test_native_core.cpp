@@ -2657,6 +2657,184 @@ static void test_m4_qdq_symmetric_import_and_asymmetric_reject() {
     std::cout << "[PASS] test_m4_qdq_symmetric_import_and_asymmetric_reject (QDQ scale=0.03, VM=PASS)\n";
 }
 
+#include "anf/quant_cache.hpp"
+
+static void test_sha256_and_incremental_quant_cache() {
+    // 1. NIST SHA-256 test vectors
+    ANF_CHECK(sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    ANF_CHECK(sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_quant_cache";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "chain12.onnx";
+    auto cache_dir = tmp_dir / "cache";
+    auto calib_path = tmp_dir / "calib.npy";
+
+    // Build a 12-layer Conv+Relu chain (C=16, H=8, W=8) so strided checkpoints are created
+    constexpr int kLayers = 12;
+    constexpr int C = 16, H = 8, W = 8;
+    {
+        std::vector<uint8_t> graph;
+        pb_emit::write_str(graph, 2, "chain12");
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+        std::string cur = "x";
+        for (int i = 0; i < kLayers; ++i) {
+            std::vector<float> w(C * C, 0.0f);
+            for (int oc = 0; oc < C; ++oc) {
+                for (int ic = 0; ic < C; ++ic) {
+                    int idx = (i + 1) * 131 + oc * 17 + ic * 7;
+                    w[oc * C + ic] = ((idx % 19) - 9) * 0.03f;
+                }
+                w[oc * C + oc] += 0.4f;
+            }
+            std::vector<float> b(C, 0.01f * static_cast<float>(i % 3));
+            std::string wn = "w" + std::to_string(i);
+            std::string bn = "b" + std::to_string(i);
+            auto tw = pb_emit::make_float_tensor(wn, {C, C, 1, 1}, w);
+            auto tb = pb_emit::make_float_tensor(bn, {C}, b);
+            pb_emit::write_bytes(graph, 5, tw.data(), tw.size());
+            pb_emit::write_bytes(graph, 5, tb.data(), tb.size());
+
+            std::string co = "c" + std::to_string(i);
+            std::string ro = (i + 1 == kLayers) ? "y" : ("r" + std::to_string(i));
+            auto nc = pb_emit::make_node("Conv", "conv_" + std::to_string(i), {cur, wn, bn}, {co}, {
+                pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+                pb_emit::make_attr_ints("strides", {1, 1}),
+                pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+            });
+            auto nr = pb_emit::make_node("Relu", "relu_" + std::to_string(i), {co}, {ro});
+            pb_emit::write_bytes(graph, 1, nc.data(), nc.size());
+            pb_emit::write_bytes(graph, 1, nr.data(), nr.size());
+            cur = ro;
+        }
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    // Write 2-sample calibration .npy [2, C, H, W]
+    {
+        std::vector<float> xs(2 * C * H * W);
+        for (size_t k = 0; k < xs.size(); ++k) {
+            xs[k] = std::sin(static_cast<float>(k) * 0.13f) * 1.2f;
+        }
+        write_npy(calib_path.string(), "<f4", {2, C, H, W}, xs.data(), xs.size() * sizeof(float));
+    }
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    auto assert_bit_exact = [](const QuantExecutionResult& a, const QuantExecutionResult& b) {
+        ANF_CHECK_EQ(a.profile.layers.size(), b.profile.layers.size());
+        ANF_CHECK_EQ(a.report.layers.size(), b.report.layers.size());
+        for (size_t i = 0; i < a.profile.layers.size(); ++i) {
+            const auto& la = a.profile.layers[i];
+            const auto& lb = b.profile.layers[i];
+            ANF_CHECK(std::fabs(la.out_scale - lb.out_scale) == 0.0);
+            ANF_CHECK_EQ(la.shift, lb.shift);
+            ANF_CHECK(la.scales_u8 == lb.scales_u8);
+            ANF_CHECK(la.bias_i32 == lb.bias_i32);
+            const auto& ma = a.report.layers[i];
+            const auto& mb = b.report.layers[i];
+            ANF_CHECK(std::fabs(ma.sqnr_db - mb.sqnr_db) < 1e-12);
+            ANF_CHECK(std::fabs(ma.cosine_sim - mb.cosine_sim) < 1e-12);
+        }
+    };
+
+    // 2. Cold run -> miss
+    QuantConfig cfg_base;
+    cfg_base.pipeline = "detection";
+    cfg_base.calib_path = calib_path.string();
+    cfg_base.act_method = ActCalibMethod::MinMax;
+    cfg_base.cache_dir = cache_dir.string();
+    auto r_cold = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_cold.report.cache_status == "miss");
+    ANF_CHECK(!r_cold.report.cache_fp32_hit);
+    ANF_CHECK_EQ(r_cold.report.cache_reused_layers, 0);
+
+    // 3. Identical re-run -> full_hit (bit-exact)
+    auto r_full = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_full.report.cache_status == "full_hit");
+    ANF_CHECK(r_full.report.cache_fp32_hit);
+    ANF_CHECK_EQ(r_full.report.cache_reused_layers, kLayers);
+    assert_bit_exact(r_cold, r_full);
+
+    // 4. Global method switch minmax -> percentile -> fp32_hit (bit-exact vs --no-cache)
+    QuantConfig cfg_pct = cfg_base;
+    cfg_pct.act_method = ActCalibMethod::Percentile;
+    cfg_pct.percentile = 99.5;
+    auto r_pct_inc = run_quantization(model, shapes, cfg_pct, onnx_path.string());
+    ANF_CHECK(r_pct_inc.report.cache_status == "fp32_hit");
+    ANF_CHECK(r_pct_inc.report.cache_fp32_hit);
+    QuantConfig cfg_pct_fresh = cfg_pct;
+    cfg_pct_fresh.no_cache = true;
+    cfg_pct_fresh.cache_dir.clear();
+    auto r_pct_ref = run_quantization(model, shapes, cfg_pct_fresh, onnx_path.string());
+    assert_bit_exact(r_pct_inc, r_pct_ref);
+
+    // 5. Late single-layer override WITHOUT bias_correction -> partial_hit (bit-exact vs fresh)
+    // First warm cache with cfg_base
+    (void)run_quantization(model, shapes, cfg_base, onnx_path.string());
+    QuantConfig cfg_late = cfg_base;
+    cfg_late.overrides.push_back(parse_layer_override_spec("conv_10:method=percentile,percentile=99.0"));
+    auto r_late_inc = run_quantization(model, shapes, cfg_late, onnx_path.string());
+    ANF_CHECK(r_late_inc.report.cache_status == "partial_hit");
+    ANF_CHECK(r_late_inc.report.cache_reused_layers > 0);
+    ANF_CHECK(r_late_inc.report.cache_reused_layers <= 10);
+    QuantConfig cfg_late_fresh = cfg_late;
+    cfg_late_fresh.no_cache = true;
+    cfg_late_fresh.cache_dir.clear();
+    auto r_late_ref = run_quantization(model, shapes, cfg_late_fresh, onnx_path.string());
+    assert_bit_exact(r_late_inc, r_late_ref);
+
+    // 6. Late single-layer override WITH bias_correction=true -> partial_hit (bit-exact vs fresh)
+    QuantConfig cfg_bc = cfg_base;
+    cfg_bc.bias_correction = true;
+    auto r_bc_warm = run_quantization(model, shapes, cfg_bc, onnx_path.string());
+    (void)r_bc_warm;
+    QuantConfig cfg_bc_late = cfg_bc;
+    cfg_bc_late.overrides.push_back(parse_layer_override_spec("conv_9:method=percentile,percentile=98.5"));
+    auto r_bc_inc = run_quantization(model, shapes, cfg_bc_late, onnx_path.string());
+    ANF_CHECK(r_bc_inc.report.cache_status == "partial_hit");
+    ANF_CHECK(r_bc_inc.report.cache_reused_layers > 0);
+    QuantConfig cfg_bc_fresh = cfg_bc_late;
+    cfg_bc_fresh.no_cache = true;
+    cfg_bc_fresh.cache_dir.clear();
+    auto r_bc_ref = run_quantization(model, shapes, cfg_bc_fresh, onnx_path.string());
+    assert_bit_exact(r_bc_inc, r_bc_ref);
+
+    // 7. --no-cache bypasses reads -> miss
+    QuantConfig cfg_nc = cfg_base;
+    cfg_nc.no_cache = true;
+    auto r_nc = run_quantization(model, shapes, cfg_nc, onnx_path.string());
+    ANF_CHECK(r_nc.report.cache_status == "miss");
+    ANF_CHECK(!r_nc.report.cache_fp32_hit);
+
+    // 8. Corrupt every cache file -> graceful recovery with zero crash
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir)) {
+        std::ofstream ofs(entry.path(), std::ios::binary | std::ios::trunc);
+        ofs << "CORRUPTED!";
+    }
+    auto r_rec = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_rec.report.cache_status == "miss");
+    assert_bit_exact(r_cold, r_rec);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_sha256_and_incremental_quant_cache (reused=" << r_late_inc.report.cache_reused_layers << "/" << kLayers << ", bc_reused=" << r_bc_inc.report.cache_reused_layers << "/" << kLayers << ")\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
@@ -2668,6 +2846,7 @@ int main() {
     test_unified_classification_bn_add_vm();
     test_m3_cle_bias_correction_and_sensitivity();
     test_m4_qdq_symmetric_import_and_asymmetric_reject();
+    test_sha256_and_incremental_quant_cache();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();

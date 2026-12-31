@@ -69,10 +69,32 @@ struct QuantConfig {
     bool sensitivity_scan = false;  // M3
     int sensitivity_top_k = 10;     // M3
     std::string dump_outputs_path;  // optional .npz for dequantized & fp32 reference outputs
+    std::string cache_dir;          // optional persistent incremental cache directory
+    bool no_cache = false;          // force full recompute (bypass cache reads)
     std::vector<LayerQuantOverride> overrides;
 
     JsonValue to_json() const;
     static QuantConfig from_json(const JsonValue& j);
+};
+
+struct TensorStats {
+    double min_v = 1e300;
+    double max_v = -1e300;
+    double absmax = 0.0;
+    std::vector<uint64_t> abs_hist;
+
+    void observe_range(const float* data, size_t n);
+    void init_hist(int bins);
+    void observe_hist(const float* data, size_t n);
+};
+
+struct EffectiveLayerPolicy {
+    ActCalibMethod act_method = ActCalibMethod::MinMax;
+    double percentile = 99.99;
+    WeightQuantMethod weight_method = WeightQuantMethod::PerChannelMinMax;
+    std::optional<double> fixed_out_scale;
+    bool bias_correction = false;
+    bool overridden = false;
 };
 
 struct TensorF32 {
@@ -239,6 +261,7 @@ struct LayerQuantMetrics {
     std::string suggestion;
 
     JsonValue to_json() const;
+    static LayerQuantMetrics from_json(const JsonValue& j);
 };
 
 struct QuantReport {
@@ -268,6 +291,9 @@ struct QuantReport {
     int wp486_clamped_total = 0;
     int lut_layers_count = 0;
     double elapsed_s = 0.0;
+    std::string cache_status = "disabled";  // disabled, miss, fp32_hit, partial_hit, full_hit
+    bool cache_fp32_hit = false;
+    int cache_reused_layers = 0;
 
     std::vector<LayerQuantMetrics> layers;
 

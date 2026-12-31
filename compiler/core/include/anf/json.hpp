@@ -172,7 +172,7 @@ private:
             return std::string(ibuf);
         }
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.15g", d);
+        std::snprintf(buf, sizeof(buf), "%.17g", d);
         std::string s(buf);
         if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
             s += ".0";

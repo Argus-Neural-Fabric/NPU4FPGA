@@ -1,4 +1,5 @@
 #include "anf/quant_engine.hpp"
+#include "anf/quant_cache.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/npy_npz.hpp"
 
@@ -304,39 +305,6 @@ TensorF32 eval_fp32_avgpool(const TensorF32& x, int kh, int kw, int sh, int sw, 
     return out;
 }
 
-struct TensorStats {
-    double min_v = std::numeric_limits<double>::infinity();
-    double max_v = -std::numeric_limits<double>::infinity();
-    double absmax = 0.0;
-    std::vector<uint64_t> abs_hist;
-
-    void observe_range(const float* data, size_t n) {
-        for (size_t i = 0; i < n; ++i) {
-            double v = static_cast<double>(data[i]);
-            if (v < min_v) min_v = v;
-            if (v > max_v) max_v = v;
-            double a = std::fabs(v);
-            if (a > absmax) absmax = a;
-        }
-    }
-
-    void init_hist(int bins) {
-        abs_hist.assign(static_cast<size_t>(bins), 0ULL);
-    }
-
-    void observe_hist(const float* data, size_t n) {
-        if (abs_hist.empty() || absmax <= 1e-12) return;
-        size_t bins = abs_hist.size();
-        double inv = static_cast<double>(bins) / absmax;
-        for (size_t i = 0; i < n; ++i) {
-            double a = std::fabs(static_cast<double>(data[i]));
-            size_t idx = static_cast<size_t>(a * inv);
-            if (idx >= bins) idx = bins - 1;
-            abs_hist[idx]++;
-        }
-    }
-};
-
 struct LayerMetricAccum {
     double sig_energy = 0.0;
     double noise_energy = 0.0;
@@ -444,15 +412,6 @@ struct LayerMetricAccum {
             m.risk_level = "PASS";
         }
     }
-};
-
-struct EffectiveLayerPolicy {
-    ActCalibMethod act_method = ActCalibMethod::MinMax;
-    double percentile = 99.99;
-    WeightQuantMethod weight_method = WeightQuantMethod::PerChannelMinMax;
-    std::optional<double> fixed_out_scale;
-    bool bias_correction = false;
-    bool overridden = false;
 };
 
 EffectiveLayerPolicy resolve_layer_policy(const QuantConfig& cfg, const QuantGraphOp& op) {
@@ -664,6 +623,32 @@ std::vector<int> compute_last_use(const QuantGraph& g) {
 
 }  // namespace
 
+void TensorStats::observe_range(const float* data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        double v = static_cast<double>(data[i]);
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        double a = std::fabs(v);
+        if (a > absmax) absmax = a;
+    }
+}
+
+void TensorStats::init_hist(int bins) {
+    abs_hist.assign(static_cast<size_t>(bins), 0ULL);
+}
+
+void TensorStats::observe_hist(const float* data, size_t n) {
+    if (abs_hist.empty() || absmax <= 1e-12) return;
+    size_t bins = abs_hist.size();
+    double inv = static_cast<double>(bins) / absmax;
+    for (size_t i = 0; i < n; ++i) {
+        double a = std::fabs(static_cast<double>(data[i]));
+        size_t idx = static_cast<size_t>(a * inv);
+        if (idx >= bins) idx = bins - 1;
+        abs_hist[idx]++;
+    }
+}
+
 // =============================================================================
 // Enum & Override helpers
 // =============================================================================
@@ -827,6 +812,8 @@ JsonValue QuantConfig::to_json() const {
     j.set("sensitivity_scan", sensitivity_scan);
     j.set("sensitivity_top_k", sensitivity_top_k);
     if (!dump_outputs_path.empty()) j.set("dump_outputs_path", dump_outputs_path);
+    if (!cache_dir.empty()) j.set("cache_dir", cache_dir);
+    if (no_cache) j.set("no_cache", no_cache);
     JsonValue ovs = JsonValue::array();
     for (const auto& ov : overrides) ovs.push_back(ov.to_json());
     j.set("overrides", std::move(ovs));
@@ -847,6 +834,8 @@ QuantConfig QuantConfig::from_json(const JsonValue& j) {
     if (j.contains("sensitivity_scan")) c.sensitivity_scan = j.at("sensitivity_scan").as_bool(false);
     if (j.contains("sensitivity_top_k")) c.sensitivity_top_k = static_cast<int>(j.at("sensitivity_top_k").as_int(10));
     if (j.contains("dump_outputs_path")) c.dump_outputs_path = j.at("dump_outputs_path").as_string_or("");
+    if (j.contains("cache_dir")) c.cache_dir = j.at("cache_dir").as_string_or("");
+    if (j.contains("no_cache")) c.no_cache = j.at("no_cache").as_bool(false);
     if (j.contains("overrides") && j.at("overrides").is_array()) {
         for (const auto& item : j.at("overrides").as_array()) {
             c.overrides.push_back(LayerQuantOverride::from_json(item));
@@ -1087,6 +1076,52 @@ JsonValue LayerQuantMetrics::to_json() const {
     return j;
 }
 
+LayerQuantMetrics LayerQuantMetrics::from_json(const JsonValue& j) {
+    LayerQuantMetrics m;
+    m.op_idx = static_cast<int>(j.at("op_idx").as_int(0));
+    m.name = j.at("name").as_string_or("");
+    m.op_type = j.at("op_type").as_string_or("");
+    m.out_name = j.at("out_name").as_string_or("");
+    if (j.contains("out_shape") && j.at("out_shape").is_array()) {
+        for (const auto& d : j.at("out_shape").as_array()) m.out_shape.push_back(static_cast<int>(d.as_int()));
+    }
+    m.method_used = j.at("method_used").as_string_or("minmax");
+    m.overridden = j.at("overridden").as_bool(false);
+    m.out_scale = j.at("out_scale").as_double(1.0);
+    m.shift = static_cast<int>(j.at("shift").as_int(0));
+    m.fp32_min = j.at("fp32_min").as_double(0.0);
+    m.fp32_max = j.at("fp32_max").as_double(0.0);
+    m.fp32_absmax = j.at("fp32_absmax").as_double(0.0);
+    m.sqnr_db = j.at("sqnr_db").as_double(0.0);
+    m.cosine_sim = j.at("cosine_sim").as_double(1.0);
+    m.mse = j.at("mse").as_double(0.0);
+    m.mae = j.at("mae").as_double(0.0);
+    m.max_abs_err = j.at("max_abs_err").as_double(0.0);
+    m.clip_rate = j.at("clip_rate").as_double(0.0);
+    m.saturation_rate = j.at("saturation_rate").as_double(0.0);
+    m.dynamic_range_util = j.at("dynamic_range_util").as_double(0.0);
+    m.wp486_clamped_count = static_cast<int>(j.at("wp486_clamped_count").as_int(0));
+    m.uses_lut = j.at("uses_lut").as_bool(false);
+    m.risk_level = j.at("risk_level").as_string_or("PASS");
+    m.hist_lo = j.at("hist_lo").as_double(-1.0);
+    m.hist_hi = j.at("hist_hi").as_double(1.0);
+    if (j.contains("fp32_hist") && j.at("fp32_hist").is_array()) {
+        const auto& a = j.at("fp32_hist").as_array();
+        for (size_t i = 0; i < std::min<size_t>(32, a.size()); ++i) m.fp32_hist[i] = a[i].as_double();
+    }
+    if (j.contains("int8_hist") && j.at("int8_hist").is_array()) {
+        const auto& a = j.at("int8_hist").as_array();
+        for (size_t i = 0; i < std::min<size_t>(32, a.size()); ++i) m.int8_hist[i] = a[i].as_double();
+    }
+    if (j.contains("sensitivity_sqnr_db")) {
+        m.has_sensitivity = true;
+        m.sensitivity_sqnr_db = j.at("sensitivity_sqnr_db").as_double(99.9);
+        if (j.contains("sensitivity_cosine")) m.sensitivity_cosine = j.at("sensitivity_cosine").as_double(1.0);
+    }
+    if (j.contains("suggestion")) m.suggestion = j.at("suggestion").as_string_or("");
+    return m;
+}
+
 JsonValue QuantReport::summary_json() const {
     JsonValue s = JsonValue::object();
     s.set("quant_report_schema", schema_version);
@@ -1113,6 +1148,11 @@ JsonValue QuantReport::summary_json() const {
     s.set("wp486_clamped_total", wp486_clamped_total);
     s.set("lut_layers_count", lut_layers_count);
     s.set("elapsed_s", elapsed_s);
+    if (!cache_status.empty() && cache_status != "disabled") {
+        s.set("cache_status", cache_status);
+        s.set("cache_fp32_hit", cache_fp32_hit);
+        s.set("cache_reused_layers", cache_reused_layers);
+    }
     return s;
 }
 
@@ -1149,7 +1189,13 @@ std::string QuantReport::to_markdown() const {
     os << "| Risk Breakdown | PASS: " << pass_count << " · WARN: " << warn_count
        << " · HIGH_RISK: " << high_risk_count << " |\n";
     os << "| WP486 Clamped Weights / LUT Layers | " << wp486_clamped_total << " / " << lut_layers_count << " |\n";
-    os << "| Elapsed | " << elapsed_s << " s |\n\n";
+    os << "| Elapsed | " << elapsed_s << " s |\n";
+    if (!cache_status.empty() && cache_status != "disabled") {
+        os << "| Incremental Cache | `" << cache_status << "` (fp32_hit="
+           << (cache_fp32_hit ? "true" : "false") << ", reused=" << cache_reused_layers
+           << "/" << layers.size() << " layers) |\n";
+    }
+    os << "\n";
 
     os << "## Per-Layer Diagnostics\n\n";
     os << "| # | Layer | Op | Method | Scale | SQNR (dB) | Cosine | Clip% | Util% | Risk |\n";
@@ -2095,6 +2141,100 @@ void accumulate_conv_bias_drift(const TensorF32& fp_in,
     spatial_cnt += static_cast<uint64_t>(h_out) * static_cast<uint64_t>(w_out);
 }
 
+QuantConvSolved reconstruct_solved_conv(const QuantGraphOp& op, const QuantLayerProfile& lp) {
+    const auto& fw = op.folded;
+    int co = fw.co_eff, ci = fw.ci, kh = fw.kh, kw = fw.kw;
+    size_t klen = static_cast<size_t>(ci) * kh * kw;
+
+    QuantConvSolved solved;
+    solved.qw.assign(static_cast<size_t>(co) * klen, 0);
+    solved.bias_i32 = lp.bias_i32;
+    solved.scales_u8 = lp.scales_u8;
+    solved.weight_scales = lp.weight_scales;
+    solved.shift = lp.shift;
+    solved.pre_act_scale = lp.pre_act_scale;
+    solved.out_scale = lp.out_scale;
+    solved.use_lut = lp.use_lut;
+    solved.lut = lp.lut;
+
+    int wp486_clamped = 0;
+    for (int oc = 0; oc < co; ++oc) {
+        double s = solved.weight_scales[oc];
+        const double* w_oc = fw.w.data() + static_cast<size_t>(oc) * klen;
+        int8_t* qw_oc = solved.qw.data() + static_cast<size_t>(oc) * klen;
+        for (size_t k = 0; k < klen; ++k) {
+            double q = rint_even(w_oc[k] / s);
+            if (q < -127.0) {
+                wp486_clamped++;
+                q = -127.0;
+            } else if (q > 127.0) {
+                q = 127.0;
+            }
+            qw_oc[k] = static_cast<int8_t>(q);
+        }
+    }
+    solved.wp486_clamped = wp486_clamped;
+    return solved;
+}
+
+void finalize_report_summary(QuantReport& rep,
+                             const QuantGraph& qg,
+                             const std::set<std::string>& out_set,
+                             double elapsed_s) {
+    double sum_sqnr = 0.0;
+    double min_sqnr = std::numeric_limits<double>::infinity();
+    double sum_cos = 0.0;
+    double min_cos = std::numeric_limits<double>::infinity();
+    double out_sqnr_sum = 0.0;
+    double out_cos_sum = 0.0;
+    int out_layer_cnt = 0;
+
+    rep.worst_sqnr_layer.clear();
+    rep.pass_count = 0;
+    rep.warn_count = 0;
+    rep.high_risk_count = 0;
+    rep.wp486_clamped_total = 0;
+    rep.lut_layers_count = 0;
+
+    for (const auto& m : rep.layers) {
+        sum_sqnr += m.sqnr_db;
+        sum_cos += m.cosine_sim;
+        if (m.sqnr_db < min_sqnr) {
+            min_sqnr = m.sqnr_db;
+            rep.worst_sqnr_layer = m.name;
+        }
+        if (m.cosine_sim < min_cos) min_cos = m.cosine_sim;
+        if (m.risk_level == "HIGH_RISK") rep.high_risk_count++;
+        else if (m.risk_level == "WARN") rep.warn_count++;
+        else rep.pass_count++;
+
+        rep.wp486_clamped_total += m.wp486_clamped_count;
+        if (m.uses_lut) rep.lut_layers_count++;
+
+        if (out_set.count(m.out_name)) {
+            out_sqnr_sum += m.sqnr_db;
+            out_cos_sum += m.cosine_sim;
+            out_layer_cnt++;
+        }
+    }
+
+    if (!rep.layers.empty()) {
+        rep.mean_sqnr_db = sum_sqnr / static_cast<double>(rep.layers.size());
+        rep.min_sqnr_db = min_sqnr;
+        rep.mean_cosine_sim = sum_cos / static_cast<double>(rep.layers.size());
+        rep.min_cosine_sim = min_cos;
+    }
+    if (out_layer_cnt > 0) {
+        rep.output_sqnr_db = out_sqnr_sum / static_cast<double>(out_layer_cnt);
+        rep.output_cosine_sim = out_cos_sum / static_cast<double>(out_layer_cnt);
+    } else if (!rep.layers.empty()) {
+        rep.output_sqnr_db = rep.layers.back().sqnr_db;
+        rep.output_cosine_sim = rep.layers.back().cosine_sim;
+    }
+    (void)qg;
+    rep.elapsed_s = elapsed_s;
+}
+
 // =============================================================================
 // Unified Quantization Execution (Calibration + INT8 Simulation + Report)
 // =============================================================================
@@ -2260,39 +2400,54 @@ QuantExecutionResult run_quantization(
         (void)out_last_use;
     };
 
-    // Pass A1: Collect FP32 min/max/absmax across all calibration samples
-    emit_q_progress(on_event, "calibrate_range", 15, "log.stage.quantize");
+    const bool cache_enabled = !cfg.cache_dir.empty() && frozen_profile == nullptr;
+    const int hbins = std::max(256, cfg.histogram_bins);
+    const std::string fp32_fp = cache_enabled
+        ? compute_fp32_fingerprint(qg, ds, effective_pipe, use_cle, hbins)
+        : std::string();
+    bool cache_fp32_hit = false;
+
+    // Pass A1/A2: Load Level-1 FP32 stats + histogram cache or run FP32 calibration passes
     TensorStats input_stats;
     std::vector<TensorStats> pre_stats(qg.ops.size());
     std::vector<TensorStats> post_stats(qg.ops.size());
 
-    for (size_t s = 0; s < n_samples; ++s) {
-        run_fp32_sample(
-            s,
-            [&](const TensorF32& x0) { input_stats.observe_range(x0.data.data(), x0.data.size()); },
-            [&](const QuantGraphOp& op, const TensorF32* pre, const TensorF32& post) {
-                if (pre) pre_stats[static_cast<size_t>(op.idx)].observe_range(pre->data.data(), pre->data.size());
-                post_stats[static_cast<size_t>(op.idx)].observe_range(post.data.data(), post.data.size());
-            });
-    }
-
-    // Pass A2: Collect fine-grained abs histograms when any Percentile / EntropyKL / MSE solver is active
-    if (need_hist) {
-        emit_q_progress(on_event, "calibrate_hist", 35, "log.stage.quantize");
-        int hbins = std::max(256, cfg.histogram_bins);
-        input_stats.init_hist(hbins);
-        for (size_t i = 0; i < qg.ops.size(); ++i) {
-            pre_stats[i].init_hist(hbins);
-            post_stats[i].init_hist(hbins);
-        }
+    if (cache_enabled && !cfg.no_cache &&
+        load_fp32_stats_cache(cfg.cache_dir, fp32_fp, qg.ops.size(), hbins, input_stats, pre_stats, post_stats)) {
+        cache_fp32_hit = true;
+        emit_q_progress(on_event, "calibrate_cache_hit", 45, "log.stage.quantize");
+    } else {
+        emit_q_progress(on_event, "calibrate_range", 15, "log.stage.quantize");
         for (size_t s = 0; s < n_samples; ++s) {
             run_fp32_sample(
                 s,
-                [&](const TensorF32& x0) { input_stats.observe_hist(x0.data.data(), x0.data.size()); },
+                [&](const TensorF32& x0) { input_stats.observe_range(x0.data.data(), x0.data.size()); },
                 [&](const QuantGraphOp& op, const TensorF32* pre, const TensorF32& post) {
-                    if (pre) pre_stats[static_cast<size_t>(op.idx)].observe_hist(pre->data.data(), pre->data.size());
-                    post_stats[static_cast<size_t>(op.idx)].observe_hist(post.data.data(), post.data.size());
+                    if (pre) pre_stats[static_cast<size_t>(op.idx)].observe_range(pre->data.data(), pre->data.size());
+                    post_stats[static_cast<size_t>(op.idx)].observe_range(post.data.data(), post.data.size());
                 });
+        }
+
+        // Always collect histograms when cache is enabled so future method switches hit Level 1.
+        if (need_hist || cache_enabled) {
+            emit_q_progress(on_event, "calibrate_hist", 35, "log.stage.quantize");
+            input_stats.init_hist(hbins);
+            for (size_t i = 0; i < qg.ops.size(); ++i) {
+                pre_stats[i].init_hist(hbins);
+                post_stats[i].init_hist(hbins);
+            }
+            for (size_t s = 0; s < n_samples; ++s) {
+                run_fp32_sample(
+                    s,
+                    [&](const TensorF32& x0) { input_stats.observe_hist(x0.data.data(), x0.data.size()); },
+                    [&](const QuantGraphOp& op, const TensorF32* pre, const TensorF32& post) {
+                        if (pre) pre_stats[static_cast<size_t>(op.idx)].observe_hist(pre->data.data(), pre->data.size());
+                        post_stats[static_cast<size_t>(op.idx)].observe_hist(post.data.data(), post.data.size());
+                    });
+            }
+        }
+        if (cache_enabled) {
+            save_fp32_stats_cache(cfg.cache_dir, fp32_fp, hbins, input_stats, pre_stats, post_stats);
         }
     }
 
@@ -2327,6 +2482,87 @@ QuantExecutionResult run_quantization(
     prof.tensor_scales[qg.input_name] = input_scale;
     res.tensor_pad_values[qg.input_name] = 0;
 
+    std::set<std::string> out_set(qg.output_names.begin(), qg.output_names.end());
+
+    // Level 2: Compute cumulative layer prefix hashes & check for full/partial cache hit
+    std::vector<std::string> prefix_hashes;
+    PrefixCacheMeta cached_meta;
+    bool have_meta = false;
+    size_t first_dirty = 0;
+    size_t ckpt_k = 0;
+    std::map<std::string, TensorF32> ckpt0_fp;
+    std::map<std::string, TensorI8> ckpt0_q;
+
+    if (cache_enabled) {
+        prefix_hashes = compute_layer_prefix_hashes(qg, policies, fp32_fp, input_scale, n_samples == 1);
+        if (!cfg.no_cache && load_prefix_meta(cfg.cache_dir, fp32_fp, cached_meta) &&
+            cached_meta.prefix_hashes.size() == qg.ops.size() &&
+            cached_meta.profile.layers.size() == qg.ops.size() &&
+            cached_meta.layer_metrics.size() == qg.ops.size() &&
+            cached_meta.layer_wp486_counts.size() == qg.ops.size()) {
+            have_meta = true;
+            first_dirty = qg.ops.size();
+            for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+                if (cached_meta.prefix_hashes[oi] != prefix_hashes[oi]) {
+                    first_dirty = oi;
+                    break;
+                }
+            }
+            // Full-hit fast path: zero FP32/INT8 simulation needed
+            if (first_dirty == qg.ops.size() && !cfg.sensitivity_scan && cfg.dump_outputs_path.empty()) {
+                prof = cached_meta.profile;
+                prof.model_path = model_path;
+                prof.config = cfg;
+                res.tensor_pad_values = cached_meta.tensor_pad_values;
+                for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+                    const auto& op = qg.ops[oi];
+                    if (op.kind == "Conv" || op.kind == "ConvTranspose" || op.kind == "Gemm") {
+                        res.solved_convs[op.idx] = reconstruct_solved_conv(op, prof.layers[oi]);
+                    }
+                }
+                QuantReport& rep = res.report;
+                rep.schema_version = version::kQuantReportSchemaVersion;
+                rep.core_version = version::kCoreVersion;
+                rep.model_path = model_path;
+                rep.pipeline = effective_pipe;
+                rep.calib_mode = ds.mode;
+                rep.calib_samples = static_cast<int>(n_samples);
+                rep.act_method = act_calib_method_name(cfg.act_method);
+                rep.weight_method = weight_quant_method_name(cfg.weight_method);
+                rep.percentile = cfg.percentile;
+                rep.bias_correction = cfg.bias_correction;
+                rep.cle = cfg.cle;
+                rep.sensitivity_scanned = false;
+                rep.layers = cached_meta.layer_metrics;
+                rep.cache_status = "full_hit";
+                rep.cache_fp32_hit = cache_fp32_hit;
+                rep.cache_reused_layers = static_cast<int>(qg.ops.size());
+                finalize_report_summary(rep, qg, out_set,
+                                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                res.graph = std::move(qg);
+                emit_q_progress(on_event, "quantize_done", 95, "log.stage.done");
+                return res;
+            }
+            // Partial-hit: pick largest valid checkpoint cut <= first_dirty
+            std::vector<int> sorted_ckpts = cached_meta.checkpoint_ops;
+            std::sort(sorted_ckpts.begin(), sorted_ckpts.end(), std::greater<int>());
+            for (int cand : sorted_ckpts) {
+                if (cand <= 0 || static_cast<size_t>(cand) > first_dirty) continue;
+                BoundaryCheckpointReader rdr;
+                std::string cp = checkpoint_file_path(cfg.cache_dir, fp32_fp, cand);
+                if (rdr.open(cp, cand, static_cast<uint64_t>(n_samples), fp32_fp,
+                             prefix_hashes[static_cast<size_t>(cand - 1)])) {
+                    if (rdr.read_next_sample(ckpt0_fp, ckpt0_q)) {
+                        ckpt_k = static_cast<size_t>(cand);
+                        rdr.close();
+                        break;
+                    }
+                    rdr.close();
+                }
+            }
+        }
+    }
+
     // Quantize sample 0 input
     auto quantize_input_sample = [&](const std::vector<float>& nchw_f32) -> TensorI8 {
         TensorI8 xq;
@@ -2348,14 +2584,134 @@ QuantExecutionResult run_quantization(
         return xq;
     };
 
-    res.sample0_int8_tensors[qg.input_name] = quantize_input_sample(ds.samples[0].nchw);
-
     // Precompute OHWI int8 weights for solved convs to speed up multi-sample evaluation
     std::map<int, std::vector<int8_t>> solved_qw_ohwi;
     std::vector<int> layer_wp486_counts(qg.ops.size(), 0);
 
-    for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+    if (ckpt_k > 0) {
+        // Restore prefix 0..ckpt_k-1 from cached metadata & checkpoint sample 0
+        for (size_t oi = 0; oi < ckpt_k; ++oi) {
+            const auto& op = qg.ops[oi];
+            const auto& lp = cached_meta.profile.layers[oi];
+            prof.layers.push_back(lp);
+            layer_wp486_counts[oi] = cached_meta.layer_wp486_counts[oi];
+            if (op.kind == "Split") {
+                for (const auto& so : op.split_outs) {
+                    auto it_s = cached_meta.profile.tensor_scales.find(so.name);
+                    if (it_s != cached_meta.profile.tensor_scales.end()) prof.tensor_scales[so.name] = it_s->second;
+                    auto it_p = cached_meta.tensor_pad_values.find(so.name);
+                    if (it_p != cached_meta.tensor_pad_values.end()) res.tensor_pad_values[so.name] = it_p->second;
+                }
+            } else {
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+            }
+            if (op.kind == "Conv" || op.kind == "ConvTranspose" || op.kind == "Gemm") {
+                auto sc = reconstruct_solved_conv(op, lp);
+                solved_qw_ohwi[op.idx] = reorder_oihw_to_ohwi_i8(
+                    sc.qw, op.folded.co_eff, op.folded.ci, op.folded.kh, op.folded.kw);
+                res.solved_convs[op.idx] = std::move(sc);
+            }
+        }
+        res.sample0_int8_tensors = ckpt0_q;
+    } else {
+        res.sample0_int8_tensors[qg.input_name] = quantize_input_sample(ds.samples[0].nchw);
+    }
+
+    for (size_t oi = ckpt_k; oi < qg.ops.size(); ++oi) {
         const auto& op = qg.ops[oi];
+        // For clean layers between ckpt_k and first_dirty, reuse cached profile verbatim (incl. bias_i32)
+        if (have_meta && oi < first_dirty) {
+            const auto& lp = cached_meta.profile.layers[oi];
+            prof.layers.push_back(lp);
+            layer_wp486_counts[oi] = cached_meta.layer_wp486_counts[oi];
+            if (op.kind == "Conv" || op.kind == "ConvTranspose" || op.kind == "Gemm") {
+                auto sc = reconstruct_solved_conv(op, lp);
+                auto qw_ohwi = reorder_oihw_to_ohwi_i8(
+                    sc.qw, op.folded.co_eff, op.folded.ci, op.folded.kh, op.folded.kw);
+                TensorI8 y0 = exec_hw_conv_per_ch(
+                    res.sample0_int8_tensors.at(op.inputs[0]), qw_ohwi,
+                    sc.bias_i32, sc.scales_u8, sc.shift, op.folded,
+                    op.relu, sc.use_lut, sc.lut);
+                res.sample0_int8_tensors[op.out_name] = std::move(y0);
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+                solved_qw_ohwi[op.idx] = std::move(qw_ohwi);
+                res.solved_convs[op.idx] = std::move(sc);
+            } else if (op.kind == "Add") {
+                double sa = prof.tensor_scales.at(op.inputs[0]);
+                double sb = prof.tensor_scales.at(op.inputs[1]);
+                double step = lp.out_scale;
+                const auto& a = res.sample0_int8_tensors.at(op.inputs[0]);
+                const auto& b = res.sample0_int8_tensors.at(op.inputs[1]);
+                TensorI8 y{a.h, a.w, a.c, std::vector<int8_t>(a.data.size())};
+                auto lut_a = rescale_table(sa, step);
+                auto lut_b = rescale_table(sb, step);
+                for (size_t k = 0; k < a.data.size(); ++k) {
+                    int qa = (sa == step) ? static_cast<int>(a.data[k]) : static_cast<int>(lut_a[static_cast<uint8_t>(a.data[k])]);
+                    int qb = (sb == step) ? static_cast<int>(b.data[k]) : static_cast<int>(lut_b[static_cast<uint8_t>(b.data[k])]);
+                    y.data[k] = clamp_i8_val(qa + qb, op.relu);
+                }
+                res.sample0_int8_tensors[op.out_name] = std::move(y);
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+                prof.tensor_scales[op.out_name] = step;
+            } else if (op.kind == "Concat") {
+                double step = lp.out_scale;
+                TensorI8 y{op.out_h, op.out_w, op.out_c, std::vector<int8_t>(static_cast<size_t>(op.out_h) * op.out_w * op.out_c)};
+                for (int yy = 0; yy < op.out_h; ++yy) {
+                    for (int xx = 0; xx < op.out_w; ++xx) {
+                        int co_off = 0;
+                        for (const auto& k : op.inputs) {
+                            const auto& t = res.sample0_int8_tensors.at(k);
+                            double ts = prof.tensor_scales.at(k);
+                            for (int c = 0; c < t.c; ++c) {
+                                double q = rint_even(static_cast<double>(t.at(yy, xx, c)) * ts / step);
+                                y.at(yy, xx, co_off + c) = clamp_i8_val(static_cast<int64_t>(q));
+                            }
+                            co_off += t.c;
+                        }
+                    }
+                }
+                res.sample0_int8_tensors[op.out_name] = std::move(y);
+                res.tensor_pad_values[op.out_name] = 0;
+                prof.tensor_scales[op.out_name] = step;
+            } else if (op.kind == "MaxPool") {
+                res.sample0_int8_tensors[op.out_name] = hw_maxpool_nhwc(
+                    res.sample0_int8_tensors.at(op.inputs[0]), op.out_h, op.out_w, op.kh, op.kw, op.sh, op.sw, op.pt, op.pl);
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+            } else if (op.kind == "AvgPool" || op.kind == "GAP") {
+                res.sample0_int8_tensors[op.out_name] = hw_avgpool_nhwc(
+                    res.sample0_int8_tensors.at(op.inputs[0]), op.out_h, op.out_w, op.kh, op.kw, op.sh, op.sw, op.pt, op.pl);
+                res.tensor_pad_values[op.out_name] = 0;
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+            } else if (op.kind == "Resize") {
+                const auto& xin = res.sample0_int8_tensors.at(op.inputs[0]);
+                TensorI8 y{op.out_h, op.out_w, op.out_c, std::vector<int8_t>(static_cast<size_t>(op.out_h) * op.out_w * op.out_c)};
+                for (int yy = 0; yy < op.out_h; ++yy)
+                    for (int xx = 0; xx < op.out_w; ++xx)
+                        std::memcpy(&y.at(yy, xx, 0), xin.data.data() + xin.idx(yy / op.sy, xx / op.sx, 0), static_cast<size_t>(op.out_c));
+                res.sample0_int8_tensors[op.out_name] = std::move(y);
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+            } else if (op.kind == "Split") {
+                const auto& xin = res.sample0_int8_tensors.at(op.inputs[0]);
+                for (const auto& so : op.split_outs) {
+                    TensorI8 y{xin.h, xin.w, so.count, std::vector<int8_t>(static_cast<size_t>(xin.h) * xin.w * so.count)};
+                    for (int yy = 0; yy < xin.h; ++yy)
+                        for (int xx = 0; xx < xin.w; ++xx)
+                            std::memcpy(&y.at(yy, xx, 0), xin.data.data() + xin.idx(yy, xx, so.offset), static_cast<size_t>(so.count));
+                    res.sample0_int8_tensors[so.name] = std::move(y);
+                    res.tensor_pad_values[so.name] = 0;
+                    prof.tensor_scales[so.name] = lp.out_scale;
+                }
+            } else if (op.kind == "Alias") {
+                res.sample0_int8_tensors[op.out_name] = res.sample0_int8_tensors.at(op.inputs[0]);
+                res.tensor_pad_values[op.out_name] = lp.pad_value;
+                prof.tensor_scales[op.out_name] = lp.out_scale;
+            }
+            continue;
+        }
         const auto& pol = policies[oi];
         const QuantLayerProfile* fp_layer = frozen_profile ? frozen_profile->find_layer_by_output(op.out_name) : nullptr;
         if (!fp_layer && frozen_profile) fp_layer = frozen_profile->find_layer_by_index(op.idx);
@@ -2683,8 +3039,9 @@ QuantExecutionResult run_quantization(
 
     // Pass B2 (M3): Empirical Per-Channel Bias Correction (compares FP32 pre-act vs quantized INT32*ws*xs)
     bool any_bc = false;
+    size_t bc_start_oi = have_meta ? first_dirty : ckpt_k;
     if (frozen_profile == nullptr) {
-        for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+        for (size_t oi = bc_start_oi; oi < qg.ops.size(); ++oi) {
             if (policies[oi].bias_correction &&
                 (qg.ops[oi].kind == "Conv" || qg.ops[oi].kind == "ConvTranspose" || qg.ops[oi].kind == "Gemm")) {
                 any_bc = true;
@@ -2697,24 +3054,49 @@ QuantExecutionResult run_quantization(
         size_t bc_samples = std::min<size_t>(n_samples, 16);
         std::map<int, std::vector<double>> drift_sums;
         std::map<int, uint64_t> drift_cnts;
-        for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+        for (size_t oi = bc_start_oi; oi < qg.ops.size(); ++oi) {
             if (policies[oi].bias_correction && res.solved_convs.count(qg.ops[oi].idx)) {
                 drift_sums[qg.ops[oi].idx].assign(qg.ops[oi].folded.co_eff, 0.0);
                 drift_cnts[qg.ops[oi].idx] = 0;
             }
         }
 
-        // Stream FP32 forward sample-by-sample and accumulate per-channel bias drift
+        // Stream FP32 forward sample-by-sample (starting from checkpoint when available)
         std::map<std::string, int> bc_lu;
         for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
             for (const auto& inp : qg.ops[oi].inputs) bc_lu[inp] = static_cast<int>(oi);
         }
         for (const auto& o : qg.output_names) bc_lu[o] = static_cast<int>(qg.ops.size());
 
+        BoundaryCheckpointReader bc_reader;
+        if (ckpt_k > 0 && bc_samples > 1) {
+            std::string cp = checkpoint_file_path(cfg.cache_dir, fp32_fp, static_cast<int>(ckpt_k));
+            if (!bc_reader.open(cp, static_cast<int>(ckpt_k), static_cast<uint64_t>(n_samples),
+                                fp32_fp, prefix_hashes[ckpt_k - 1])) {
+                ckpt_k = 0;
+            } else {
+                // Skip sample 0 (already in ckpt0_fp)
+                std::map<std::string, TensorF32> dummy_fp;
+                std::map<std::string, TensorI8> dummy_q;
+                (void)bc_reader.read_next_sample(dummy_fp, dummy_q);
+            }
+        }
+
         for (size_t s = 0; s < bc_samples; ++s) {
             std::map<std::string, TensorF32> fp_live;
-            fp_live[qg.input_name] = nchw_to_nhwc_f32(ds.samples[s].nchw, in_c, in_h, in_w);
-            for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+            if (ckpt_k > 0) {
+                if (s == 0) {
+                    fp_live = ckpt0_fp;
+                } else {
+                    std::map<std::string, TensorI8> unused_q;
+                    if (!bc_reader.read_next_sample(fp_live, unused_q)) {
+                        throw CompilerError("ANF_E_IO_READ", "Failed reading boundary checkpoint during bias correction");
+                    }
+                }
+            } else {
+                fp_live[qg.input_name] = nchw_to_nhwc_f32(ds.samples[s].nchw, in_c, in_h, in_w);
+            }
+            for (size_t oi = ckpt_k; oi < qg.ops.size(); ++oi) {
                 const auto& op = qg.ops[oi];
                 if (op.kind == "Conv" || op.kind == "ConvTranspose" || op.kind == "Gemm") {
                     const auto& xin = fp_live.at(op.inputs[0]);
@@ -2813,7 +3195,6 @@ QuantExecutionResult run_quantization(
 
     std::vector<NpzEntry> dumped_outputs;
     const bool want_dump = !cfg.dump_outputs_path.empty();
-    std::set<std::string> out_set(qg.output_names.begin(), qg.output_names.end());
 
     // Precompute tensor last-use map for memory-bounded evaluation
     std::map<std::string, int> eval_lu;
@@ -2822,13 +3203,47 @@ QuantExecutionResult run_quantization(
     }
     for (const auto& o : qg.output_names) eval_lu[o] = static_cast<int>(qg.ops.size());
 
+    // Open streaming checkpoint reader when resuming from ckpt_k > 0
+    BoundaryCheckpointReader eval_reader;
+    if (ckpt_k > 0 && n_samples > 1) {
+        std::string cp = checkpoint_file_path(cfg.cache_dir, fp32_fp, static_cast<int>(ckpt_k));
+        if (!eval_reader.open(cp, static_cast<int>(ckpt_k), static_cast<uint64_t>(n_samples),
+                              fp32_fp, prefix_hashes[ckpt_k - 1])) {
+            throw CompilerError("ANF_E_IO_READ", "Failed reopening boundary checkpoint for Pass C");
+        }
+        std::map<std::string, TensorF32> dummy_fp;
+        std::map<std::string, TensorI8> dummy_q;
+        (void)eval_reader.read_next_sample(dummy_fp, dummy_q);
+    }
+
+    // Select strided candidate checkpoint cuts strictly after ckpt_k (decided on sample 0 by byte budget)
+    std::set<size_t> candidate_cuts;
+    if (cache_enabled && qg.ops.size() >= 4) {
+        size_t stride = std::max<size_t>(1, qg.ops.size() / 10);
+        for (size_t cut = ckpt_k + stride; cut < qg.ops.size(); cut += stride) {
+            candidate_cuts.insert(cut);
+        }
+    }
+    std::map<size_t, std::unique_ptr<BoundaryCheckpointWriter>> active_writers;
+
     for (size_t s = 0; s < n_samples; ++s) {
         std::map<std::string, TensorF32> fp_live;
         std::map<std::string, TensorI8> q_live;
-        fp_live[qg.input_name] = nchw_to_nhwc_f32(ds.samples[s].nchw, in_c, in_h, in_w);
-        q_live[qg.input_name] = quantize_input_sample(ds.samples[s].nchw);
+        if (ckpt_k > 0) {
+            if (s == 0) {
+                fp_live = ckpt0_fp;
+                q_live = ckpt0_q;
+            } else {
+                if (!eval_reader.read_next_sample(fp_live, q_live)) {
+                    throw CompilerError("ANF_E_IO_READ", "Failed reading boundary checkpoint sample");
+                }
+            }
+        } else {
+            fp_live[qg.input_name] = nchw_to_nhwc_f32(ds.samples[s].nchw, in_c, in_h, in_w);
+            q_live[qg.input_name] = quantize_input_sample(ds.samples[s].nchw);
+        }
 
-        for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+        for (size_t oi = ckpt_k; oi < qg.ops.size(); ++oi) {
             const auto& op = qg.ops[oi];
             const auto& lp = prof.layers[oi];
 
@@ -2970,6 +3385,31 @@ QuantExecutionResult run_quantization(
                     q_live.erase(inp);
                 }
             }
+
+            // Stream strided boundary checkpoints after dead-tensor cleanup (right before op oi+1)
+            size_t next_cut = oi + 1;
+            if (cache_enabled && candidate_cuts.count(next_cut)) {
+                if (s == 0) {
+                    uint64_t est_bytes = 0;
+                    for (const auto& kv : fp_live) est_bytes += static_cast<uint64_t>(kv.second.data.size()) * sizeof(float);
+                    for (const auto& kv : q_live) est_bytes += static_cast<uint64_t>(kv.second.data.size());
+                    if (est_bytes * static_cast<uint64_t>(n_samples) <= kMaxCheckpointBytesPerCut) {
+                        auto wr = std::make_unique<BoundaryCheckpointWriter>();
+                        std::string cp = checkpoint_file_path(cfg.cache_dir, fp32_fp, static_cast<int>(next_cut));
+                        if (wr->open(cp, static_cast<int>(next_cut), static_cast<uint64_t>(n_samples),
+                                     fp32_fp, prefix_hashes[oi])) {
+                            if (wr->write_sample(fp_live, q_live)) {
+                                active_writers[next_cut] = std::move(wr);
+                            }
+                        }
+                    }
+                } else {
+                    auto it_w = active_writers.find(next_cut);
+                    if (it_w != active_writers.end() && it_w->second->is_open()) {
+                        it_w->second->write_sample(fp_live, q_live);
+                    }
+                }
+            }
         }
 
         if (want_dump) {
@@ -3033,7 +3473,10 @@ QuantExecutionResult run_quantization(
     int out_layer_cnt = 0;
 
     rep.layers.reserve(qg.ops.size());
-    for (size_t oi = 0; oi < qg.ops.size(); ++oi) {
+    for (size_t oi = 0; oi < ckpt_k; ++oi) {
+        rep.layers.push_back(cached_meta.layer_metrics[oi]);
+    }
+    for (size_t oi = ckpt_k; oi < qg.ops.size(); ++oi) {
         const auto& op = qg.ops[oi];
         const auto& lp = prof.layers[oi];
 
@@ -3053,44 +3496,52 @@ QuantExecutionResult run_quantization(
         m.wp486_clamped_count = layer_wp486_counts[oi];
         m.uses_lut = lp.use_lut;
         accums[oi].finalize(m);
-
-        sum_sqnr += m.sqnr_db;
-        sum_cos += m.cosine_sim;
-        if (m.sqnr_db < min_sqnr) {
-            min_sqnr = m.sqnr_db;
-            rep.worst_sqnr_layer = m.name;
-        }
-        if (m.cosine_sim < min_cos) min_cos = m.cosine_sim;
-        if (m.risk_level == "HIGH_RISK") rep.high_risk_count++;
-        else if (m.risk_level == "WARN") rep.warn_count++;
-        else rep.pass_count++;
-
-        rep.wp486_clamped_total += m.wp486_clamped_count;
-        if (m.uses_lut) rep.lut_layers_count++;
-
-        if (out_set.count(op.out_name)) {
-            out_sqnr_sum += m.sqnr_db;
-            out_cos_sum += m.cosine_sim;
-            out_layer_cnt++;
-        }
         rep.layers.push_back(std::move(m));
     }
 
-    if (!rep.layers.empty()) {
-        rep.mean_sqnr_db = sum_sqnr / static_cast<double>(rep.layers.size());
-        rep.min_sqnr_db = min_sqnr;
-        rep.mean_cosine_sim = sum_cos / static_cast<double>(rep.layers.size());
-        rep.min_cosine_sim = min_cos;
+    (void)sum_sqnr; (void)min_sqnr; (void)sum_cos; (void)min_cos;
+    (void)out_sqnr_sum; (void)out_cos_sum; (void)out_layer_cnt;
+    if (!cache_enabled) {
+        rep.cache_status = "disabled";
+    } else if (ckpt_k > 0) {
+        rep.cache_status = "partial_hit";
+    } else if (cache_fp32_hit) {
+        rep.cache_status = "fp32_hit";
+    } else {
+        rep.cache_status = "miss";
     }
-    if (out_layer_cnt > 0) {
-        rep.output_sqnr_db = out_sqnr_sum / static_cast<double>(out_layer_cnt);
-        rep.output_cosine_sim = out_cos_sum / static_cast<double>(out_layer_cnt);
-    } else if (!rep.layers.empty()) {
-        rep.output_sqnr_db = rep.layers.back().sqnr_db;
-        rep.output_cosine_sim = rep.layers.back().cosine_sim;
-    }
+    rep.cache_fp32_hit = cache_fp32_hit;
+    rep.cache_reused_layers = static_cast<int>(ckpt_k);
+    finalize_report_summary(rep, qg, out_set,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
-    rep.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // Commit streaming checkpoints and save Level-2 prefix metadata
+    if (cache_enabled) {
+        std::set<int> ckpt_set;
+        if (have_meta) {
+            for (int old_c : cached_meta.checkpoint_ops) {
+                if (old_c > 0 && static_cast<size_t>(old_c) <= ckpt_k) {
+                    ckpt_set.insert(old_c);
+                }
+            }
+        }
+        for (auto& kv : active_writers) {
+            if (kv.second && kv.second->commit()) {
+                ckpt_set.insert(static_cast<int>(kv.first));
+            }
+        }
+        PrefixCacheMeta meta;
+        meta.cache_version = kQuantCacheVersion;
+        meta.fp32_fingerprint = fp32_fp;
+        meta.input_scale = input_scale;
+        meta.prefix_hashes = std::move(prefix_hashes);
+        meta.layer_wp486_counts = layer_wp486_counts;
+        meta.tensor_pad_values = res.tensor_pad_values;
+        meta.profile = prof;
+        meta.layer_metrics = rep.layers;
+        meta.checkpoint_ops.assign(ckpt_set.begin(), ckpt_set.end());
+        save_prefix_meta(cfg.cache_dir, meta);
+    }
 
     // Pass D (M3): Per-Layer Isolation Sensitivity Scan (--sensitivity)
     if (cfg.sensitivity_scan && !qg.ops.empty()) {
