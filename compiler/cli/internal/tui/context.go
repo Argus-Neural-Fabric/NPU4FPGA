@@ -63,6 +63,7 @@ type CompilerSession struct {
 	Analysis           map[string]any
 	VerifyRes          map[string]any
 	CompileRes         map[string]any
+	LatestQuantProfile string
 	VerifyAfterCompile bool
 
 	// Modal editing state for Compat modal

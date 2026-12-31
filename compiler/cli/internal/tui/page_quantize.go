@@ -769,6 +769,10 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.report = m.report
 		p.profPath = m.profPath
 		p.htmlPath = m.htmlPath
+		if m.profPath != "" {
+			p.s.LatestQuantProfile = m.profPath
+			p.host.Bus().Publish("quant.completed", m.profPath)
+		}
 		p.cursor = 0
 		p.scroll = 0
 		p.chartPan = 0

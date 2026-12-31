@@ -13,14 +13,22 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
+type compileProfilePolicy int
+
+const (
+	profilePolicyAutoLatest compileProfilePolicy = iota
+	profilePolicyKeepManual
+)
+
 // CompilePlugin merges input/profile bindings and schema-driven target parameters in a resizable SplitTree.
 type CompilePlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	tree   *workbench.SplitNode
-	vis    map[string]bool
-	status workbench.StepStatus
-	evCh   <-chan coreclient.CoreEvent
+	s             *CompilerSession
+	host          workbench.WorkbenchHost
+	tree          *workbench.SplitNode
+	vis           map[string]bool
+	status        workbench.StepStatus
+	evCh          <-chan coreclient.CoreEvent
+	profilePolicy compileProfilePolicy
 
 	cursor  int
 	edit    bool
@@ -52,11 +60,53 @@ func (p *CompilePlugin) Init(host workbench.WorkbenchHost) {
 			p.s.Params["quant_profile"] = path
 		}
 	})
+	host.Bus().Subscribe("quant.completed", func(v any) {
+		path, ok := v.(string)
+		if !ok || path == "" || p.profilePolicy != profilePolicyAutoLatest {
+			return
+		}
+		p.s.Params["quant_profile"] = path
+		p.host.Log(p.host.Loc().TFallback("log.profile_auto_bound",
+			"Auto-bound latest quant profile for Compile: {path}",
+			map[string]any{"path": path}))
+	})
 }
 func (p *CompilePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 	return p.tree, p.vis
 }
-func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
+func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec {
+	loc := p.host.Loc()
+	isAuto := p.profilePolicy == profilePolicyAutoLatest
+	isManual := p.profilePolicy == profilePolicyKeepManual
+	return &workbench.ContextMenuSpec{
+		Label: loc.T("menu.context.compile"),
+		Key:   'C',
+		Items: []workbench.MenuItemSpec{
+			{Key: 'a', Label: loc.T("menu.item.profile_auto"), Checked: &isAuto, Run: func() tea.Cmd {
+				p.profilePolicy = profilePolicyAutoLatest
+				if p.s.LatestQuantProfile != "" {
+					p.s.Params["quant_profile"] = p.s.LatestQuantProfile
+					p.host.Log(loc.TFallback("log.profile_auto_bound",
+						"Auto-bound latest quant profile for Compile: {path}",
+						map[string]any{"path": p.s.LatestQuantProfile}))
+				}
+				return nil
+			}},
+			{Key: 'm', Label: loc.T("menu.item.profile_manual"), Checked: &isManual, Run: func() tea.Cmd {
+				p.profilePolicy = profilePolicyKeepManual
+				return nil
+			}},
+			{Key: 'q', Label: loc.T("menu.item.profile_pick"), Run: func() tea.Cmd {
+				p.pickProfile()
+				return nil
+			}},
+			{Key: 'x', Label: loc.T("menu.item.profile_clear"), Run: func() tea.Cmd {
+				p.s.Params["quant_profile"] = ""
+				return nil
+			}},
+		},
+	}
+}
 func (p *CompilePlugin) HasBlockingInput() bool                  { return p.edit }
 func (p *CompilePlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *CompilePlugin) RenderModal(_, _ int) string             { return "" }
@@ -468,12 +518,29 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 			gap := maxInt(1, innerW-lipgloss.Width(left)-sw)
 			return left + strings.Repeat(" ", gap) + suffix
 		}
+		policyTag := "[" + loc.T("compile.policy.auto") + "]"
+		policyCol := th.Accent
+		if p.profilePolicy == profilePolicyKeepManual {
+			policyTag = "[" + loc.T("compile.policy.manual") + "]"
+			policyCol = th.Amber
+		}
 		profRaw := asStr(p.s.Params["quant_profile"])
-		profStyled := ""
-		if profRaw == "" {
-			profStyled = fg(th.Dim, false).Render(loc.T("compile.one_shot"))
-		} else {
-			profStyled = fg(th.Green, false).Render(p.s.ShortBase(profRaw))
+		profPrefix := workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false) + " : "
+		profTagStyled := " " + fg(policyCol, false).Render(policyTag)
+		clearSW := 0
+		if profRaw != "" {
+			clearSW = 4
+		}
+		profAvail := maxInt(6, innerW-lipgloss.Width(profPrefix)-lipgloss.Width(policyTag)-1-clearSW)
+		profName := fg(th.Dim, false).Render(loc.T("compile.one_shot"))
+		if profRaw != "" {
+			profName = fg(th.Green, false).Render(workbench.TailFit(p.s.ShortBase(profRaw), profAvail))
+		}
+		profLeft := profPrefix + profName + profTagStyled
+		profRow := profLeft
+		if profRaw != "" {
+			gap := maxInt(1, innerW-lipgloss.Width(profLeft)-clearSW)
+			profRow = profLeft + strings.Repeat(" ", gap) + " " + fg(th.Muted, false).Render("[×]")
 		}
 		verState := fg(th.Dim, false).Render(loc.T("label.off"))
 		if p.s.VerifyAfterCompile {
@@ -483,7 +550,7 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 		lines := []string{
 			fg(th.Muted, false).Render(loc.T("label.target")+": ") + tgt,
 			bindRow(workbench.Mnemonic(loc.T("action.path"), 'p', th, false)+" ONNX : ", p.s.ONNXPath, "", p.s.ONNXPath != ""),
-			bindRow(workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false)+" : ", profRaw, profStyled, profRaw != ""),
+			profRow,
 			bindRow(workbench.Mnemonic(loc.T("action.calib"), 'c', th, false)+" : ", sampleRaw, "", sampleRaw != ""),
 			bindRow(workbench.Mnemonic(loc.T("label.out_dir"), 'o', th, false)+" : ", p.s.OutDir, "", false),
 			"",

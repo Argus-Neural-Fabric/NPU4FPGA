@@ -582,3 +582,79 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 		t.Fatalf("expected WARN under Detection/YOLO preset, got %s", got)
 	}
 }
+
+func TestRiskHintAndCompileProfileBindingPolicy(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enLoc, err := i18n.NewBundle("", "en-US")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify unambiguous Risk Thresholds modal hint in both locales
+	zhHint := zhLoc.T("quant.risk.hint")
+	if !strings.Contains(zhHint, "应用阈值") || !strings.Contains(zhHint, "Esc 取消") {
+		t.Fatalf("unexpected zh quant.risk.hint: %q", zhHint)
+	}
+	enHint := enLoc.T("quant.risk.hint")
+	if !strings.Contains(enHint, "Apply Thresholds") || !strings.Contains(enHint, "Esc cancel") {
+		t.Fatalf("unexpected en quant.risk.hint: %q", enHint)
+	}
+
+	m := NewModel(nil, testSchema(), zhLoc, "det.onnx", "out_dir")
+	m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: 42})
+
+	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
+		t.Fatalf("ActionRegistry validation failed: %v", errs)
+	}
+
+	// Default policy auto-binds the latest completed quantization profile
+	run1 := "/tmp/run1/quant_profile.json"
+	m.quantize.HandleMsg(quantDoneMsg{report: sampleReport(24.0), profPath: run1})
+	if m.Session.LatestQuantProfile != run1 {
+		t.Fatalf("expected LatestQuantProfile=%q, got %q", run1, m.Session.LatestQuantProfile)
+	}
+	if got := asStr(m.Session.Params["quant_profile"]); got != run1 {
+		t.Fatalf("expected auto-bound quant_profile=%q, got %q", run1, got)
+	}
+
+	// Navigating to Compile shows contextual menu "编译工具" (C) and [自动] badge
+	m.WB.Navigate("compile")
+	vc := workbench.StripANSI(m.View())
+	if !strings.Contains(vc, "编译工具") || !strings.Contains(vc, "[自动]") {
+		t.Fatalf("expected Compile contextual menu '编译工具' and [自动] badge, got:\n%s", vc)
+	}
+
+	// Switch to Keep Manual via C -> m; subsequent quant run must not overwrite quant_profile
+	m.Update(keyRune('C'))
+	m.Update(keyRune('m'))
+	if m.compile.profilePolicy != profilePolicyKeepManual {
+		t.Fatalf("expected profilePolicyKeepManual after C->m")
+	}
+	if !strings.Contains(workbench.StripANSI(m.View()), "[固定]") {
+		t.Fatalf("expected [固定] badge in Compile bindings pane")
+	}
+
+	run2 := "/tmp/run2/quant_profile.json"
+	m.quantize.HandleMsg(quantDoneMsg{report: sampleReport(25.0), profPath: run2})
+	if m.Session.LatestQuantProfile != run2 {
+		t.Fatalf("expected LatestQuantProfile updated to %q, got %q", run2, m.Session.LatestQuantProfile)
+	}
+	if got := asStr(m.Session.Params["quant_profile"]); got != run1 {
+		t.Fatalf("expected pinned quant_profile to stay %q, got %q", run1, got)
+	}
+
+	// Switch back to Auto via C -> a; must immediately sync to latest run2
+	m.Update(keyRune('C'))
+	m.Update(keyRune('a'))
+	if m.compile.profilePolicy != profilePolicyAutoLatest {
+		t.Fatalf("expected profilePolicyAutoLatest after C->a")
+	}
+	if got := asStr(m.Session.Params["quant_profile"]); got != run2 {
+		t.Fatalf("expected quant_profile synced to latest %q after C->a, got %q", run2, got)
+	}
+	if !strings.Contains(workbench.StripANSI(m.View()), "[自动]") {
+		t.Fatalf("expected [自动] badge after switching back")
+	}
+}
