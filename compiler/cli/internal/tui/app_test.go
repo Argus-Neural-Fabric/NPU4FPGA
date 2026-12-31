@@ -540,4 +540,45 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
 		t.Fatalf("ActionRegistry validation failed: %v", errs)
 	}
+
+	// Verify CJK table header shows full "风险" without "Clip%…" truncation
+	tbl := workbench.StripANSI(m.quantize.renderTablePane(68, 16, true))
+	if strings.Contains(tbl, "Clip%…") || !strings.Contains(tbl, "风险") {
+		t.Fatalf("expected clean CJK table header without Clip%%…, got:\n%s", tbl)
+	}
+
+	// Verify histogram mode cycles Log -> Diff -> Linear via 'm'
+	if m.quantize.histMode != workbench.HistLog {
+		t.Fatalf("expected default histogram mode HistLog, got %v", m.quantize.histMode)
+	}
+	m.Update(keyRune('m'))
+	if m.quantize.histMode != workbench.HistDiff {
+		t.Fatalf("expected HistDiff after first m, got %v", m.quantize.histMode)
+	}
+	m.Update(keyRune('m'))
+	if m.quantize.histMode != workbench.HistLinear {
+		t.Fatalf("expected HistLinear after second m, got %v", m.quantize.histMode)
+	}
+
+	// Verify Risk Thresholds modal (t): applying Detection/YOLO preset changes 13dB/0.985 layer from HIGH_RISK -> WARN
+	m.quantize.report.Layers[0].SQNRdB = 13.0
+	m.quantize.report.Layers[0].CosineSim = 0.985
+	m.quantize.report.Layers[0].ClipRate = 0.0
+	if got := m.quantize.evalLayerRisk(m.quantize.report.Layers[0]); got != "HIGH_RISK" {
+		t.Fatalf("expected HIGH_RISK under default strict threshold, got %s", got)
+	}
+	m.Update(keyRune('t'))
+	if !m.quantize.riskOpen {
+		t.Fatal("expected risk thresholds modal open after 't'")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // row 1 = Detection preset
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.quantize.riskCursor = 9 // Apply
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.quantize.riskOpen {
+		t.Fatal("expected risk thresholds modal closed after apply")
+	}
+	if got := m.quantize.evalLayerRisk(m.quantize.report.Layers[0]); got != "WARN" {
+		t.Fatalf("expected WARN under Detection/YOLO preset, got %s", got)
+	}
 }

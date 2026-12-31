@@ -157,6 +157,142 @@ type QuantizePlugin struct {
 	ovrBuf       string
 	draft        layerOverrideDraft
 	detailScroll int
+
+	// Histogram scale mode (default Log so clipping tails stand out)
+	histMode workbench.HistMode
+
+	// Configurable risk grading thresholds modal
+	riskThresh riskThresholds
+	riskDraft  riskThresholds
+	riskOpen   bool
+	riskCursor int
+	riskEdit   bool
+	riskBuf    string
+}
+
+type riskThresholds struct {
+	PassSQNR    float64
+	WarnSQNR    float64
+	PassCos     float64
+	WarnCos     float64
+	WarnClipPct float64
+	HighClipPct float64
+}
+
+func defaultRiskThresholds() riskThresholds {
+	return riskThresholds{
+		PassSQNR:    22.0,
+		WarnSQNR:    15.0,
+		PassCos:     0.995,
+		WarnCos:     0.980,
+		WarnClipPct: 1.0,
+		HighClipPct: 5.0,
+	}
+}
+
+func detectionRiskThresholds() riskThresholds {
+	return riskThresholds{
+		PassSQNR:    16.0,
+		WarnSQNR:    10.0,
+		PassCos:     0.985,
+		WarnCos:     0.950,
+		WarnClipPct: 2.0,
+		HighClipPct: 8.0,
+	}
+}
+
+func relaxedRiskThresholds() riskThresholds {
+	return riskThresholds{
+		PassSQNR:    12.0,
+		WarnSQNR:    7.0,
+		PassCos:     0.970,
+		WarnCos:     0.920,
+		WarnClipPct: 5.0,
+		HighClipPct: 12.0,
+	}
+}
+
+func (p *QuantizePlugin) evalLayerRisk(l quantreport.LayerMetrics) string {
+	t := p.riskThresh
+	clipPct := l.ClipRate * 100.0
+	if l.SQNRdB < t.WarnSQNR || l.CosineSim < t.WarnCos || clipPct > t.HighClipPct {
+		return "HIGH_RISK"
+	}
+	if l.SQNRdB < t.PassSQNR || l.CosineSim < t.PassCos || clipPct > t.WarnClipPct {
+		return "WARN"
+	}
+	return "PASS"
+}
+
+func (p *QuantizePlugin) riskCounts() (pass, warn, high int) {
+	if p.report == nil {
+		return 0, 0, 0
+	}
+	for _, l := range p.report.Layers {
+		switch p.evalLayerRisk(l) {
+		case "HIGH_RISK":
+			high++
+		case "WARN":
+			warn++
+		default:
+			pass++
+		}
+	}
+	return pass, warn, high
+}
+
+func (p *QuantizePlugin) syncStatusFromReport() {
+	if p.report == nil {
+		return
+	}
+	_, _, high := p.riskCounts()
+	if high > 0 {
+		p.status = workbench.StatusWarn
+	} else {
+		p.status = workbench.StatusPass
+	}
+}
+
+func (p *QuantizePlugin) openRiskModal() {
+	p.riskDraft = p.riskThresh
+	p.riskOpen = true
+	p.riskCursor = 0
+	p.riskEdit = false
+	p.riskBuf = ""
+}
+
+func (p *QuantizePlugin) cycleHistMode() {
+	p.histMode = (p.histMode + 1) % 3
+}
+
+func (p *QuantizePlugin) histModeLabel() string {
+	loc := p.host.Loc()
+	switch p.histMode {
+	case workbench.HistLog:
+		return loc.T("quant.hist.mode_log")
+	case workbench.HistDiff:
+		return loc.T("quant.hist.mode_diff")
+	default:
+		return loc.T("quant.hist.mode_linear")
+	}
+}
+
+func (p *QuantizePlugin) pickDiffBaseline() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_baseline"), p.outDir, workbench.PickerFile, []string{".json"}, func(sel string) tea.Cmd {
+		if sel == "" {
+			return nil
+		}
+		rep, err := quantreport.LoadReport(sel)
+		if err != nil {
+			p.host.SetError(err.Error())
+			p.host.Log("Load baseline report failed: " + err.Error())
+			return nil
+		}
+		p.prevReport = rep
+		p.diffMode = true
+		p.host.Log("Diff baseline loaded: " + sel)
+		return nil
+	})
 }
 
 func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
@@ -174,6 +310,9 @@ func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
 		showDetail:   true,
 		showSQNR:     true,
 		showHist:     true,
+		histMode:     workbench.HistLog,
+		riskThresh:   defaultRiskThresholds(),
+		riskDraft:    defaultRiskThresholds(),
 		chartZoom:    1,
 		lastClickRow: -1,
 		setupTree:    workbench.Leaf("quant_setup"),
@@ -224,7 +363,9 @@ func (p *QuantizePlugin) ID() string                            { return "quanti
 func (p *QuantizePlugin) Title(loc workbench.Translator) string { return loc.T("nav.quantize") }
 func (p *QuantizePlugin) Status() workbench.StepStatus          { return p.status }
 func (p *QuantizePlugin) Init(host workbench.WorkbenchHost)     { p.host = host }
-func (p *QuantizePlugin) HasBlockingInput() bool                { return p.ovrOpen || p.searchMode || p.cfgEdit }
+func (p *QuantizePlugin) HasBlockingInput() bool {
+	return p.ovrOpen || p.riskOpen || p.searchMode || p.cfgEdit
+}
 
 func (p *QuantizePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 	if p.showConfig || p.report == nil {
@@ -289,6 +430,8 @@ func (p *QuantizePlugin) Actions() []workbench.ActionSpec {
 		{ID: "quant.filter", Scope: "page:quantize", Key: "f", MenuRune: 'f', LabelKey: "action.filter", DescKey: "desc.quant_filter", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.filterMode = (p.filterMode + 1) % 5; p.cursor = 0; return nil }},
 		{ID: "quant.search", Scope: "page:quantize", Key: "/", MenuRune: '/', LabelKey: "action.search", DescKey: "desc.quant_search", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.searchMode = true; return nil }},
 		{ID: "quant.diff", Scope: "page:quantize", Key: "d", MenuRune: 'd', LabelKey: "action.diff", DescKey: "desc.quant_diff", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.diffMode = !p.diffMode; return nil }},
+		{ID: "quant.hist.mode", Scope: "page:quantize", Key: "m", MenuRune: 'm', LabelKey: "action.hist_mode", DescKey: "desc.hist_mode", Category: "chart", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.cycleHistMode(); return nil }},
+		{ID: "quant.risk.thresholds", Scope: "page:quantize", Key: "t", MenuRune: 't', LabelKey: "action.risk_thresholds", DescKey: "desc.risk_thresholds", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.openRiskModal(); return nil }},
 		{ID: "quant.export", Scope: "page:quantize", Key: "e", MenuRune: 'e', LabelKey: "action.export_report", DescKey: "desc.quant_export", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.exportReport(); return nil }},
 		{ID: "quant.bind", Scope: "page:quantize", Key: "b", MenuRune: 'b', LabelKey: "action.bind_compile", DescKey: "desc.quant_bind", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.bindToCompile(); return nil }},
 		{ID: "quant.clear_ovr", Scope: "page:quantize", Key: "x", MenuRune: 'x', LabelKey: "menu.item.clear_overrides", DescKey: "desc.quant_clear_ovr", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
@@ -316,6 +459,9 @@ func (p *QuantizePlugin) ContextMenu() *workbench.ContextMenuSpec {
 			{Key: 'q', Label: loc.T("menu.item.pane_sqnr"), Checked: &ss, Run: func() tea.Cmd { p.showSQNR = !p.showSQNR; p.host.RefreshLayout(); return nil }},
 			{Key: 'h', Label: loc.T("menu.item.pane_hist"), Checked: &sh, Run: func() tea.Cmd { p.showHist = !p.showHist; p.host.RefreshLayout(); return nil }},
 			{Key: 'o', Label: loc.T("menu.item.reconfigure"), Run: func() tea.Cmd { p.toggleConfigView(); return nil }},
+			{Key: 'm', Label: loc.T("menu.item.hist_mode"), Detail: p.histModeLabel(), Run: func() tea.Cmd { p.cycleHistMode(); return nil }},
+			{Key: 't', Label: loc.T("menu.item.risk_thresholds"), Run: func() tea.Cmd { p.openRiskModal(); return nil }},
+			{Key: 'c', Label: loc.T("menu.item.pick_baseline"), Run: func() tea.Cmd { p.pickDiffBaseline(); return nil }},
 			{Key: 'f', Label: loc.T("menu.item.force_full_quant"), Run: func() tea.Cmd { return p.StartQuantizeFull() }},
 			{Key: 'x', Label: loc.T("menu.item.clear_overrides"), Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
 		},
@@ -388,7 +534,26 @@ func (p *QuantizePlugin) exportReport() {
 	if p.htmlPath == "" {
 		p.htmlPath = filepath.Join(p.outDir, "quant_report.html")
 	}
-	if err := quantreport.WriteHTML(p.report, p.htmlPath); err != nil {
+	// Apply active risk thresholds onto a shallow copy so exported HTML matches TUI grading
+	exp := *p.report
+	exp.Layers = make([]quantreport.LayerMetrics, len(p.report.Layers))
+	var pc, wc, hc int
+	for i, l := range p.report.Layers {
+		l.RiskLevel = p.evalLayerRisk(l)
+		switch l.RiskLevel {
+		case "HIGH_RISK":
+			hc++
+		case "WARN":
+			wc++
+		default:
+			pc++
+		}
+		exp.Layers[i] = l
+	}
+	exp.Summary.PassCount = pc
+	exp.Summary.WarnCount = wc
+	exp.Summary.HighRiskCount = hc
+	if err := quantreport.WriteHTML(&exp, p.htmlPath); err != nil {
 		p.host.SetError(err.Error())
 		p.host.Log("Export HTML failed: " + err.Error())
 		return
@@ -652,13 +817,14 @@ func (p *QuantizePlugin) filteredLayers() []quantreport.LayerMetrics {
 			continue
 		}
 		_, hasLocalOv := p.overrides[l.Name]
+		risk := p.evalLayerRisk(l)
 		switch p.filterMode {
 		case qFilterRisk:
-			if l.RiskLevel != "WARN" && l.RiskLevel != "HIGH_RISK" {
+			if risk != "WARN" && risk != "HIGH_RISK" {
 				continue
 			}
 		case qFilterHigh:
-			if l.RiskLevel != "HIGH_RISK" {
+			if risk != "HIGH_RISK" {
 				continue
 			}
 		case qFilterOverridden:
@@ -689,6 +855,9 @@ func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, te
 	key := msg.String()
 	if p.ovrOpen {
 		return true, p.handleOverrideKey(msg)
+	}
+	if p.riskOpen {
+		return true, p.handleRiskKey(msg)
 	}
 	if p.searchMode {
 		switch key {
@@ -784,6 +953,12 @@ func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, te
 		return true, nil
 	case "d":
 		p.diffMode = !p.diffMode
+		return true, nil
+	case "m":
+		p.cycleHistMode()
+		return true, nil
+	case "t":
+		p.openRiskModal()
 		return true, nil
 	case "g":
 		// Quick toggle histogram pane visibility
@@ -1154,6 +1329,12 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		}
 	}
 
+	// Histogram pane top-border click cycles Log / Diff / Linear scale
+	if ev.PaneID == "quant_hist" && p.report != nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+		p.cycleHistMode()
+		return nil
+	}
+
 	// Chart zoom wheel, top-border click & drag pan
 	if ev.PaneID == "quant_sqnr" && p.report != nil {
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
@@ -1213,8 +1394,159 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	return nil
 }
 
-	// HandleModalMouse handles mouse strictly inside the Per-Layer Override modal (zero bleed-through).
+func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
+	key := msg.String()
+	if p.riskEdit {
+		switch key {
+		case "esc":
+			p.riskEdit = false
+			p.riskBuf = ""
+		case "enter":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(p.riskBuf), 64); err == nil {
+				switch p.riskCursor {
+				case 3:
+					p.riskDraft.PassSQNR = f
+				case 4:
+					p.riskDraft.WarnSQNR = f
+				case 5:
+					if f > 0 && f <= 1 {
+						p.riskDraft.PassCos = f
+					}
+				case 6:
+					if f > 0 && f <= 1 {
+						p.riskDraft.WarnCos = f
+					}
+				case 7:
+					if f >= 0 && f <= 100 {
+						p.riskDraft.WarnClipPct = f
+					}
+				case 8:
+					if f >= 0 && f <= 100 {
+						p.riskDraft.HighClipPct = f
+					}
+				}
+			}
+			p.riskEdit = false
+			p.riskBuf = ""
+		case "backspace":
+			r := []rune(p.riskBuf)
+			if len(r) > 0 {
+				p.riskBuf = string(r[:len(r)-1])
+			}
+		default:
+			for _, r := range msg.Runes {
+				if (r >= '0' && r <= '9') || r == '.' || r == '-' {
+					p.riskBuf += string(r)
+				}
+			}
+		}
+		return nil
+	}
+	switch key {
+	case "esc", "q":
+		p.riskOpen = false
+	case "up", "k":
+		if p.riskCursor > 0 {
+			p.riskCursor--
+		}
+	case "down", "j":
+		if p.riskCursor < 10 {
+			p.riskCursor++
+		}
+	case "enter", " ":
+		switch p.riskCursor {
+		case 0:
+			p.riskDraft = defaultRiskThresholds()
+		case 1:
+			p.riskDraft = detectionRiskThresholds()
+		case 2:
+			p.riskDraft = relaxedRiskThresholds()
+		case 3:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.PassSQNR, 'f', -1, 64)
+		case 4:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.WarnSQNR, 'f', -1, 64)
+		case 5:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.PassCos, 'f', -1, 64)
+		case 6:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.WarnCos, 'f', -1, 64)
+		case 7:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.WarnClipPct, 'f', -1, 64)
+		case 8:
+			p.riskEdit = true
+			p.riskBuf = strconv.FormatFloat(p.riskDraft.HighClipPct, 'f', -1, 64)
+		case 9:
+			p.riskThresh = p.riskDraft
+			p.syncStatusFromReport()
+			p.riskOpen = false
+		case 10:
+			p.riskThresh = defaultRiskThresholds()
+			p.riskDraft = p.riskThresh
+			p.syncStatusFromReport()
+			p.riskOpen = false
+		}
+	}
+	return nil
+}
+
+// HandleModalMouse handles mouse strictly inside the active modal (zero bleed-through).
 func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
+	if p.riskOpen {
+		mw := minInt(66, maxInt(44, w-6))
+		mh := 17 // 15 lines + 2 border
+		mx := maxInt(0, (w-mw)/2)
+		my := maxInt(0, (h-mh)/2)
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			p.riskEdit = false
+			p.riskBuf = ""
+			if msg.Button == tea.MouseButtonWheelUp && p.riskCursor > 0 {
+				p.riskCursor--
+			} else if msg.Button == tea.MouseButtonWheelDown && p.riskCursor < 10 {
+				p.riskCursor++
+			}
+			return nil
+		}
+		if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+			return nil
+		}
+		if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+			p.riskOpen = false
+			p.riskEdit = false
+			p.riskBuf = ""
+			return nil
+		}
+		localY := msg.Y - my
+		localX := msg.X - mx
+		if localY == 0 && localX >= mw-9 {
+			p.riskOpen = false
+			p.riskEdit = false
+			p.riskBuf = ""
+			return nil
+		}
+		// 1=row0, 2=row1, 3=row2, 4=div, 5..10=rows3..8, 11=div, 12=row9(apply), 13=row10(reset)
+		mapped := -1
+		switch localY {
+		case 1, 2, 3:
+			mapped = localY - 1
+		case 5, 6, 7, 8, 9, 10:
+			mapped = localY - 2
+		case 12:
+			mapped = 9
+		case 13:
+			mapped = 10
+		}
+		if mapped >= 0 {
+			p.riskEdit = false
+			p.riskBuf = ""
+			p.riskCursor = mapped
+			p.handleRiskKey(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+		return nil
+	}
 	if !p.ovrOpen {
 		return nil
 	}
@@ -1450,12 +1782,13 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 	ascii := p.host.ASCIIMode()
 	s := p.report.Summary
 
+	passCnt, warnCnt, highCnt := p.riskCounts()
 	sqnrCol := workbench.GradientColor(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/35.0)), true)
 	sqnrTxt := lipgloss.NewStyle().Foreground(sqnrCol).Bold(true).Render(fmt.Sprintf("%.2fdB", s.OutputSQNRdB))
 	riskTxt := fmt.Sprintf("%s/%s/%s",
-		fg(th.Green, true).Render(fmt.Sprintf("%dP", s.PassCount)),
-		fg(th.Amber, true).Render(fmt.Sprintf("%dW", s.WarnCount)),
-		fg(th.Red, true).Render(fmt.Sprintf("%dH", s.HighRiskCount)))
+		fg(th.Green, true).Render(fmt.Sprintf("%dP", passCnt)),
+		fg(th.Amber, true).Render(fmt.Sprintf("%dW", warnCnt)),
+		fg(th.Red, true).Render(fmt.Sprintf("%dH", highCnt)))
 	bar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/40.0)), 8, true, th, ascii)
 	line := fmt.Sprintf("%s %d(%s) │ OUT %s %s Cos %.4f │ %s",
 		loc.T("quant.kpi.cal"), s.CalibSamples, s.ActMethod, sqnrTxt, bar, s.OutputCosineSim, riskTxt)
@@ -1531,11 +1864,22 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 
 	nameW := maxInt(10, innerW-40)
 	if p.diffMode && diffMap != nil {
-		lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate(
-			fmt.Sprintf("  %-3s %-*s %7s %7s %7s %-4s", "#", nameW, loc.T("quant.col.layer"), loc.T("quant.col.base"), loc.T("quant.col.cur"), "ΔSQNR", loc.T("quant.col.risk")), innerW)))
+		hdr := "  " + workbench.PadRight("#", 3) + " " +
+			workbench.PadRight(workbench.Truncate(loc.T("quant.col.layer"), nameW), nameW) + " " +
+			workbench.PadLeft(loc.T("quant.col.base"), 7) + " " +
+			workbench.PadLeft(loc.T("quant.col.cur"), 7) + " " +
+			workbench.PadLeft("ΔSQNR", 7) + " " +
+			workbench.PadRight(loc.T("quant.col.risk"), 4)
+		lines = append(lines, fg(th.Muted, false).Render(hdr))
 	} else {
-		lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate(
-			fmt.Sprintf("  %-3s %-*s %-6s %6s %6s %6s %-4s", "#", nameW, loc.T("quant.col.layer"), loc.T("quant.col.op"), "SQNR", "Cos", "Clip%", loc.T("quant.col.risk")), innerW)))
+		hdr := "  " + workbench.PadRight("#", 3) + " " +
+			workbench.PadRight(workbench.Truncate(loc.T("quant.col.layer"), nameW), nameW) + " " +
+			workbench.PadRight(loc.T("quant.col.op"), 6) + " " +
+			workbench.PadLeft("SQNR", 6) + " " +
+			workbench.PadLeft("Cos", 6) + " " +
+			workbench.PadLeft("Clip%", 6) + " " +
+			workbench.PadRight(loc.T("quant.col.risk"), 4)
+		lines = append(lines, fg(th.Muted, false).Render(hdr))
 	}
 	divCh := "─"
 	if ascii {
@@ -1560,6 +1904,7 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 			dispName = workbench.Marquee(l.Name+tag, nameW, p.host.UITick())
 		}
 		var row string
+		risk := p.evalLayerRisk(l)
 		if p.diffMode && diffMap != nil {
 			dl := diffMap[l.Name]
 			dCol := th.Green
@@ -1571,12 +1916,12 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 			row = fmt.Sprintf("%s%-3d %s %7.2f %7.2f %s %s",
 				ptr, l.OpIdx, workbench.PadRight(dispName, nameW),
 				dl.BaseSQNRdB, dl.CurSQNRdB, fg(dCol, false).Render(fmt.Sprintf("%+7.2f", dl.DeltaSQNRdB)),
-				p.riskBadge(l.RiskLevel))
+				p.riskBadge(risk))
 		} else {
 			sqCol := workbench.GradientColor(math.Min(1.0, math.Max(0.0, l.SQNRdB/35.0)), true)
 			row = fmt.Sprintf("%s%-3d %s %-6s %s %6.4f %5.1f%% %s",
 				ptr, l.OpIdx, workbench.PadRight(dispName, nameW), workbench.Truncate(l.OpType, 6),
-				fg(sqCol, false).Render(fmt.Sprintf("%6.2f", l.SQNRdB)), l.CosineSim, l.ClipRate*100.0, p.riskBadge(l.RiskLevel))
+				fg(sqCol, false).Render(fmt.Sprintf("%6.2f", l.SQNRdB)), l.CosineSim, l.ClipRate*100.0, p.riskBadge(risk))
 		}
 		if i == p.cursor {
 			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(row, 0, innerW), innerW))
@@ -1613,7 +1958,7 @@ func (p *QuantizePlugin) renderDetailPane(w, h int, focused bool) string {
 	barW := maxInt(6, minInt(16, innerW-32))
 	utilBar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, l.DynamicRangeUtil)), barW, true, th, ascii)
 	lines := []string{
-		fmt.Sprintf("#%d %s (%s) %s", l.OpIdx, fg(th.Accent, true).Render(l.Name), l.OpType, p.riskBadge(l.RiskLevel)),
+		fmt.Sprintf("#%d %s (%s) %s", l.OpIdx, fg(th.Accent, true).Render(l.Name), l.OpType, p.riskBadge(p.evalLayerRisk(l))),
 		fmt.Sprintf("Scale %.2e · Sh %d · MSE %.2e · Max %.3f", l.OutScale, l.Shift, l.MSE, l.MaxAbsErr),
 		fmt.Sprintf("%s %s %3.0f%%  Clip %.2f%%  Sat %.2f%%", loc.T("quant.detail.util"), utilBar, l.DynamicRangeUtil*100.0, l.ClipRate*100.0, l.SaturationRate*100.0),
 		fmt.Sprintf("WP486 %d · %s: %s", l.WP486ClampedCount, loc.T("quant.detail.override"), ovTxt),
@@ -1669,17 +2014,84 @@ func (p *QuantizePlugin) renderHistPane(w, h int, focused bool) string {
 		return workbench.TitledBox(loc.T("quant.pane.hist"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
 	}
 	l := layers[p.cursor]
-	hist := workbench.DualHistogramChart(l.FP32Hist, l.INT8Hist, innerW, chartH, th, ascii)
-	legend := fmt.Sprintf("%s FP32  %s INT8  %s %s │ [%.2f, %.2f]",
-		fg(th.Accent, false).Render("■"),
-		fg(th.Amber, false).Render("■"),
-		fg(th.Green, false).Render("■"),
-		loc.T("quant.chart.overlap"),
-		l.HistLo, l.HistHi)
-	return workbench.TitledBox(loc.T("quant.pane.hist"), fmt.Sprintf("#%d", l.OpIdx), hist+"\n"+workbench.SliceColumns(legend, 0, innerW), w, h, focused, th, ascii)
+	hist := workbench.DualHistogramChartMode(l.FP32Hist, l.INT8Hist, innerW, chartH, p.histMode, th, ascii)
+	var legend string
+	if p.histMode == workbench.HistDiff {
+		maxAbs := 0.0
+		for i := range l.FP32Hist {
+			iv := 0.0
+			if i < len(l.INT8Hist) {
+				iv = l.INT8Hist[i]
+			}
+			if d := math.Abs(iv - l.FP32Hist[i]); d > maxAbs {
+				maxAbs = d
+			}
+		}
+		legend = fmt.Sprintf("%s INT8>FP32  %s FP32>INT8 │ Δmax %.2f%% │ [%.2f, %.2f]",
+			fg(th.Amber, false).Render("■"),
+			fg(th.Accent, false).Render("■"),
+			maxAbs*100.0, l.HistLo, l.HistHi)
+	} else {
+		legend = fmt.Sprintf("%s FP32  %s INT8  %s %s │ %s │ [%.2f, %.2f]",
+			fg(th.Accent, false).Render("■"),
+			fg(th.Amber, false).Render("■"),
+			fg(th.Green, false).Render("■"),
+			loc.T("quant.chart.overlap"),
+			p.histModeLabel(),
+			l.HistLo, l.HistHi)
+	}
+	meta := fmt.Sprintf("#%d %s", l.OpIdx, workbench.Mnemonic(p.histModeLabel(), 'm', th, false))
+	return workbench.TitledBox(loc.T("quant.pane.hist"), meta, hist+"\n"+legend, w, h, focused, th, ascii)
 }
 
 func (p *QuantizePlugin) RenderModal(w, _ int) string {
+	if p.riskOpen {
+		th := p.host.Theme()
+		loc := p.host.Loc()
+		ascii := p.host.ASCIIMode()
+		mw := minInt(66, maxInt(44, w-6))
+		innerW := mw - 4
+		divCh := "─"
+		if ascii {
+			divCh = "-"
+		}
+		valAvail := maxInt(6, innerW-(2+24+3))
+		row := func(idx int, label, val string) string {
+			ptr := "  "
+			if p.riskCursor == idx {
+				ptr = "▸ "
+			}
+			if p.riskCursor == idx && p.riskEdit && idx >= 3 && idx <= 8 {
+				val = workbench.TailFit(p.riskBuf, maxInt(4, valAvail-1)) + "█"
+			}
+			txt := ptr + workbench.PadRight(label, 24) + " : " + val
+			if val == "" {
+				txt = ptr + label
+			}
+			if p.riskCursor == idx {
+				return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
+			}
+			return txt
+		}
+		d := p.riskDraft
+		lines := []string{
+			row(0, loc.T("quant.risk.preset_strict"), ""),
+			row(1, loc.T("quant.risk.preset_det"), ""),
+			row(2, loc.T("quant.risk.preset_relaxed"), ""),
+			fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+			row(3, loc.T("quant.risk.pass_sqnr"), strconv.FormatFloat(d.PassSQNR, 'f', -1, 64)),
+			row(4, loc.T("quant.risk.warn_sqnr"), strconv.FormatFloat(d.WarnSQNR, 'f', -1, 64)),
+			row(5, loc.T("quant.risk.pass_cos"), strconv.FormatFloat(d.PassCos, 'f', -1, 64)),
+			row(6, loc.T("quant.risk.warn_cos"), strconv.FormatFloat(d.WarnCos, 'f', -1, 64)),
+			row(7, loc.T("quant.risk.warn_clip"), strconv.FormatFloat(d.WarnClipPct, 'f', -1, 64)),
+			row(8, loc.T("quant.risk.high_clip"), strconv.FormatFloat(d.HighClipPct, 'f', -1, 64)),
+			fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+			row(9, loc.T("quant.risk.apply"), "⏎"),
+			row(10, loc.T("quant.risk.reset"), "⏎"),
+			fg(th.Dim, false).Render(loc.T("quant.risk.hint")),
+		}
+		return workbench.TitledBox(loc.T("quant.risk.modal_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
+	}
 	if !p.ovrOpen {
 		return ""
 	}

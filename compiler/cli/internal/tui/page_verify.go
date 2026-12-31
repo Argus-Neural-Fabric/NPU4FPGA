@@ -200,8 +200,12 @@ func (p *VerifyPlugin) RenderPane(paneID string, w, h int, focused bool) string 
 	if ascii {
 		divCh = "-"
 	}
+	hdr := "  " + workbench.PadRight(loc.T("verify.col.tensor"), 36) + " " +
+		workbench.PadLeft(loc.T("verify.col.bytes"), 16) + " " +
+		workbench.PadLeft(loc.T("verify.col.mismatch"), 14) + " " +
+		loc.T("verify.col.status")
 	lines := []string{
-		fg(th.Muted, false).Render(workbench.Truncate(fmt.Sprintf("  %-36s %16s %14s %s", loc.T("verify.col.tensor"), loc.T("verify.col.bytes"), loc.T("verify.col.mismatch"), loc.T("verify.col.status")), innerW)),
+		fg(th.Muted, false).Render(hdr),
 		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
 	}
 	rawOuts, _ := p.s.VerifyRes["outputs"].([]any)
