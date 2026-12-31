@@ -53,6 +53,28 @@ func newCompilePlugin(s *CompilerSession) *CompilePlugin {
 func (p *CompilePlugin) ID() string                            { return "compile" }
 func (p *CompilePlugin) Title(loc workbench.Translator) string { return loc.T("nav.compile") }
 func (p *CompilePlugin) Status() workbench.StepStatus          { return p.status }
+
+// ProfilePolicyName returns the persistent config string for the current profile binding policy.
+func (p *CompilePlugin) ProfilePolicyName() string {
+	if p.profilePolicy == profilePolicyKeepManual {
+		return "keep_manual"
+	}
+	return "auto_latest"
+}
+
+// SetProfilePolicyByName applies a persistent config profile binding policy string.
+func (p *CompilePlugin) SetProfilePolicyByName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "auto_latest":
+		p.profilePolicy = profilePolicyAutoLatest
+		return true
+	case "keep_manual":
+		p.profilePolicy = profilePolicyKeepManual
+		return true
+	default:
+		return false
+	}
+}
 func (p *CompilePlugin) Init(host workbench.WorkbenchHost) {
 	p.host = host
 	host.Bus().Subscribe("quant.profile_bound", func(v any) {

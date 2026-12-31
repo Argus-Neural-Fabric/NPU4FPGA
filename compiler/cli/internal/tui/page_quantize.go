@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/calibprep"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/config"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
@@ -363,6 +364,126 @@ func (p *QuantizePlugin) ID() string                            { return "quanti
 func (p *QuantizePlugin) Title(loc workbench.Translator) string { return loc.T("nav.quantize") }
 func (p *QuantizePlugin) Status() workbench.StepStatus          { return p.status }
 func (p *QuantizePlugin) Init(host workbench.WorkbenchHost)     { p.host = host }
+
+// ExportConfig snapshots persistable Quantize preferences.
+func (p *QuantizePlugin) ExportConfig() config.QuantizeConfig {
+	layout := "4pane"
+	switch p.presetLayout {
+	case qLayout3Pane:
+		layout = "3pane"
+	case qLayout2Pane:
+		layout = "2pane"
+	}
+	hm := "log"
+	switch p.histMode {
+	case workbench.HistDiff:
+		hm = "diff"
+	case workbench.HistLinear:
+		hm = "linear"
+	}
+	useCache := p.useCache
+	preset := p.preset
+	actMethod := p.actMethod
+	pct := p.percentile
+	wMethod := p.weightMethod
+	maxS := p.maxSamples
+	bc := p.biasCorrection
+	cle := p.cle
+	sens := p.sensitivity
+	rt := p.riskThresh
+	return config.QuantizeConfig{
+		LayoutPreset:     &layout,
+		HistogramMode:    &hm,
+		IncrementalCache: &useCache,
+		ImagePreset:      &preset,
+		ActivationMethod: &actMethod,
+		Percentile:       &pct,
+		WeightMethod:     &wMethod,
+		MaxSamples:       &maxS,
+		BiasCorrection:   &bc,
+		CLE:              &cle,
+		Sensitivity:      &sens,
+		RiskThresholds: config.RiskThresholdsConfig{
+			PassSQNRdB:  &rt.PassSQNR,
+			WarnSQNRdB:  &rt.WarnSQNR,
+			PassCosine:  &rt.PassCos,
+			WarnCosine:  &rt.WarnCos,
+			WarnClipPct: &rt.WarnClipPct,
+			HighClipPct: &rt.HighClipPct,
+		},
+	}
+}
+
+// ApplyConfig overlays non-nil persistent Quantize preferences.
+func (p *QuantizePlugin) ApplyConfig(cfg config.QuantizeConfig) {
+	if cfg.LayoutPreset != nil {
+		switch *cfg.LayoutPreset {
+		case "2pane":
+			p.setLayoutPreset(qLayout2Pane)
+		case "3pane":
+			p.setLayoutPreset(qLayout3Pane)
+		case "4pane":
+			p.setLayoutPreset(qLayout4Pane)
+		}
+	}
+	if cfg.HistogramMode != nil {
+		switch *cfg.HistogramMode {
+		case "linear":
+			p.histMode = workbench.HistLinear
+		case "diff":
+			p.histMode = workbench.HistDiff
+		case "log":
+			p.histMode = workbench.HistLog
+		}
+	}
+	if cfg.IncrementalCache != nil {
+		p.useCache = *cfg.IncrementalCache
+	}
+	if cfg.ImagePreset != nil {
+		p.preset = *cfg.ImagePreset
+	}
+	if cfg.ActivationMethod != nil {
+		p.actMethod = *cfg.ActivationMethod
+	}
+	if cfg.Percentile != nil {
+		p.percentile = *cfg.Percentile
+	}
+	if cfg.WeightMethod != nil {
+		p.weightMethod = *cfg.WeightMethod
+	}
+	if cfg.MaxSamples != nil {
+		p.maxSamples = *cfg.MaxSamples
+	}
+	if cfg.BiasCorrection != nil {
+		p.biasCorrection = *cfg.BiasCorrection
+	}
+	if cfg.CLE != nil {
+		p.cle = *cfg.CLE
+	}
+	if cfg.Sensitivity != nil {
+		p.sensitivity = *cfg.Sensitivity
+	}
+	if cfg.RiskThresholds.PassSQNRdB != nil {
+		p.riskThresh.PassSQNR = *cfg.RiskThresholds.PassSQNRdB
+	}
+	if cfg.RiskThresholds.WarnSQNRdB != nil {
+		p.riskThresh.WarnSQNR = *cfg.RiskThresholds.WarnSQNRdB
+	}
+	if cfg.RiskThresholds.PassCosine != nil {
+		p.riskThresh.PassCos = *cfg.RiskThresholds.PassCosine
+	}
+	if cfg.RiskThresholds.WarnCosine != nil {
+		p.riskThresh.WarnCos = *cfg.RiskThresholds.WarnCosine
+	}
+	if cfg.RiskThresholds.WarnClipPct != nil {
+		p.riskThresh.WarnClipPct = *cfg.RiskThresholds.WarnClipPct
+	}
+	if cfg.RiskThresholds.HighClipPct != nil {
+		p.riskThresh.HighClipPct = *cfg.RiskThresholds.HighClipPct
+	}
+	p.riskDraft = p.riskThresh
+	p.syncStatusFromReport()
+}
 func (p *QuantizePlugin) HasBlockingInput() bool {
 	return p.ovrOpen || p.riskOpen || p.searchMode || p.cfgEdit
 }

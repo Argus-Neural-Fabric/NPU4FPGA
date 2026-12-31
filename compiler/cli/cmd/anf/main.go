@@ -14,6 +14,7 @@ import (
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/calibprep"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/config"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
@@ -110,6 +111,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-freq":                  true,
 		"--bundle":               true,
 		"-bundle":                true,
+		"--project":              true,
+		"-project":               true,
 		"--hw-manifest":          true,
 		"-hw-manifest":           true,
 		"--param":                true,
@@ -230,6 +233,7 @@ func main() {
 	freq := fs.Float64("freq", 250.0, "PL clock MHz")
 	verify := fs.Bool("verify", false, "Run VM verification after compile")
 	bundleDir := fs.String("bundle", "", "Bundle directory for analyze/verify/compat")
+	projectPath := fs.String("project", "", "Project directory, anf_project.json, or .anfproj.zip archive")
 	hwManifest := fs.String("hw-manifest", "", "Hardware fingerprint manifest (.hw_manifest.json)")
 	ignoreCompat := fs.Bool("ignore-compat", false, "Override compatibility gates with loud warnings")
 	asJSON := fs.Bool("json", false, "Print machine-readable JSON output")
@@ -242,7 +246,9 @@ func main() {
 		os.Exit(2)
 	}
 	var threshold *float64
+	visited := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
 		if f.Name == "nms-threshold" {
 			threshold = nmsThreshold
 		}
@@ -251,7 +257,13 @@ func main() {
 		sub = "version"
 	}
 
-	loc, err := i18n.NewBundle(*localesDir, *lang)
+	cfgRes := config.LoadDefault()
+	preferredLang := *lang
+	if !visited["lang"] && cfgRes.Effective.Settings.Language != nil && *cfgRes.Effective.Settings.Language != "" {
+		preferredLang = *cfgRes.Effective.Settings.Language
+	}
+
+	loc, err := i18n.NewBundle(*localesDir, preferredLang)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "i18n error: %v\n", err)
 		os.Exit(1)
@@ -703,15 +715,33 @@ func main() {
 			os.Exit(2)
 		}
 		model := tui.NewModel(client, schema, loc, *onnxPath, *outDir)
+		// Apply layered persistent config BEFORE explicit CLI flags (Builtin < Global < Workspace < CLI).
+		_ = model.ApplyPersistentConfig(cfgRes)
+		if visited["target"] && schema != nil {
+			for i, t := range schema.Targets {
+				if t.ID == *target {
+					model.Session.TargetIdx = i
+					model.Session.ResetParamsFromSchema()
+					break
+				}
+			}
+		}
 		if *pipeline != "auto" && *pipeline != "classification" && *pipeline != "detection" {
 			fatal(loc, fmt.Errorf("unknown pipeline %q", *pipeline))
 		}
 		if threshold != nil && !(*threshold > 0 && *threshold < 1) {
 			fatal(loc, fmt.Errorf("%s", loc.T("error.nms_threshold")))
 		}
-		model.SetPipelineOptions(*pipeline, *compactHeads, threshold)
-		model.SetIgnoreCompat(*ignoreCompat)
-		model.SetASCIIMode(*asciiTUI)
+		if visited["pipeline"] || visited["compact-heads"] || threshold != nil {
+			model.SetPipelineOptions(*pipeline, *compactHeads, threshold)
+		}
+		if visited["ignore-compat"] {
+			model.SetIgnoreCompat(*ignoreCompat)
+		}
+		if visited["ascii"] {
+			model.SetASCIIMode(*asciiTUI)
+		}
+		_ = projectPath // wired to model.OpenProjectPath in Step 3
 		p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 		if _, err := p.Run(); err != nil {
 			fatal(loc, err)

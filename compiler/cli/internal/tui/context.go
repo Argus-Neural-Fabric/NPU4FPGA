@@ -49,6 +49,7 @@ type CompilerSession struct {
 	Schema           *coreclient.SchemaDocument
 	TargetIdx        int
 	Loc              *i18n.Bundle
+	WorkDir          string
 	IgnoreCompat     bool
 	CompatBundleDir  string
 	CompatHWManifest string

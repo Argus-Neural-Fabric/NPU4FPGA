@@ -33,6 +33,35 @@ func (p *HomePlugin) ID() string                               { return "home" }
 func (p *HomePlugin) Title(loc workbench.Translator) string    { return loc.T("nav.home") }
 func (p *HomePlugin) Status() workbench.StepStatus             { return workbench.StatusIdle }
 func (p *HomePlugin) Init(host workbench.WorkbenchHost)        { p.host = host }
+
+// BannerModeName returns the persistent config string for the current Home banner mode.
+func (p *HomePlugin) BannerModeName() string {
+	switch p.bannerMode {
+	case HomeBannerTextOnly:
+		return "text_only"
+	case HomeBannerOff:
+		return "off"
+	default:
+		return "icon_and_text"
+	}
+}
+
+// SetBannerModeByName applies a persistent config Home banner mode name.
+func (p *HomePlugin) SetBannerModeByName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "icon_and_text":
+		p.bannerMode = HomeBannerIconAndText
+		return true
+	case "text_only":
+		p.bannerMode = HomeBannerTextOnly
+		return true
+	case "off":
+		p.bannerMode = HomeBannerOff
+		return true
+	default:
+		return false
+	}
+}
 func (p *HomePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 	return p.tree, map[string]bool{"home_canvas": true}
 }

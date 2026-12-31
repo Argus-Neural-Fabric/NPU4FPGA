@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -29,10 +30,12 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 	if initialOut == "" {
 		initialOut = "./bundle_out"
 	}
+	wd, _ := os.Getwd()
 	s := &CompilerSession{
 		Client:          client,
 		Schema:          schema,
 		Loc:             loc,
+		WorkDir:         wd,
 		ONNXPath:        initialONNX,
 		OutDir:          initialOut,
 		Params:          make(map[string]any),
@@ -158,6 +161,20 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					s.RunCompatAnalysis()
 					return nil
 				}},
+				{Key: 'c', Label: loc.T("menu.item.open_config"), Detail: ".anf", Run: func() tea.Cmd {
+					return m.OpenConfigInEditor()
+				}},
+				{Key: 's', Label: loc.T("menu.item.save_config_ws"), Run: func() tea.Cmd {
+					_ = m.SavePersistentConfig(false)
+					return nil
+				}},
+				{Key: 'u', Label: loc.T("menu.item.save_config_global"), Run: func() tea.Cmd {
+					_ = m.SavePersistentConfig(true)
+					return nil
+				}},
+				{Key: 'r', Label: loc.T("menu.item.reload_config"), Run: func() tea.Cmd {
+					return m.ReloadPersistentConfig()
+				}},
 			}
 		},
 	})
@@ -212,6 +229,13 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if ed, ok := msg.(configEditorDoneMsg); ok {
+		if ed.err != nil {
+			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": ed.err.Error()}))
+			m.WB.SetError(ed.err.Error())
+		}
+		return m, m.ReloadPersistentConfig()
+	}
 	_, cmd := m.WB.Update(msg)
 	return m, cmd
 }
