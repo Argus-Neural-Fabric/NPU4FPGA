@@ -231,7 +231,9 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **Full-Viewport Workbench Shell:**
-  - **Top Menu Bar (`F` / `V` / `T` / `H`):** Uppercase inline-highlighted dropdown menus (mouse clickable, `←`/`→` slide between open menus). **View** controls Navigator visibility, Detail side-panel visibility, Log drawer mode, Focus mode, 6 color themes (`Slate Cyan`, `Tokyo Night`, `Cyberpunk`, `Macaron`, `Terminal Native`, `High Contrast`), Mouse toggle, ASCII fallback (`--ascii`), and live `zh-CN` ↔ `en-US` switching.
+  - **Top Menu Bar (`F` / `E` / `V` / `T` / `S` / `H` + contextual accent menu):** Uppercase toggleable dropdown menus (press the same key again to close, `←`/`→` to slide). **Edit** collects all current-page actions; **View** handles window/pane layout; **Settings** holds theme, language, mouse, and ASCII preferences; contextual accent menus (e.g. **Quantize (`X`)**) appear only on relevant pages.
+  - **Reusable Plugin Shell (`pkg/workbench`):** Built around a decoupled `PagePlugin` contract, `EventBus`, `SplitTree` resizable tiling engine (drag dividers / double-click reset / `[` `]` / `Alt+Arrow` / `z` zoom), atomic staging commits on quantize/compile, and cancellable subprocess contexts.
+  - **One-Stop Help & Command Palette (`?` / `Ctrl+P`):** Automatically generated from registered `ActionSpec`s — search by keyword and press `Enter` to execute immediately.
   - **Left Flow Navigator (`1`–`6`):** Sequential pipeline with live status glyphs (`○` idle, `◐` running, `✓` pass, `!` warn, `✗` fail). Active model, `quant_profile.json`, and output bundle directory flow automatically from step to step.
   - **Collapsible Log Drawer (`L`):** Cycles `Hidden (OFF)` → `Collapsed (1L)` → `Docked (7L)` → `Expanded (MAX)`. Auto-opens during running tasks, auto-collapses on clean success, and stays docked on failure.
   - **Built-in Path Picker:** Floating file/directory browser with directory traversal, extension highlighting, `Tab` completion, and direct path input.

@@ -83,10 +83,9 @@ The core (`anf-cc`) also accepts repeatable `--param <id>=<value>` flags matchin
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- **`F` / `V` / `T` / `H`** (uppercase, or click): Open **File / View / Target / Help** dropdown menus (slide with `←`/`→`; toggle Navigator, Detail pane, Focus mode, Log drawer mode, 6 Themes, Mouse, ASCII mode, and Language under **View**)
-- **`1`–`6`** (or click): Jump across the Flow Navigator (`Home` → `Inspect` → `Quantize` → `Compile` → `Analyze` → `Verify`)
-- **`L`**: Cycle bottom Log drawer (`OFF` / `1L` / `7L` / `MAX`); **`Tab`**: switch pane focus; **`?`**: shortcuts; **`Q` / `Ctrl+C`**: quit
-- **Page-local lowercase keys** (highlighted inline without brackets): `o` options, `c` calib, `r` run, `s` sort, `f` filter, `/` search, `g` graph/histogram toggle, `d` diff, `e` export HTML & bind `quant_profile.json`, `p` path picker, `b` bundle picker, `n` next step
+- **`F` / `E` / `V` / `T` / `S` / `H`** (uppercase, press again to close, `←`/`→` to slide): **File / Edit / View / Target / Settings / Help**, plus contextual accent menus (e.g. **`Quantize (X)`** with 4/3/2-pane layouts)
+- **`?` / `Ctrl+P`**: Open the searchable, executable **Help & Command Palette** (single source of truth for all live shortcuts and commands)
+- **Adaptive tiling & charts**: Drag pane dividers with mouse (`[`/`]` or `Alt+Arrows` on keyboard, `z` to zoom focused pane); zoom/pan charts with `+`/`-`/`0`/`←`/`→` or mouse wheel/drag; full mouse click/double-click/wheel support including the Path Picker
 
 > [!NOTE]
 > The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.
