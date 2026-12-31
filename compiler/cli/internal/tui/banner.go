@@ -36,10 +36,10 @@ var bannerCompilerLines = []string{
 	`                    /_/                     `,
 }
 
-// Cleaned Argus Braille icon (20 lines, maxW=50, zero U+2800 blank braille, zero trailing spaces).
+// Cleaned Argus Braille icon (20 lines, maxW=47, zero U+2800 blank braille, zero trailing spaces).
 var bannerIconBraille = []string{
 	`                     ⢠⣤⣤⣤⣤⣤⣤⡄`,
-	`                    ⢠⡿⠁     ⠈⢿⡄`,
+	`                    ⢠⡿⠁    ⠈⢿⡄`,
 	`                   ⢠⡿⠁⢀⣶⠶⠶⣶⡀⠈⢿⡄`,
 	`                  ⢠⡿⠁⢀⣾⠏  ⠹⣷⡀⠈⢿⡄`,
 	`                 ⢠⡿⠁ ⣼⠏ ⣰⣆ ⠹⣧ ⠈⢿⡄`,
@@ -55,9 +55,9 @@ var bannerIconBraille = []string{
 	`      ⢠⣿⠃ ⣿⠁⢴⣄ ⠙⠿⣶⣤⣀⡈⠉    ⠉⢀⣀⣤⣶⠿⠋ ⣠⡾⠟⡁ ⠘⣿⡄`,
 	`      ⣿⠃ ⣰⡿  ⣹⡿⣶⣄⣀⠉⠙⠛⠿⠿⠾⠷⠿⠿⠛⠋⠉⣀⣠⣶⢿⣏  ⢿⣄ ⠘⣿`,
 	`    ⣀⣿⣴⠾⠿⣧ ⣰⡟  ⠉⠛⠻⠷⢶⣦⣤⣤⣤⣤⣴⡶⠾⠟⠛⠉   ⢻⣆ ⣸⠿⢷⣦⣿⣀`,
-	`  ⢀⣾⠋⠹⣇⣀⣤⣿⡾⠛                         ⠙⢷⣿⣤⣀⣸⠏⠙⣷⡀`,
-	` ⢀⣾⠃ ⢠⡿⠋⠁⢸⡇                            ⢸⡇⠈⠙⢿⡄ ⠘⣷⡀`,
-	`⢀⣾⣧⣤⣤⡿⠁⣤⣴⡿⠁                            ⠈⢿⣦⣤⠈⢿⣤⣤⣼⣷⡀`,
+	`  ⢀⣾⠋⠹⣇⣀⣤⣿⡾⠛                       ⠙⢷⣿⣤⣀⣸⠏⠙⣷⡀`,
+	` ⢀⣾⠃ ⢠⡿⠋⠁⢸⡇                         ⢸⡇⠈⠙⢿⡄ ⠘⣷⡀`,
+	`⢀⣾⣧⣤⣤⡿⠁⣤⣴⡿⠁                         ⠈⢿⣦⣤⠈⢿⣤⣤⣼⣷⡀`,
 }
 
 // Cleaned Argus ASCII icon (20 lines, maxW=45, zero trailing spaces).
@@ -89,7 +89,7 @@ func iconColorAt(x, y int, ascii, light bool) (lipgloss.Color, bool) {
 	if ascii {
 		cx, cy, rx, ry = 22.0, 10.0, 11.5, 2.8
 	} else {
-		cx, cy, rx, ry = 24.5, 12.2, 13.5, 3.2
+		cx, cy, rx, ry = 24.0, 12.0, 13.5, 3.2
 	}
 	dx := (float64(x) - cx) / rx
 	dy := (float64(y) - cy) / ry
@@ -133,7 +133,7 @@ func iconColorAt(x, y int, ascii, light bool) (lipgloss.Color, bool) {
 
 func renderGlowingIcon(ascii bool, th workbench.Theme) ([]string, int) {
 	src := bannerIconBraille
-	iconW := 50
+	iconW := 47
 	if ascii {
 		src = bannerIconASCII
 		iconW = 45

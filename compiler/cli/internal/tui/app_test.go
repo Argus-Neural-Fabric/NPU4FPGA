@@ -445,6 +445,7 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 	if len(bannerIconBraille) != 20 || len(bannerIconASCII) != 20 {
 		t.Fatalf("expected 20-line icons, got braille=%d ascii=%d", len(bannerIconBraille), len(bannerIconASCII))
 	}
+	maxBrailleW := 0
 	for i, ln := range bannerIconBraille {
 		if strings.ContainsRune(ln, '\u2800') {
 			t.Fatalf("bannerIconBraille line %d contains U+2800 blank braille", i+1)
@@ -452,6 +453,15 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 		if strings.HasSuffix(ln, " ") {
 			t.Fatalf("bannerIconBraille line %d has trailing space", i+1)
 		}
+		if w := len([]rune(ln)); w > maxBrailleW {
+			maxBrailleW = w
+		}
+	}
+	if w2 := len([]rune(bannerIconBraille[1])); w2 != 30 {
+		t.Fatalf("bannerIconBraille row 2 expected width 30 (aligned apex), got %d", w2)
+	}
+	if maxBrailleW != 47 {
+		t.Fatalf("bannerIconBraille expected max width 47 (aligned right leg), got %d", maxBrailleW)
 	}
 	for i, ln := range bannerIconASCII {
 		if strings.HasSuffix(ln, " ") || len(ln) > 45 {

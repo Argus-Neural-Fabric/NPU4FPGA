@@ -184,28 +184,46 @@ func isDividerOnly(s string) bool {
 	return has
 }
 
-// MarqueeLine smoothly ping-pongs overflowing display lines while preserving ANSI colors
-// and showing edge ellipsis indicators. Active cursor lines ("█") and dividers stay static.
-func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
-	if maxW <= 0 {
-		return ""
+func kvPinWidth(plain string, maxW int) int {
+	sepEnd := -1
+	sepIdx := -1
+	if i := strings.Index(plain, ": "); i >= 0 {
+		sepIdx = i
+		sepEnd = i + len(": ")
 	}
-	totalW := lipgloss.Width(line)
+	if i := strings.Index(plain, "："); i >= 0 && (sepIdx < 0 || i < sepIdx) {
+		sepIdx = i
+		sepEnd = i + len("：")
+		if sepEnd < len(plain) && plain[sepEnd] == ' ' {
+			sepEnd++
+		}
+	}
+	if sepIdx < 0 {
+		return 0
+	}
+	if strings.Contains(plain[:sepIdx], "│") || strings.Contains(plain[sepEnd:], " │ ") {
+		return 0
+	}
+	pinW := lipgloss.Width(plain[:sepEnd])
+	if pinW < 3 || pinW > maxW/2 || pinW > 28 || maxW-pinW < 8 {
+		return 0
+	}
+	return pinW
+}
+
+func marqueeWindow(s string, maxW, tick int, ellSty lipgloss.Style) string {
+	totalW := lipgloss.Width(s)
 	if totalW <= maxW {
-		return line
+		return s
 	}
 	if maxW <= 2 {
-		return SliceColumns(line, 0, maxW)
-	}
-	plain := StripANSI(line)
-	if strings.Contains(plain, "█") || isDividerOnly(plain) {
-		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+		return SliceColumns(s, 0, maxW)
 	}
 	overflow := totalW - maxW
 	const pauseTicks = 6
 	span := pauseTicks + overflow + pauseTicks + overflow
 	if span <= 0 {
-		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+		return SliceColumns(s, 0, maxW-1) + ellSty.Render("…")
 	}
 	pos := tick % span
 	if pos < 0 {
@@ -230,12 +248,38 @@ func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
 	}
 	switch {
 	case offset == 0:
-		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+		return SliceColumns(s, 0, maxW-1) + ellSty.Render("…")
 	case offset == overflow:
-		return ellSty.Render("…") + SliceColumns(line, offset+1, offset+maxW)
+		return ellSty.Render("…") + SliceColumns(s, offset+1, offset+maxW)
 	default:
-		return ellSty.Render("…") + SliceColumns(line, offset+1, offset+maxW-1) + ellSty.Render("…")
+		return ellSty.Render("…") + SliceColumns(s, offset+1, offset+maxW-1) + ellSty.Render("…")
 	}
+}
+
+// MarqueeLine smoothly ping-pongs overflowing display lines while preserving ANSI colors
+// and showing edge ellipsis indicators. Single key-value rows keep their label prefix pinned
+// while only the value scrolls; active cursor lines ("█") and dividers stay static.
+func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
+	if maxW <= 0 {
+		return ""
+	}
+	totalW := lipgloss.Width(line)
+	if totalW <= maxW {
+		return line
+	}
+	if maxW <= 2 {
+		return SliceColumns(line, 0, maxW)
+	}
+	plain := StripANSI(line)
+	if strings.Contains(plain, "█") || isDividerOnly(plain) {
+		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+	}
+	if pinW := kvPinWidth(plain, maxW); pinW > 0 {
+		prefix := SliceColumns(line, 0, pinW)
+		val := SliceColumns(line, pinW, totalW)
+		return prefix + marqueeWindow(val, maxW-pinW, tick, ellSty)
+	}
+	return marqueeWindow(line, maxW, tick, ellSty)
 }
 
 // TitledBox renders a rounded frame with title and right-aligned metadata embedded directly
