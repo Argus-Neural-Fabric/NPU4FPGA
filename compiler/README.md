@@ -7,7 +7,7 @@ This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 - **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool`, `Reshape`, and symmetric QDQ `QuantizeLinear`/`DequantizeLinear` import, full-graph operator compatibility preflight with actionable modification hints, unified quantization engine with multi-sample `.npy`/`.npz`/dir/manifest calibration, PTQ solvers `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + per-layer overrides + isolation sensitivity scan, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
 - **`cli/` (`anf`)** — Pure Go (`CGO_ENABLED=0`) unified frontend providing:
   - Scriptable CLI (`anf quantize`, `compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`), pure-Go JPG/PNG calibration preprocessing (`yolo`/`imagenet`/`raw-01`/`custom`), and single-file offline SVG `quant_report.html` + run-vs-run Diff
-  - SSH-friendly interactive TUI (`anf tui`, BubbleTea + LipGloss) with 6 unified `btop`-style tabs including the **Quantize** 3-pane Bento workbench (Braille/ASCII SQNR waterfall & dual histograms, floating override/config modals, Diff view) and **Software & Compat** diagnostics
+  - SSH-friendly full-viewport interactive TUI (`anf tui`, BubbleTea + LipGloss) with top dropdown menus (`File`/`View`/`Target`/`Help`), a 6-step Flow Navigator (`Home` / `Inspect` / `Quantize` / `Compile` / `Analyze` / `Verify`), Home-only centered ASCII banner, collapsible Log drawer, 6 built-in themes, mouse support, built-in path picker, and case-sensitive inline hotkey highlighting
   - Decoupled multi-language JSON catalogs (`locales/zh-CN.json`, `locales/en-US.json`, plus runtime `--locales-dir` override)
   - *(Breaking change in v1.1.0: the embedded Web UI was removed; `anf web` prints a migration notice to `anf tui` and exits with code 2.)*
 
@@ -83,9 +83,10 @@ The core (`anf-cc`) also accepts repeatable `--param <id>=<value>` flags matchin
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab` (`1`–`6`): Switch between Compile, Parameters, Logs, Analysis, Software & Compat, and the `btop`-style **Quantize** workbench (pass `--ascii` or press `A` for ASCII fallback)
-- `↑` / `↓` (`j` / `k`), `Enter` / `Space`: Navigate and edit schema-driven parameters or open floating per-layer override (`Enter`) / calibration config (`o`) modals in Quantize
-- `i`: Inspect ONNX · `r`: Run quantize · `d`: Diff runs · `e`: Export HTML & bind `quant_profile.json` · `c`: Compile · `a`: Compat check · `L`: Live language toggle (`zh-CN` ↔ `en-US`) · `q`: Quit
+- **`F` / `V` / `T` / `H`** (uppercase, or click): Open **File / View / Target / Help** dropdown menus (slide with `←`/`→`; toggle Navigator, Detail pane, Focus mode, Log drawer mode, 6 Themes, Mouse, ASCII mode, and Language under **View**)
+- **`1`–`6`** (or click): Jump across the Flow Navigator (`Home` → `Inspect` → `Quantize` → `Compile` → `Analyze` → `Verify`)
+- **`L`**: Cycle bottom Log drawer (`OFF` / `1L` / `7L` / `MAX`); **`Tab`**: switch pane focus; **`?`**: shortcuts; **`Q` / `Ctrl+C`**: quit
+- **Page-local lowercase keys** (highlighted inline without brackets): `o` options, `c` calib, `r` run, `s` sort, `f` filter, `/` search, `g` graph/histogram toggle, `d` diff, `e` export HTML & bind `quant_profile.json`, `p` path picker, `b` bundle picker, `n` next step
 
 > [!NOTE]
 > The embedded Web UI (`anf web`) was removed in **v1.1.0** (`BREAKING CHANGE`). Running `anf web` now prints a migration message pointing to `anf tui` and exits with status `2`.

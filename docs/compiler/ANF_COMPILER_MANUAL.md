@@ -230,14 +230,18 @@ Launch the TUI directly over local terminals or SSH sessions:
 anf tui --onnx model.onnx --out ./bundle_out
 ```
 
-- **Responsive Hero Header:** On terminals with width ≥ 92 columns and height ≥ 28 rows, the left side displays the colored `ANF / Compiler` ASCII banner alongside a right-hand status card (target backend, core version, active language pill, and live compatibility status). Smaller terminals automatically collapse to a compact single-line header.
-- **Six Unified `btop`-Style Workbench Tabs** (use `--ascii` or press `A` to toggle pure ASCII borders/charts):
-  1. **Compile** — Choose target hardware, edit `.onnx` path and output directory, inspect model summary and full-graph operator compatibility report (with per-node reasons and `→` modification hints).
-  2. **Parameters** — Dynamically generated from the backend's `TargetSchema` (pipeline, calibration source, quant profile/method, PL clock, dual bank, fusion toggles, Halo limit, VM verify).
-  3. **Logs** — Live progress bar and streaming timestamped compiler diagnostics (including full incompatible-node listings if compilation is blocked).
-  4. **Analysis** — Logical/physical MACs, instruction counts, CJK-aligned gradient URAM/WGT/LUT utilization gauges, DDR traffic, 4-Queue DAE `SERIAL` vs `OVERLAP` latency, and opcode distribution.
-  5. **Software & Compat** — Press `a` to refresh the report. A missing bundle or manifest is pending until compilation finishes. An incompatible version or missing required capability fails the check. Explicit `anf compat --bundle PATH` checks remain strict.
-  6. **Quantize (`btop` Bento Workbench)** — Full-height 3-pane linked telemetry dashboard (top telemetry strip, left sortable/filterable/searchable layer table, right Braille SQNR waterfall curve + selected-layer FP32 vs INT8 dual histogram). Press `Enter` for floating per-layer override editor, `o` for calibration config modal, `r` to re-run, `d` for Run-vs-Run Diff, `e` to export offline HTML and bind `quant_profile.json` directly into Compile.
+- **Full-Viewport Workbench Shell:**
+  - **Top Menu Bar (`F` / `V` / `T` / `H`):** Uppercase inline-highlighted dropdown menus (mouse clickable, `←`/`→` slide between open menus). **View** controls Navigator visibility, Detail side-panel visibility, Log drawer mode, Focus mode, 6 color themes (`Slate Cyan`, `Tokyo Night`, `Cyberpunk`, `Macaron`, `Terminal Native`, `High Contrast`), Mouse toggle, ASCII fallback (`--ascii`), and live `zh-CN` ↔ `en-US` switching.
+  - **Left Flow Navigator (`1`–`6`):** Sequential pipeline with live status glyphs (`○` idle, `◐` running, `✓` pass, `!` warn, `✗` fail). Active model, `quant_profile.json`, and output bundle directory flow automatically from step to step.
+  - **Collapsible Log Drawer (`L`):** Cycles `Hidden (OFF)` → `Collapsed (1L)` → `Docked (7L)` → `Expanded (MAX)`. Auto-opens during running tasks, auto-collapses on clean success, and stays docked on failure.
+  - **Built-in Path Picker:** Floating file/directory browser with directory traversal, extension highlighting, `Tab` completion, and direct path input.
+- **Six Flow Pages:**
+  1. **Home** — The only page displaying the centered `ANF / Compiler` ASCII banner, paired with Quick Start actions (recent paths, workspace bindings) and Environment & Compatibility summary.
+  2. **Inspect** — ONNX metadata, I/O shapes, operator distribution bars, and full-graph compatibility preflight issues with modification hints.
+  3. **Quantize** — Summary KPI strip, sortable/filterable/searchable layer table (`Enter` opens per-layer override modal, `o` opens calibration options, `c` picks calibration input, `d` diffs against previous run, `e` exports offline HTML and binds `quant_profile.json`), plus hideable right detail card and `g` toggle between Braille/ASCII SQNR curve and FP32 vs INT8 dual histogram.
+  4. **Compile** — Unified input/output bindings (ONNX, `quant_profile.json`, calibration, bundle dir, post-compile verify toggle) alongside the scrollable Schema-driven target parameter list.
+  5. **Analyze** — Roofline/latency/DDR KPI strip, URAM/WGT/LUT utilization bars, queue finish cycles, and sortable opcode counts.
+  6. **Verify** — Prominent VM verification pass/fail banner with executed instructions, checked physical bytes, and per-output tensor mismatch table.
 
 ### Detection settings
 
@@ -255,14 +259,17 @@ On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman us
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `Shift+Tab` or `1`–`5` | Switch tabs |
-| `↑` / `↓` (`k` / `j`) | Move selection cursor |
-| `Enter` / `Space` | Edit path/number, toggle boolean, or cycle enum/target |
-| `Esc` | Cancel current inline edit |
-| `i` | Inspect ONNX model & run full-graph compatibility preflight |
-| `c` | Compile bundle with live progress stream |
-| `L` / `l` | Toggle UI language live (`zh-CN` ↔ `en-US` / loaded locales) |
-| `q` / `Ctrl+C` | Quit |
+| `F` / `V` / `T` / `H` | Open File / View / Target / Help menu (uppercase, case-sensitive) |
+| `1`–`6` | Switch Flow Navigator step (`Home` .. `Verify`) |
+| `L` | Cycle bottom Log drawer (`OFF` / `1L` / `7L` / `MAX`) |
+| `Tab` / `Shift+Tab` | Cycle focus panes within current page |
+| `↑` / `↓` (`k` / `j`) | Move selection cursor / scroll |
+| `Enter` / `Space` | Open modal / toggle bool / cycle enum / pick entry |
+| `Esc` | Close active dropdown, modal, or inline edit |
+| `p` / `b` / `c` / `q` | Open Path Picker (ONNX / bundle / calib / quant profile) |
+| `r` / `o` / `s` / `f` / `/` / `g` / `d` / `e` | Page-local actions highlighted inline without brackets |
+| `?` | Open Keyboard Shortcuts help modal |
+| `Q` / `Ctrl+C` | Quit |
 
 ---
 

@@ -7,7 +7,7 @@
 - **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 及对称 QDQ `QuantizeLinear`/`DequantizeLinear` 导入的静态形状推导、全图算子兼容性体检与修改建议、统一量化引擎与多样本 `.npy`/`.npz`/目录/清单校准、PTQ 算法族 `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + 逐层覆写 + 隔离敏感度扫描、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
 - **`cli/`（`anf`）**：纯 Go（`CGO_ENABLED=0`）统一前端，单二进制同时提供：
   - 脚本化 CLI（`anf quantize`、`compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`），内置纯 Go JPG/PNG 图片校准预处理（`yolo`/`imagenet`/`raw-01`/`custom`）、单文件离线 SVG `quant_report.html` 与多轮 Diff 对比
-  - 适配 SSH 的交互式终端界面（`anf tui`，BubbleTea + LipGloss），统一类 `btop` 风格的 6 页签工作台，含三区联动**量化工程** Bento 视图（Braille/ASCII SQNR 曲线与分布直方图、居中浮层覆写/配置弹窗、Diff 对比）及**软件与兼容**诊断
+  - 适配 SSH 的全视口交互式终端界面（`anf tui`，BubbleTea + LipGloss），采用顶栏下拉菜单（`File`/`View`/`Target`/`Help`）+ 6 步左侧流程导航（`首页` / `模型检查` / `量化校准` / `编译部署` / `性能分析` / `仿真校验`）+ 仅首页居中的 ASCII 横幅 + 可折叠日志抽屉 + 6 套内置配色主题 + 鼠标点击/滚轮 + 内置文件浏览器 + 大小写区分的行内快捷键高亮
   - 解耦的多语言 JSON 词典（内置 `locales/zh-CN.json`、`locales/en-US.json`，支持运行时 `--locales-dir` 外部覆盖与扩展）
   - *（v1.1.0 破坏性变更：已移除内嵌 Web UI；执行 `anf web` 将提示迁移至 `anf tui` 并以退出码 2 退出。）*
 
@@ -83,9 +83,10 @@ anf verify --bundle bundle_dir                           # 执行 ANF-ISA 虚拟
 anf tui --onnx model.onnx --out bundle_dir
 ```
 
-- `Tab` / `Shift+Tab`（`1`–`6`）：在「模型编译 / 参数配置 / 进度与日志 / 性能分析 / 软件与兼容 / 类 `btop` **量化工程**」页签间切换（支持 `--ascii` 或按 `A` 切换纯 ASCII 回退）
-- `↑` / `↓`（`j` / `k`）、`Enter` / `Space`：导航并编辑 Schema 参数，或在量化页签弹出居中单层覆写（`Enter`）/ 校准配置（`o`）浮层
-- `i`：解析模型 · `r`：运行量化 · `d`：Diff 对比 · `e`：导出离线 HTML 并绑定 `quant_profile.json` · `c`：编译 · `a`：兼容分析 · `L`：热切换中英语言（`zh-CN` ↔ `en-US`） · `q`：退出
+- **`F` / `V` / `T` / `H`**（大写或鼠标点击）：打开**文件 / 视图 / 目标 / 帮助**下拉菜单（支持 `←`/`→` 横滑；在**视图**菜单可显隐左侧导航栏、右侧详情栏、切换大盘聚焦模式、日志抽屉模式、6 套主题、鼠标支持、ASCII 回退与中英文切换）
+- **`1`–`6`**（或鼠标点击）：在左侧流程导航间切换（`首页` → `模型检查` → `量化校准` → `编译部署` → `性能分析` → `仿真校验`）
+- **`L`**：循环切换底部日志抽屉（`OFF` / `1L` / `7L` / `MAX`）；**`Tab`**：切换当前页焦点窗格；**`?`**：快捷键帮助；**`Q` / `Ctrl+C`**：退出
+- **页内小写操作键**（行内直接高亮显示）：`o` 选项、`c` 校准集、`r` 运行、`s` 排序、`f` 过滤、`/` 搜索、`g` 折线/直方图切换、`d` 对比、`e` 导出离线 HTML 并绑定 `quant_profile.json`、`p` 路径选择、`b` 部署包选择、`n` 进入下一步
 
 > [!NOTE]
 > 内嵌 Web UI（`anf web`）已在 **v1.1.0** 移除（`BREAKING CHANGE`）。运行 `anf web` 会打印迁移至 `anf tui` 的提示并以退出码 `2` 退出。
