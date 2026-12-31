@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
 )
 
 func testSchema() *coreclient.SchemaDocument {
@@ -34,84 +36,226 @@ func testSchema() *coreclient.SchemaDocument {
 							{Value: "detection", LabelKey: "choice.pipeline.detection"},
 						},
 					},
+					{ID: "compact_heads", Type: "bool", GroupKey: "group.detection", LabelKey: "param.compact.label", DescKey: "param.compact.desc", Default: false},
 				},
 			},
 		},
 	}
 }
 
-func TestTUILanguageToggleAndSchemaParams(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewModel(nil, testSchema(), loc, "model.onnx", "out_dir")
-	viewZH := m.View()
-	if !strings.Contains(viewZH, "ANF 编译器工作台") {
-		t.Fatalf("expected Chinese title in view, got:\n%s", viewZH)
-	}
-
-	// Switch to English via 'L' hotkey
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
-	m = updated.(Model)
-	viewEN := m.View()
-	if !strings.Contains(viewEN, "ANF Compiler Workbench") {
-		t.Fatalf("expected English title after toggle, got:\n%s", viewEN)
-	}
-
-	// Navigate to params tab and toggle bool param
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	m = updated.(Model)
-	if m.activeTab != tabParams {
-		t.Fatalf("expected tabParams, got %v", m.activeTab)
-	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
-	m = updated.(Model)
-	if m.params["dual_bank"] != false {
-		t.Fatalf("expected dual_bank toggled to false, got %v", m.params["dual_bank"])
-	}
-
-	// Cycle enum param
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m = updated.(Model)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(Model)
-	if m.params["pipeline"] != "detection" {
-		t.Fatalf("expected pipeline cycled to detection, got %v", m.params["pipeline"])
+func sampleReport(outSQNR float64) *quantreport.Report {
+	sens := 21.5
+	return &quantreport.Report{
+		QuantReportSchema: 1,
+		CoreVersion:       "1.1.0",
+		ModelPath:         "det.onnx",
+		Summary: quantreport.Summary{
+			Pipeline:        "detection",
+			CalibSamples:    4,
+			ActMethod:       "percentile",
+			WeightMethod:    "per_channel_minmax",
+			OutputSQNRdB:    outSQNR,
+			OutputCosineSim: 0.9965,
+			MeanSQNRdB:      18.2,
+			MinSQNRdB:       9.4,
+			WorstSQNRLayer:  "conv_head",
+			PassCount:       1,
+			WarnCount:       1,
+			HighRiskCount:   1,
+		},
+		Layers: []quantreport.LayerMetrics{
+			{
+				OpIdx: 0, Name: "conv_stem", OpType: "Conv", OutName: "t0",
+				OutScale: 0.02, Shift: 8, SQNRdB: 28.4, CosineSim: 0.9994,
+				ClipRate: 0.001, DynamicRangeUtil: 0.92, RiskLevel: "PASS",
+				FP32Hist: []float64{0.1, 0.5, 0.3, 0.1}, INT8Hist: []float64{0.1, 0.48, 0.32, 0.1},
+			},
+			{
+				OpIdx: 1, Name: "add_blk", OpType: "Add", OutName: "t1",
+				OutScale: 0.04, Shift: 7, SQNRdB: 17.8, CosineSim: 0.9912,
+				ClipRate: 0.015, DynamicRangeUtil: 0.85, RiskLevel: "WARN",
+				FP32Hist: []float64{0.2, 0.4, 0.25, 0.15}, INT8Hist: []float64{0.18, 0.42, 0.25, 0.15},
+			},
+			{
+				OpIdx: 2, Name: "conv_head", OpType: "Conv", OutName: "t2",
+				OutScale: 0.08, Shift: 6, SQNRdB: 9.4, CosineSim: 0.9610,
+				ClipRate: 0.068, MaxAbsErr: 1.4, DynamicRangeUtil: 1.0, RiskLevel: "HIGH_RISK",
+				SensitivitySQNRdB: &sens, Suggestion: "try percentile",
+				FP32Hist: []float64{0.05, 0.6, 0.25, 0.1}, INT8Hist: []float64{0.1, 0.5, 0.2, 0.2},
+			},
+		},
 	}
 }
 
-func TestHeroResponsiveAndCJKAlignment(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
+func keyRune(r rune) tea.KeyMsg {
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}
+}
+
+func TestBannerOnlyOnHomeAndFullViewport(t *testing.T) {
+	loc, err := i18n.NewBundle("", "en-US")
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := NewModel(nil, testSchema(), loc, "", "out_dir")
-
-	// Wide terminal renders full ASCII banner
-	m.width = 112
-	m.height = 34
-	wide := m.View()
-	if !strings.Contains(wide, "___    |__  | / /__  ____/") || !strings.Contains(wide, "/ ____/___") {
-		t.Fatalf("expected ANF/Compiler ASCII art on wide terminal, got:\n%s", wide)
+	for _, sz := range [][2]int{{80, 24}, {120, 38}, {200, 55}} {
+		u, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m = u.(Model)
+		home := m.View()
+		lines := strings.Split(home, "\n")
+		if len(lines) != sz[1] {
+			t.Fatalf("size %dx%d: expected %d lines, got %d", sz[0], sz[1], sz[1], len(lines))
+		}
+		if sz[0] >= 92 && !strings.Contains(home, "/ ____/___") {
+			t.Fatalf("size %dx%d: expected centered ASCII banner on Home", sz[0], sz[1])
+		}
+		if sz[0] == 80 && !strings.Contains(home, "NPU4FPGA Compiler") {
+			t.Fatalf("size 80x24: expected banner subtitle on Home, got:\n%s", home)
+		}
 	}
 
-	// Narrow terminal collapses ASCII art cleanly
-	m.width = 76
-	m.height = 22
-	narrow := m.View()
-	if strings.Contains(narrow, "/ ____/___") {
-		t.Fatalf("expected compact header on narrow terminal, got:\n%s", narrow)
+	// Switch to Inspect..Verify -> NO ASCII banner
+	m.width = 120
+	m.height = 38
+	for p := PageInspect; p < pageCount; p++ {
+		m.activePage = p
+		v := m.View()
+		if strings.Contains(v, "/ ____/___") || strings.Contains(v, "/___    |__") {
+			t.Fatalf("page %d must not display Home ASCII banner", p)
+		}
 	}
-	if !strings.Contains(narrow, "ANF 编译器工作台") {
-		t.Fatalf("expected compact title on narrow terminal, got:\n%s", narrow)
+}
+
+func TestCaseSensitiveMenusSlidingAndViewToggles(t *testing.T) {
+	loc, err := i18n.NewBundle("", "en-US")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(nil, testSchema(), loc, "model.onnx", "out_dir")
+	m.SetQuantReport(sampleReport(21.5))
+
+	// Jump to Quantize: lowercase 'f' cycles filter, uppercase 'F' opens File menu!
+	u, _ := m.Update(keyRune('3'))
+	m = u.(Model)
+	if m.activePage != PageQuantize {
+		t.Fatalf("expected PageQuantize")
+	}
+	u, _ = m.Update(keyRune('f'))
+	m = u.(Model)
+	if m.openMenu != MenuNone || m.quant.filterMode != qFilterRisk {
+		t.Fatalf("expected lowercase f to cycle filter without opening File menu, got menu=%v filter=%v", m.openMenu, m.quant.filterMode)
+	}
+	u, _ = m.Update(keyRune('F'))
+	m = u.(Model)
+	if m.openMenu != MenuFile {
+		t.Fatalf("expected uppercase F to open MenuFile, got %v", m.openMenu)
 	}
 
-	// CJK display width alignment
-	zh := padDisplay("目标硬件后端", 24)
-	en := padDisplay("ONNX Model Path", 24)
-	if lipgloss.Width(zh) != 24 || lipgloss.Width(en) != 24 {
-		t.Fatalf("expected both labels padded to width 24, got zh=%d en=%d", lipgloss.Width(zh), lipgloss.Width(en))
+	// Slide right to View menu
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = u.(Model)
+	if m.openMenu != MenuView {
+		t.Fatalf("expected MenuView after Right, got %v", m.openMenu)
+	}
+	// Toggle Navigator off via 'n'
+	u, _ = m.Update(keyRune('n'))
+	m = u.(Model)
+	if m.showNavigator || m.openMenu != MenuNone {
+		t.Fatalf("expected navigator hidden and menu closed")
+	}
+	// Toggle Focus mode via View -> 'f'
+	u, _ = m.Update(keyRune('V'))
+	m = u.(Model)
+	u, _ = m.Update(keyRune('f'))
+	m = u.(Model)
+	if !m.focusMode || m.showNavigator || m.consoleMode != ConsoleHidden {
+		t.Fatalf("expected focus mode active (nav hidden, console hidden)")
+	}
+	// Toggle Focus mode off restores ConsoleCollapsed
+	u, _ = m.Update(keyRune('V'))
+	m = u.(Model)
+	u, _ = m.Update(keyRune('f'))
+	m = u.(Model)
+	if m.focusMode || m.consoleMode != ConsoleCollapsed {
+		t.Fatalf("expected focus mode restored")
+	}
+
+	// Toggle mouse off returns command
+	u, _ = m.Update(keyRune('V'))
+	m = u.(Model)
+	u, cmd := m.Update(keyRune('m'))
+	m = u.(Model)
+	if m.mouseEnabled || cmd == nil {
+		t.Fatalf("expected mouse disabled with tea.DisableMouse cmd")
+	}
+
+	// Theme picker live preview & Esc revert
+	u, _ = m.Update(keyRune('V'))
+	m = u.(Model)
+	u, _ = m.Update(keyRune('t'))
+	m = u.(Model)
+	if m.globalModal != ModalTheme {
+		t.Fatalf("expected ModalTheme")
+	}
+	origTheme := m.themeIdx
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = u.(Model)
+	if m.themeIdx == origTheme {
+		t.Fatalf("expected live theme preview on Down")
+	}
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = u.(Model)
+	if m.themeIdx != origTheme || m.globalModal != ModalNone {
+		t.Fatalf("expected Esc to revert theme")
+	}
+	// Confirm Cyberpunk theme
+	m.globalModal = ModalTheme
+	m.savedThemeIdx = origTheme
+	m.modalCursor = 2
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = u.(Model)
+	if m.theme().ID != widgets.Themes()[2].ID {
+		t.Fatalf("expected theme confirmed as %s, got %s", widgets.Themes()[2].ID, m.theme().ID)
+	}
+
+	// Toggle language via View -> 'g'
+	u, _ = m.Update(keyRune('V'))
+	m = u.(Model)
+	u, _ = m.Update(keyRune('g'))
+	m = u.(Model)
+	if !strings.HasPrefix(m.loc.Active(), "zh") {
+		t.Fatalf("expected zh locale after toggle, got %s", m.loc.Active())
+	}
+
+	// Cycle Console drawer with uppercase 'L'
+	prev := m.consoleMode
+	u, _ = m.Update(keyRune('L'))
+	m = u.(Model)
+	if m.consoleMode == prev {
+		t.Fatalf("expected L to cycle console mode")
+	}
+}
+
+func TestConsoleAutoBehaviorOnTaskLifecycle(t *testing.T) {
+	loc, _ := i18n.NewBundle("", "en-US")
+	m := NewModel(nil, testSchema(), loc, "model.onnx", "out_dir")
+	if m.consoleMode != ConsoleCollapsed {
+		t.Fatalf("expected initial ConsoleCollapsed")
+	}
+	m.beginTask(PageInspect, "status.inspecting")
+	if m.consoleMode != ConsoleDocked || m.stepStatus[PageInspect] != StatusRunning {
+		t.Fatalf("expected auto-docked console and running status")
+	}
+	u, _ := m.Update(inspectDoneMsg{path: "model.onnx", info: map[string]any{"node_count": 5}})
+	m = u.(Model)
+	if m.consoleMode != ConsoleCollapsed || m.stepStatus[PageInspect] != StatusPass {
+		t.Fatalf("expected auto-collapse and pass status on success")
+	}
+
+	m.beginTask(PageCompile, "status.compiling")
+	u, _ = m.Update(compileDoneMsg{err: errors.New("boom")})
+	m = u.(Model)
+	if m.consoleMode != ConsoleDocked || m.stepStatus[PageCompile] != StatusFail {
+		t.Fatalf("expected console to stay docked on failure")
 	}
 }
 
@@ -121,13 +265,15 @@ func TestInspectCompatibilityIssuesView(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewModel(nil, testSchema(), loc, "bad.onnx", "out_dir")
-	m.width = 112
-	m.height = 34
+	m.activePage = PageInspect
+	m.width = 120
+	m.height = 36
 	info := map[string]any{
 		"node_count":         3,
 		"parameter_count":    1024,
 		"opset_version":      14,
 		"suggested_pipeline": "detection",
+		"op_counts":          map[string]any{"Conv": float64(2), "Softmax": float64(1)},
 		"compatibility": map[string]any{
 			"compatible":        false,
 			"unsupported_count": 2,
@@ -151,388 +297,148 @@ func TestInspectCompatibilityIssuesView(t *testing.T) {
 			},
 		},
 	}
-	updated, _ := m.Update(inspectDoneMsg{info: info})
-	m = updated.(Model)
+	u, _ := m.Update(inspectDoneMsg{path: "bad.onnx", info: info})
+	m = u.(Model)
 	v := m.View()
 	for _, want := range []string{"dw_conv", "group=1", "tail_softmax", "Softmax", "PS/CPU"} {
 		if !strings.Contains(v, want) {
-			t.Fatalf("expected %q in compatibility report view, got:\n%s", want, v)
+			t.Fatalf("expected %q in Inspect view, got:\n%s", want, v)
 		}
 	}
 }
 
-func TestWrapDisplayAndLogScrolling(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewModel(nil, testSchema(), loc, "model.onnx", "out_dir")
-	m.width = 96
-	m.height = 28
-	m.activeTab = tabLogs
+func TestQuantizeWorkbenchAndCompileBinding(t *testing.T) {
+	loc, _ := i18n.NewBundle("", "en-US")
+	m := NewModel(nil, testSchema(), loc, "det.onnx", "out_dir")
+	m.activePage = PageQuantize
+	m.width = 132
+	m.height = 38
+	m.SetQuantReport(sampleReport(19.0))
+	m.SetQuantReport(sampleReport(22.5))
 
-	longErr := `fork/exec D:\very\long\workspace\path\compiler\cli\dist\windows-amd64\anf-cc.exe: An invalid argument was supplied while creating child process (ERROR_INVALID_PARAMETER_TAIL_MARKER)`
-	m.lastErr = longErr
-	m.appendLog("发生错误：" + longErr)
-	for i := 0; i < 12; i++ {
-		m.appendLog("trailing log line number " + string(rune('A'+i)))
-	}
-
-	// Default view shows bottom; footer hints to press 3 for full log.
-	footer := m.renderFooter(94)
-	if !strings.Contains(footer, "按 3 查看完整日志") {
-		t.Fatalf("expected footer hint to see full logs, got: %q", footer)
-	}
-
-	// Scroll up to the long error line and confirm full text is preserved (never truncated with …).
-	m.logScroll = 100
-	rendered := m.renderLogsTab(90)
-	compact := strings.ReplaceAll(rendered, "\n", "")
-	if !strings.Contains(compact, "ERROR_INVALID_PARAMETER_TAIL_MARKER") {
-		t.Fatalf("expected full unwrapped error tail in logs tab, got:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "↑/↓ 滚动") {
-		t.Fatalf("expected scroll indicator when logs exceed viewport height, got:\n%s", rendered)
-	}
-
-	// Up/down/end keys adjust logScroll on tabLogs.
-	m.logScroll = 0
-	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	// Sort by SQNR asc -> conv_head first
+	u, _ := m.Update(keyRune('s'))
 	m = u.(Model)
-	if m.logScroll != 1 {
-		t.Fatalf("expected logScroll=1 after up, got %d", m.logScroll)
+	layers := m.filteredQuantLayers()
+	if layers[0].Name != "conv_head" {
+		t.Fatalf("expected conv_head first when sorted by SQNR asc, got %s", layers[0].Name)
+	}
+
+	// Graph toggle shows dual histogram
+	u, _ = m.Update(keyRune('g'))
+	m = u.(Model)
+	if !m.quant.showHist || !strings.Contains(m.View(), "FP32") {
+		t.Fatalf("expected dual histogram after g toggle")
+	}
+
+	// Export binds quant_profile into Compile
+	u, _ = m.Update(keyRune('e'))
+	m = u.(Model)
+	if asStr(m.params["quant_profile"]) == "" {
+		t.Fatalf("expected quant_profile bound after export")
+	}
+
+	// Diff toggle renders ΔSQNR
+	u, _ = m.Update(keyRune('d'))
+	m = u.(Model)
+	if !strings.Contains(m.View(), "DIFF") {
+		t.Fatalf("expected DIFF indicator in view")
+	}
+
+	// Compile page param toggle
+	u, _ = m.Update(keyRune('4'))
+	m = u.(Model)
+	u, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	m = u.(Model)
+	if m.params["dual_bank"] != false {
+		t.Fatalf("expected dual_bank toggled false")
 	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = u.(Model)
-	if m.logScroll != 0 {
-		t.Fatalf("expected logScroll=0 after down, got %d", m.logScroll)
-	}
-}
-
-func TestEditStripsNulAndQuotes(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewModel(nil, testSchema(), loc, "", "out_dir")
-	m.activeTab = tabCompile
-	m.cursor = 1
-	m.editing = true
-	m.editBuf = ""
-	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\"D:\\m\\\x00res.onnx\"")})
-	m = u.(Model)
-	if strings.ContainsRune(m.editBuf, 0) {
-		t.Fatalf("editBuf should not retain NUL byte: %q", m.editBuf)
-	}
 	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = u.(Model)
-	if m.onnxPath != `D:\m\res.onnx` {
-		t.Fatalf("expected sanitized path, got %q", m.onnxPath)
+	if m.params["pipeline"] != "detection" {
+		t.Fatalf("expected pipeline cycled to detection")
 	}
 }
 
-func TestWideTerminalUnclampedBoxWidth(t *testing.T) {
-	loc, err := i18n.NewBundle("", "en-US")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewModel(nil, testSchema(), loc, "model.onnx", "out_dir")
-	m.width = 180
-	m.height = 42
-	outerW, innerW := m.boxWidths()
-	if outerW != 178 || innerW != 174 {
-		t.Fatalf("expected unclamped box widths (178, 174) for width=180, got (%d, %d)", outerW, innerW)
-	}
-}
-
-func TestHeroVersionsAndCompatTab(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmp := t.TempDir()
-	bdir := filepath.Join(tmp, "bundle")
-	if err := os.MkdirAll(bdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(bdir, "manifest.json"), []byte(`{"layout":"nhwc16","isa":"ANF-ISA-v1","bundle_schema":1,"min_hw_version":"1.0"}`), 0o644)
-	hwBad := filepath.Join(tmp, "bad.hw_manifest.json")
-	_ = os.WriteFile(hwBad, []byte(`{"hw_version":"2.0.0","capabilities":["CAPS_VALID"],"git_sha":"deadbeef"}`), 0o644)
-
-	m := NewModel(nil, testSchema(), loc, "", bdir)
+func TestAnalyzeVerifyAndMouseClicks(t *testing.T) {
+	loc, _ := i18n.NewBundle("", "en-US")
+	m := NewModel(nil, testSchema(), loc, "det.onnx", "out_dir")
 	m.width = 120
-	m.height = 40
-	view := m.View()
-	for _, want := range []string{"v1.1.0", "版本兼容"} {
-		if !strings.Contains(view, want) {
-			t.Fatalf("expected %q in hero view, got:\n%s", want, view)
-		}
+	m.height = 36
+
+	m.analysis = map[string]any{
+		"target": "kv260",
+		"compute": map[string]any{
+			"logical_macs":     12e6,
+			"physical_macs":    13e6,
+			"num_instructions": 420.0,
+			"op_counts":        map[string]any{"CONV": 120.0, "VEC": 80.0},
+		},
+		"memory": map[string]any{
+			"act_bank0_peak_bytes":     102400.0,
+			"act_bank0_capacity_bytes": 1048576.0,
+			"lut_pages_used":           3.0,
+			"lut_pages_capacity":       8.0,
+		},
+		"ddr": map[string]any{
+			"total_rd_bytes": 2097152.0,
+			"total_wr_bytes": 524288.0,
+			"ops_per_byte":   9.1,
+		},
+		"latency": map[string]any{
+			"freq_mhz":          250.0,
+			"overlap_ms":        4.2,
+			"overlap_fps":       238.1,
+			"serial_ms":         6.8,
+			"speedup_vs_serial": 1.62,
+		},
+	}
+	m.activePage = PageAnalyze
+	av := m.View()
+	if !strings.Contains(av, "4.200 ms") || !strings.Contains(av, "ACT_BANK0") {
+		t.Fatalf("expected latency and memory bars in Analyze view")
 	}
 
-	// Switch to tab 5 (Software & Compat) and inspect incompatible HW manifest
-	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+	m.verifyRes = map[string]any{
+		"passed":                 true,
+		"num_instructions":       420.0,
+		"physical_bytes_checked": 65536.0,
+		"total_mismatches":       0.0,
+		"outputs": []any{
+			map[string]any{"name": "logits", "bytes_checked": 65536.0, "mismatches": 0.0},
+		},
+	}
+	m.activePage = PageVerify
+	vv := m.View()
+	if !strings.Contains(vv, "PASS") || !strings.Contains(vv, "logits") {
+		t.Fatalf("expected PASS and output tensor in Verify view")
+	}
+
+	// Mouse click on TopBar File menu
+	u, _ := m.Update(tea.MouseMsg{X: 2, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	m = u.(Model)
-	if m.activeTab != tabCompat {
-		t.Fatalf("expected tabCompat, got %v", m.activeTab)
+	if m.openMenu != MenuFile {
+		t.Fatalf("expected click on File to open MenuFile, got %v", m.openMenu)
 	}
-	m.compatHWManifest = hwBad
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	// Click outside closes menu
+	u, _ = m.Update(tea.MouseMsg{X: 60, Y: 10, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	m = u.(Model)
-	tabView := m.View()
-	for _, want := range []string{"软件详情与契约信息", "[FAIL]", "Apache-2.0", "建议"} {
-		if !strings.Contains(tabView, want) {
-			t.Fatalf("expected %q in compat tab view, got:\n%s", want, tabView)
-		}
+	if m.openMenu != MenuNone {
+		t.Fatalf("expected outside click to close dropdown")
 	}
 
-	// Toggle ignoreCompat -> FAIL becomes WARN*
-	m.SetIgnoreCompat(true)
-	tabWarn := m.View()
-	if !strings.Contains(tabWarn, "[WARN*]") {
-		t.Fatalf("expected [WARN*] when ignoreCompat enabled, got:\n%s", tabWarn)
-	}
-}
-
-func TestDetectionParamsFollowPipeline(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
+	// Path picker loads quant report
+	dir := t.TempDir()
+	rp := filepath.Join(dir, "r.json")
+	if err := os.WriteFile(rp, []byte(`{"quant_report_schema":1,"summary":{"output_sqnr_db":30.5,"pass_count":1},"layers":[{"op_idx":0,"name":"c0","op_type":"Conv","sqnr_db":30.5,"risk_level":"PASS"}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	schema := testSchema()
-	target := &schema.Targets[0]
-	target.Params[1].Choices = append(target.Params[1].Choices, coreclient.ParamChoice{Value: "classification", LabelKey: "choice.pipeline.classification"})
-	target.Params = append(target.Params,
-		coreclient.ParamSchema{ID: "compact_heads", Type: "bool", GroupKey: "group.detection", LabelKey: "param.compact.label", Default: false},
-		coreclient.ParamSchema{ID: "nms_threshold", Type: "number", GroupKey: "group.detection", LabelKey: "param.nms_threshold.label", Default: 0.1},
-		coreclient.ParamSchema{ID: "opt_concat_fuse", Type: "bool", GroupKey: "group.detection", Default: true},
-		coreclient.ParamSchema{ID: "verify", Type: "bool", Default: true})
-	m := NewModel(nil, schema, loc, "model.onnx", "")
-	m.activeTab = tabParams
-	update := func(msg tea.Msg) {
-		next, _ := m.Update(msg)
-		m = next.(Model)
+	cmd := m.applyPickedPath("quant_report", rp)
+	_ = cmd
+	if m.activePage != PageQuantize || m.quant.report == nil || m.quant.report.Summary.OutputSQNRdB != 30.5 {
+		t.Fatalf("expected loaded quant report to switch to PageQuantize")
 	}
-	inspect := func(mode string) {
-		update(inspectDoneMsg{path: "model.onnx", info: map[string]any{"suggested_pipeline": mode}})
-	}
-	checkHidden := func() {
-		t.Helper()
-		if m.listLenForTab() != 3 || strings.Contains(m.renderParamsTab(90), "检测头筛选") {
-			t.Fatal("unexpected detection controls", m.renderParamsTab(90))
-		}
-		submitted := m.compileParams()
-		for _, id := range []string{"compact_heads", "nms_threshold", "opt_concat_fuse"} {
-			if _, ok := submitted[id]; ok {
-				t.Fatal("hidden setting submitted", id)
-			}
-		}
-	}
-	enter := tea.KeyMsg{Type: tea.KeyEnter}
-	checkHidden()
-	inspect("detection")
-	if m.listLenForTab() != 5 || !strings.Contains(m.renderParamsTab(90), "检测头筛选") {
-		t.Fatal(m.renderParamsTab(90))
-	}
-	m.cursor = 2
-	update(enter)
-	if m.listLenForTab() != 6 || m.compileParams()["nms_threshold"] != 0.1 {
-		t.Fatal(m.compileParams())
-	}
-	update(tea.KeyMsg{Type: tea.KeyDown})
-	for _, value := range []string{"0", "1", "-1", "NaN", "bad", "0.35"} {
-		update(enter)
-		update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(value)})
-		update(enter)
-		if value != "0.35" && (m.lastErr == "" || m.params["nms_threshold"] != 0.1) {
-			t.Fatalf("invalid confidence %q was accepted", value)
-		}
-	}
-	if m.compileParams()["nms_threshold"] != 0.35 || m.lastErr != "" {
-		t.Fatal(m.compileParams())
-	}
-	m.cursor = 1
-	update(enter) // auto -> detection
-	inspect("classification")
-	if m.compileParams()["nms_threshold"] != 0.35 {
-		t.Fatal("automatic result overrode manual mode")
-	}
-	update(enter) // detection -> classification
-	checkHidden()
-	update(enter) // classification -> auto
-	checkHidden()
-	m.cursor = 2
-	update(enter)
-	if m.compileParams()["verify"] != false {
-		t.Fatal("wrong cursor mapping after filtering")
-	}
-	inspect("detection")
-	if m.compileParams()["nms_threshold"] != 0.35 {
-		t.Fatal("lost detection setting")
-	}
-	m.cursor = 2
-	update(enter)
-	if _, ok := m.compileParams()["nms_threshold"]; ok {
-		t.Fatal("threshold active with filter off")
-	}
-}
-
-func TestContractBadgeAfterCompilation(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := t.TempDir()
-	m := NewModel(nil, testSchema(), loc, "", out)
-	m.activeTab = tabCompat
-	if view := m.View(); !strings.Contains(view, "○ 待验证") || !strings.Contains(view, "[待验证]") || strings.Contains(view, "[FAIL]") {
-		t.Fatal(view)
-	}
-	manifest := []byte(`{"layout":"nhwc16","isa":"ANF-ISA-v1","bundle_schema":1,"min_hw_version":"1.0"}`)
-	if err := os.WriteFile(filepath.Join(out, "manifest.json"), manifest, 0600); err != nil {
-		t.Fatal(err)
-	}
-	next, _ := m.Update(compileDoneMsg{})
-	m = next.(Model)
-	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "版本兼容") {
-		t.Fatal(badge)
-	}
-	m.activeTab, m.cursor, m.editBuf = tabCompat, 0, ""
-	m.commitEdit()
-	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "待验证") {
-		t.Fatal(badge)
-	}
-	m.loc.CycleLocale()
-	if badge, _ := m.sysCompatBadge(); !strings.Contains(badge, "Pending") {
-		t.Fatal(badge)
-	}
-}
-
-func TestQuantBtopWorkbenchWideNarrowModalsDiffAndASCII(t *testing.T) {
-	loc, err := i18n.NewBundle("", "zh-CN")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := NewModel(nil, testSchema(), loc, "yolov5.onnx", t.TempDir())
-	m.quant.outDir = t.TempDir()
-	m.width = 140
-	m.height = 38
-
-	// Jump to Quantize workbench with '6'
-	u, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'6'}})
-	m = u.(Model)
-	if m.activeTab != tabQuant {
-		t.Fatalf("expected tabQuant, got %v", m.activeTab)
-	}
-	emptyView := m.View()
-	if !strings.Contains(emptyView, "尚未运行量化分析") {
-		t.Fatalf("expected Chinese empty quant workbench view, got:\n%s", emptyView)
-	}
-
-	makeRep := func(sqnr0, sqnr1 float64) *quantreport.Report {
-		hist := make([]float64, 32)
-		hist[14], hist[15], hist[16] = 0.25, 0.50, 0.25
-		return &quantreport.Report{
-			QuantReportSchema: 1,
-			CoreVersion:       "1.1.0",
-			ModelPath:         "yolov5.onnx",
-			Summary: quantreport.Summary{
-				Pipeline:        "detection",
-				CalibMode:       "images_dir",
-				CalibSamples:    16,
-				ActMethod:       "entropy",
-				WeightMethod:    "per_channel_minmax",
-				TotalLayers:     2,
-				MeanSQNRdB:      (sqnr0 + sqnr1) / 2,
-				MinSQNRdB:       sqnr1,
-				WorstSQNRLayer:  "head_conv",
-				OutputSQNRdB:    sqnr1,
-				OutputCosineSim: 0.998,
-				PassCount:       1,
-				HighRiskCount:   1,
-			},
-			Layers: []quantreport.LayerMetrics{
-				{OpIdx: 0, Name: "stem_conv", OpType: "Conv", OutName: "t0", MethodUsed: "entropy", OutScale: 0.02, SQNRdB: sqnr0, CosineSim: 0.999, ClipRate: 0.001, DynamicRangeUtil: 0.95, RiskLevel: "PASS", HistLo: -1, HistHi: 1, FP32Hist: hist, INT8Hist: hist},
-				{OpIdx: 1, Name: "head_conv", OpType: "Conv", OutName: "t1", MethodUsed: "entropy", OutScale: 0.08, SQNRdB: sqnr1, CosineSim: 0.972, ClipRate: 0.06, DynamicRangeUtil: 1.0, RiskLevel: "HIGH_RISK", HistLo: -3, HistHi: 3, FP32Hist: hist, INT8Hist: hist},
-			},
-		}
-	}
-
-	m.SetQuantReport(makeRep(28.0, 12.5))
-	m.SetQuantReport(makeRep(30.0, 18.5)) // prevReport now populated for Diff!
-
-	// Wide 3-pane Bento view (140x38)
-	wide := m.View()
-	for _, want := range []string{"量化全局遥测", "逐层诊断指标", "全网 SQNR 趋势曲线", "激活分布直方图与详情", "stem_conv", "head_conv"} {
-		if !strings.Contains(wide, want) {
-			t.Fatalf("expected %q in wide btop quant view", want)
-		}
-	}
-
-	// Narrow SSH view (80x24) renders cleanly without panic or overflow
-	m.width = 80
-	m.height = 24
-	narrow := m.View()
-	if !strings.Contains(narrow, "stem_conv") {
-		t.Fatalf("expected narrow view to show layers")
-	}
-
-	// Sort by SQNR ascending ('s'): head_conv (18.5 dB) moves to index 0
-	m.width = 140
-	m.height = 38
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
-	m = u.(Model)
-	fl := m.filteredQuantLayers()
-	if len(fl) != 2 || fl[0].Name != "head_conv" {
-		t.Fatalf("expected head_conv first after SQNR ascending sort, got %+v", fl)
-	}
-
-	// Filter HIGH_RISK ('f' twice: risk -> high)
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
-	m = u.(Model)
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
-	m = u.(Model)
-	if len(m.filteredQuantLayers()) != 1 {
-		t.Fatalf("expected 1 HIGH_RISK layer, got %d", len(m.filteredQuantLayers()))
-	}
-
-	// Open floating layer override modal ('enter'), cycle act method, save!
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = u.(Model)
-	if m.quant.modal != qModalLayerOverride {
-		t.Fatalf("expected override modal open")
-	}
-	modalView := m.View()
-	if !strings.Contains(modalView, "单层量化策略覆写") {
-		t.Fatalf("expected override modal title in view")
-	}
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}) // cycle ActMethod -> minmax
-	m = u.(Model)
-	m.quant.modalCursor = 5 // Save
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = u.(Model)
-	if m.quant.modal != qModalNone || m.quant.overrides["head_conv"].ActMethod != "minmax" {
-		t.Fatalf("expected head_conv override saved, got %+v", m.quant.overrides)
-	}
-
-	// Toggle Diff mode ('d') and ASCII mode ('A') and English ('L')
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	m = u.(Model)
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
-	m = u.(Model)
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
-	m = u.(Model)
-	diffASCII := m.View()
-	if !strings.Contains(diffASCII, "[DIFF]") || !strings.Contains(diffASCII, "+6.00") || !strings.Contains(diffASCII, "ASCII") {
-		t.Fatalf("expected DIFF (+6.00) and ASCII mode in English view, got:\n%s", diffASCII)
-	}
-
-	// Export HTML & bind quant_profile ('e')
-	u, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'e'}})
-	m = u.(Model)
-	if _, err := os.Stat(filepath.Join(m.quant.outDir, "quant_report.html")); err != nil {
-		t.Fatalf("expected exported HTML report: %v", err)
-	}
-	if m.params["quant_profile"] == "" {
-		t.Fatalf("expected quant_profile bound in compile params")
-	}
+	_ = lipgloss.Width(m.View())
 }

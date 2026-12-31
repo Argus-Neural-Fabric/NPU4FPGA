@@ -694,7 +694,7 @@ func main() {
 		model.SetPipelineOptions(*pipeline, *compactHeads, threshold)
 		model.SetIgnoreCompat(*ignoreCompat)
 		model.SetASCIIMode(*asciiTUI)
-		p := tea.NewProgram(model, tea.WithAltScreen())
+		p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 		if _, err := p.Run(); err != nil {
 			fatal(loc, err)
 		}

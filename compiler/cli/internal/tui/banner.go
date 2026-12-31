@@ -4,15 +4,16 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
 )
 
-// Exact ANF / Compiler ASCII art banner embedded directly in the frontend (zero external file dependency).
 var bannerANFLines = []string{
-	`____________   ___________`,
-	`___    |__  | / /__  ____/`,
-	`__  /| |_   |/ /__  /_    `,
-	`_  ___ |  /|  / _  __/    `,
-	`/_/  |_/_/ |_/  /_/       `,
+	`   ___    _   __ ______`,
+	`  /   |  / | / // ____/`,
+	` / /| | /  |/ // /_    `,
+	`/ ___ |/ /|  // __/    `,
+	`/_/  |_/_/ |_//_/      `,
 }
 
 var bannerCompilerLines = []string{
@@ -24,17 +25,36 @@ var bannerCompilerLines = []string{
 	`                    /_/                     `,
 }
 
-const bannerWidth = 44
+func renderCenteredBanner(width int, compact bool, th widgets.Theme) string {
+	anfSty := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
+	compSty := lipgloss.NewStyle().Foreground(th.Secondary)
 
-func renderASCIIBanner() string {
-	anfStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#38bdf8")).Bold(true)
-	compStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#93c5fd"))
-	var out []string
-	for _, l := range bannerANFLines {
-		out = append(out, anfStyle.Render(l))
+	var lines []string
+	if compact {
+		lines = append(lines, anfSty.Render("ANF"))
+		lines = append(lines, compSty.Render("NPU4FPGA Compiler"))
+	} else if width >= 92 {
+		// Side-by-side crisp emblem when plenty of horizontal space
+		for i := 0; i < len(bannerANFLines); i++ {
+			lines = append(lines, anfSty.Render(bannerANFLines[i]))
+		}
+		for _, l := range bannerCompilerLines {
+			lines = append(lines, compSty.Render(l))
+		}
+	} else {
+		for _, l := range bannerANFLines {
+			lines = append(lines, anfSty.Render(l))
+		}
 	}
-	for _, l := range bannerCompilerLines {
-		out = append(out, compStyle.Render(l))
+
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		w := lipgloss.Width(l)
+		pad := (width - w) / 2
+		if pad < 0 {
+			pad = 0
+		}
+		out[i] = strings.Repeat(" ", pad) + l
 	}
 	return strings.Join(out, "\n")
 }
