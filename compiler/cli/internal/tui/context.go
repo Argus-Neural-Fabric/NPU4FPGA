@@ -151,6 +151,32 @@ func (s *CompilerSession) SetONNXPath(p string) {
 	s.RecentPaths = out
 }
 
+// ClearONNXPath clears the active ONNX model and derived inspection metadata.
+func (s *CompilerSession) ClearONNXPath() {
+	s.ONNXPath = ""
+	s.ModelInfo = nil
+	s.CompatIssues = nil
+}
+
+// FormatTargetLabel formats a target ID for human-readable display while preserving the raw ID.
+func (s *CompilerSession) FormatTargetLabel(targetID string) string {
+	id := strings.TrimSpace(targetID)
+	if id == "" {
+		return "-"
+	}
+	if id == "kv260" {
+		return "K26 SOM (kv260)"
+	}
+	if s.Schema != nil {
+		for _, t := range s.Schema.Targets {
+			if t.ID == id && strings.TrimSpace(t.DisplayName) != "" {
+				return t.DisplayName
+			}
+		}
+	}
+	return id
+}
+
 func (s *CompilerSession) SetOutDir(p string) {
 	cleaned := coreclient.SanitizeInputPath(p)
 	if cleaned == "" {
@@ -197,6 +223,8 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 			mx := maxInt(0, (w-mw)/2)
 			my := maxInt(0, (h-mh)/2)
 			if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+				s.CompatEdit = false
+				s.CompatBuf = ""
 				if msg.Button == tea.MouseButtonWheelUp && s.CompatCursor > 0 {
 					s.CompatCursor--
 				} else if msg.Button == tea.MouseButtonWheelDown && s.CompatCursor < 3 {
@@ -208,17 +236,23 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 				return nil
 			}
 			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+				s.CompatEdit = false
+				s.CompatBuf = ""
 				host.CloseModal()
 				return nil
 			}
 			localY := msg.Y - my
 			localX := msg.X - mx
 			if localY == 0 && localX >= mw-9 {
+				s.CompatEdit = false
+				s.CompatBuf = ""
 				host.CloseModal()
 				return nil
 			}
 			row := localY - 1
 			if row >= 0 && row <= 3 {
+				s.CompatEdit = false
+				s.CompatBuf = ""
 				s.CompatCursor = row
 				switch row {
 				case 0:
@@ -282,6 +316,14 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 				s.RunCompatAnalysis()
 			case "r":
 				s.RunCompatAnalysis()
+			case "delete", "backspace":
+				if s.CompatCursor == 0 {
+					s.CompatBundleDir = ""
+					s.RunCompatAnalysis()
+				} else if s.CompatCursor == 1 {
+					s.CompatHWManifest = ""
+					s.RunCompatAnalysis()
+				}
 			case "enter", " ":
 				switch s.CompatCursor {
 				case 0:
@@ -303,13 +345,16 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 			mw := minInt(82, maxInt(50, w-6))
 			mh := minInt(26, maxInt(16, h-4))
 			innerW := mw - 4
+			valAvail := maxInt(6, innerW-(2+22+3))
 			row := func(idx int, label, val string) string {
 				ptr := "  "
 				if s.CompatCursor == idx {
 					ptr = "▸ "
 				}
-				if s.CompatCursor == idx && s.CompatEdit {
-					val = s.CompatBuf + "█"
+				if s.CompatCursor == idx && s.CompatEdit && (idx == 0 || idx == 1) {
+					val = workbench.TailFit(s.CompatBuf, maxInt(4, valAvail-1)) + "█"
+				} else if (idx == 0 || idx == 1) && val != "-" {
+					val = workbench.TailFit(val, valAvail)
 				}
 				txt := ptr + workbench.PadRight(label, 22) + " : " + val
 				if s.CompatCursor == idx {

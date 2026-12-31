@@ -328,3 +328,111 @@ func TestCompileAnalyzeVerifyPlugins(t *testing.T) {
 		t.Fatalf("expected PASS and logits in Verify view")
 	}
 }
+
+func TestSixBugFixesAndUXPolish(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch := testSchema()
+	sch.Targets[0].Params = append(sch.Targets[0].Params, coreclient.ParamSchema{
+		ID: "sample", Type: "path", LabelKey: "param.sample.label", DescKey: "param.sample.desc", Default: "",
+	})
+	m := NewModel(nil, sch, loc, "det.onnx", "out_dir")
+	m.WB.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Bug #1: Compile page mouse-clicking bool row while path row is editing clears edit mode
+	m.WB.Navigate("compile")
+	m.compile.cursor = 2 // sample (path; compact_heads is hidden unless detection)
+	m.compile.activateParam(m.Session.VisibleParams())
+	if !m.compile.edit {
+		t.Fatal("expected sample path param to enter edit mode")
+	}
+	// Click row 0 (dual_bank bool) -> edit must clear and dual_bank must stay bool
+	m.compile.HandleMouse(workbench.PaneMouseEvent{
+		PaneID: "compile_params", LocalX: 6, LocalY: 1, W: 60, H: 20,
+		Msg: tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+	})
+	if m.compile.edit {
+		t.Fatal("expected edit mode cleared when clicking bool row")
+	}
+	if _, ok := m.Session.Params["dual_bank"].(bool); !ok {
+		t.Fatalf("expected dual_bank to stay bool, got %T (%v)", m.Session.Params["dual_bank"], m.Session.Params["dual_bank"])
+	}
+	renderedCompile := workbench.StripANSI(m.compile.RenderPane("compile_params", 56, 18, true))
+	if strings.Contains(renderedCompile, "█") {
+		t.Fatalf("bool row must not render text input cursor:\n%s", renderedCompile)
+	}
+
+	// UX #3: Long path input in compile_params shows tail with leading ellipsis and cursor
+	m.compile.cursor = 2
+	m.compile.edit = true
+	m.compile.editBuf = `D:\workspace\very\deep\nested\datasets\calibration\tail_target_file.npy`
+	renderedEdit := workbench.StripANSI(m.compile.RenderPane("compile_params", 62, 18, true))
+	if !strings.Contains(renderedEdit, "…") || !strings.Contains(renderedEdit, "tail_target_file.npy█") {
+		t.Fatalf("expected tail-aligned path editor with ellipsis and cursor, got:\n%s", renderedEdit)
+	}
+	m.compile.edit = false
+
+	// Bug #1 on Quantize setup: editing numeric row 3 then clicking bool row 6 clears cfgEdit
+	m.WB.Navigate("quantize")
+	m.quantize.cfgCursor = 3 // percentile
+	m.quantize.activateSetupRow(3)
+	if !m.quantize.cfgEdit {
+		t.Fatal("expected percentile row to enter cfgEdit mode")
+	}
+	m.quantize.HandleMouse(workbench.PaneMouseEvent{
+		PaneID: "quant_setup", LocalX: 8, LocalY: 10, W: 80, H: 24, // row = 10 - 4 = 6 (biasCorrection)
+		Msg: tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+	})
+	if m.quantize.cfgEdit || !m.quantize.biasCorrection {
+		t.Fatalf("expected cfgEdit=false and biasCorrection=true after click, edit=%v bc=%v", m.quantize.cfgEdit, m.quantize.biasCorrection)
+	}
+	qv := workbench.StripANSI(m.quantize.renderSetupPane(90, 24, true))
+	if strings.Contains(qv, "█") {
+		t.Fatalf("quant setup bool row must not render cursor:\n%s", qv)
+	}
+
+	// UX #2: ZH Quantize setup displays Chinese (English) labels
+	for _, want := range []string{"自动识别 (auto)", "极值法 (MinMax)", "逐通道极值 (Per-Channel MinMax)"} {
+		if !strings.Contains(qv, want) {
+			t.Fatalf("expected %q in ZH quantize setup, got:\n%s", want, qv)
+		}
+	}
+
+	// UX #4: Clearing single calibPath with Delete preserves other quantize options
+	m.quantize.calibPath = `D:\very\long\path\to\calib_dir`
+	m.quantize.actMethod = "entropy"
+	m.quantize.cfgCursor = 0
+	m.quantize.handleSetupKey(tea.KeyMsg{Type: tea.KeyDelete})
+	if m.quantize.calibPath != "" {
+		t.Fatalf("expected calibPath cleared on Delete, got %q", m.quantize.calibPath)
+	}
+	if m.quantize.actMethod != "entropy" || !m.quantize.biasCorrection {
+		t.Fatalf("expected other settings preserved when clearing single path, act=%q bc=%v", m.quantize.actMethod, m.quantize.biasCorrection)
+	}
+
+	// Clicking [×] on quant_setup row 0 also clears calibPath
+	m.quantize.calibPath = `D:\another\calib.npy`
+	m.quantize.HandleMouse(workbench.PaneMouseEvent{
+		PaneID: "quant_setup", LocalX: 88, LocalY: 4, W: 90, H: 24,
+		Msg: tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+	})
+	if m.quantize.calibPath != "" {
+		t.Fatalf("expected clicking [×] on row 0 to clear calibPath, got %q", m.quantize.calibPath)
+	}
+
+	// UX #6: Analyze page maps raw "kv260" target to "K26 SOM (kv260)"
+	m.Session.Analysis = map[string]any{
+		"target":  "kv260",
+		"compute": map[string]any{"logical_macs": 1e6, "physical_macs": 1e6, "num_instructions": 10.0, "op_counts": map[string]any{"CONV": 2.0}},
+		"memory":  map[string]any{"act_bank0_peak_bytes": 1024.0, "act_bank0_capacity_bytes": 1048576.0},
+		"ddr":     map[string]any{"total_rd_bytes": 1024.0, "total_wr_bytes": 512.0, "ops_per_byte": 1.0},
+		"latency": map[string]any{"freq_mhz": 250.0, "overlap_ms": 1.0, "overlap_fps": 1000.0, "serial_ms": 1.5, "speedup_vs_serial": 1.5},
+	}
+	m.WB.Navigate("analyze")
+	av := workbench.StripANSI(m.View())
+	if !strings.Contains(av, "K26 SOM (kv260)") {
+		t.Fatalf("expected 'K26 SOM (kv260)' in Analyze view, got:\n%s", av)
+	}
+}

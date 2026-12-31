@@ -67,6 +67,9 @@ func (p *VerifyPlugin) Actions() []workbench.ActionSpec {
 
 func (p *VerifyPlugin) pickBundle() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_bundle"), p.s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+		if sel == "" {
+			return nil
+		}
 		p.s.SetOutDir(sel)
 		return p.StartVerify()
 	})

@@ -62,6 +62,10 @@ func (p *InspectPlugin) Actions() []workbench.ActionSpec {
 func (p *InspectPlugin) openONNXPicker() {
 	loc := p.host.Loc()
 	p.host.OpenPicker(loc.T("picker.open_onnx"), p.s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
+		if sel == "" {
+			p.s.ClearONNXPath()
+			return nil
+		}
 		p.s.SetONNXPath(sel)
 		p.host.Navigate("inspect")
 		return p.StartInspect()

@@ -55,18 +55,28 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		switch kind {
 		case "onnx":
 			m.WB.OpenPicker(loc.T("picker.open_onnx"), s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
+				if sel == "" {
+					s.ClearONNXPath()
+					return nil
+				}
 				s.SetONNXPath(sel)
 				m.WB.Navigate("inspect")
 				return m.inspect.StartInspect()
 			})
 		case "bundle":
 			m.WB.OpenPicker(loc.T("picker.open_bundle"), s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+				if sel == "" {
+					return nil
+				}
 				s.SetOutDir(sel)
 				m.WB.Navigate("analyze")
 				return m.analyze.StartAnalyze()
 			})
 		case "report":
 			m.WB.OpenPicker(loc.T("picker.open_report"), m.quantize.outDir, workbench.PickerFile, []string{".json"}, func(sel string) tea.Cmd {
+				if sel == "" {
+					return nil
+				}
 				rep, err := quantreport.LoadReport(sel)
 				if err != nil {
 					m.WB.SetError(err.Error())

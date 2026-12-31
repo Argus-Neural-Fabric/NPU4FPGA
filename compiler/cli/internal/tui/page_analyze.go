@@ -69,6 +69,9 @@ func (p *AnalyzePlugin) Actions() []workbench.ActionSpec {
 
 func (p *AnalyzePlugin) pickBundle() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_bundle"), p.s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+		if sel == "" {
+			return nil
+		}
 		p.s.SetOutDir(sel)
 		return p.StartAnalyze()
 	})
@@ -221,7 +224,7 @@ func (p *AnalyzePlugin) RenderPane(paneID string, w, h int, focused bool) string
 			lines = append(lines, fmt.Sprintf("Queues: LD=%.0f ST=%.0f CONV=%.0f VEC=%.0f",
 				asNum(qc["LD"]), asNum(qc["ST"]), asNum(qc["CONV"]), asNum(qc["VEC"])))
 		}
-		return workbench.TitledBox(loc.T("metric.section.memory"), valueOrDash(asStr(p.s.Analysis["target"])), strings.Join(lines, "\n"), w, h, focused, th, ascii)
+		return workbench.TitledBox(loc.T("metric.section.memory"), p.s.FormatTargetLabel(asStr(p.s.Analysis["target"])), strings.Join(lines, "\n"), w, h, focused, th, ascii)
 
 	case "analyze_ops":
 		ops := asMap(comp["op_counts"])

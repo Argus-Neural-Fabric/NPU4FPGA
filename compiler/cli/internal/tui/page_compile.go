@@ -74,7 +74,11 @@ func (p *CompilePlugin) Actions() []workbench.ActionSpec {
 
 func (p *CompilePlugin) pickONNX() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_onnx"), p.s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
-		p.s.SetONNXPath(sel)
+		if sel == "" {
+			p.s.ClearONNXPath()
+		} else {
+			p.s.SetONNXPath(sel)
+		}
 		return nil
 	})
 }
@@ -92,7 +96,11 @@ func (p *CompilePlugin) pickCalib() {
 }
 func (p *CompilePlugin) pickOut() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_out"), p.s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
-		p.s.SetOutDir(sel)
+		if sel == "" {
+			p.s.SetOutDir("./bundle_out")
+		} else {
+			p.s.SetOutDir(sel)
+		}
 		return nil
 	})
 }
@@ -274,6 +282,11 @@ func (p *CompilePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 			p.cursor++
 		}
 		return true, nil
+	case "delete", "backspace":
+		if p.cursor >= 0 && p.cursor < len(params) && params[p.cursor].Type == "path" {
+			p.s.Params[params[p.cursor].ID] = ""
+		}
+		return true, nil
 	case "enter", " ":
 		p.activateParam(params)
 		return true, nil
@@ -282,7 +295,9 @@ func (p *CompilePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 }
 
 func (p *CompilePlugin) activateParam(params []coreclient.ParamSchema) {
-	if p.cursor >= len(params) {
+	p.edit = false
+	p.editBuf = ""
+	if p.cursor < 0 || p.cursor >= len(params) {
 		return
 	}
 	pr := params[p.cursor]
@@ -310,10 +325,13 @@ func (p *CompilePlugin) activateParam(params []coreclient.ParamSchema) {
 
 func (p *CompilePlugin) commitParamEdit() {
 	params := p.s.VisibleParams()
-	if p.cursor >= len(params) {
+	if p.cursor < 0 || p.cursor >= len(params) {
 		return
 	}
 	pr := params[p.cursor]
+	if pr.Type != "number" && pr.Type != "path" {
+		return
+	}
 	cleaned := coreclient.SanitizeInputPath(p.editBuf)
 	if pr.Type == "number" {
 		f, err := strconv.ParseFloat(cleaned, 64)
@@ -343,6 +361,10 @@ func (p *CompilePlugin) commitParamEdit() {
 
 func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	msg := ev.Msg
+	if msg.Action == tea.MouseActionPress {
+		p.edit = false
+		p.editBuf = ""
+	}
 	if ev.PaneID == "compile_bindings" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 		if ev.LocalY == 0 {
 			loc := p.host.Loc()
@@ -357,13 +379,26 @@ func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			}
 			return nil
 		}
+		clearHit := ev.LocalX >= ev.W-6
 		switch ev.LocalY - 1 {
 		case 1:
-			p.pickONNX()
+			if clearHit && p.s.ONNXPath != "" {
+				p.s.ClearONNXPath()
+			} else {
+				p.pickONNX()
+			}
 		case 2:
-			p.pickProfile()
+			if clearHit && asStr(p.s.Params["quant_profile"]) != "" {
+				p.s.Params["quant_profile"] = ""
+			} else {
+				p.pickProfile()
+			}
 		case 3:
-			p.pickCalib()
+			if clearHit && asStr(p.s.Params["sample"]) != "" {
+				p.s.Params["sample"] = ""
+			} else {
+				p.pickCalib()
+			}
 		case 4:
 			p.pickOut()
 		case 6:
@@ -407,22 +442,50 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 		if t := p.s.CurrentTarget(); t != nil {
 			tgt = t.DisplayName
 		}
-		prof := asStr(p.s.Params["quant_profile"])
-		if prof == "" {
-			prof = fg(th.Dim, false).Render(loc.T("compile.one_shot"))
+		bindRow := func(prefix, rawVal, styledVal string, canClear bool) string {
+			pw := lipgloss.Width(prefix)
+			suffix := ""
+			sw := 0
+			if canClear {
+				suffix = " " + fg(th.Muted, false).Render("[×]")
+				sw = 4
+			}
+			avail := maxInt(6, innerW-pw-sw)
+			disp := styledVal
+			if disp == "" {
+				if rawVal == "" {
+					disp = "-"
+				} else {
+					disp = workbench.TailFit(rawVal, avail)
+				}
+			} else if rawVal != "" {
+				disp = workbench.TailFit(disp, avail)
+			}
+			left := prefix + disp
+			if !canClear {
+				return left
+			}
+			gap := maxInt(1, innerW-lipgloss.Width(left)-sw)
+			return left + strings.Repeat(" ", gap) + suffix
+		}
+		profRaw := asStr(p.s.Params["quant_profile"])
+		profStyled := ""
+		if profRaw == "" {
+			profStyled = fg(th.Dim, false).Render(loc.T("compile.one_shot"))
 		} else {
-			prof = fg(th.Green, false).Render(p.s.ShortBase(prof))
+			profStyled = fg(th.Green, false).Render(p.s.ShortBase(profRaw))
 		}
 		verState := fg(th.Dim, false).Render(loc.T("label.off"))
 		if p.s.VerifyAfterCompile {
 			verState = fg(th.Green, true).Render(loc.T("label.on"))
 		}
+		sampleRaw := asStr(p.s.Params["sample"])
 		lines := []string{
 			fg(th.Muted, false).Render(loc.T("label.target")+": ") + workbench.Truncate(tgt, maxInt(8, innerW-12)),
-			workbench.Mnemonic(loc.T("action.path"), 'p', th, false) + " ONNX : " + workbench.Truncate(valueOrDash(p.s.ONNXPath), maxInt(8, innerW-18)),
-			workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false) + " : " + workbench.Truncate(prof, maxInt(8, innerW-18)),
-			workbench.Mnemonic(loc.T("action.calib"), 'c', th, false) + " : " + workbench.Truncate(valueOrDash(asStr(p.s.Params["sample"])), maxInt(8, innerW-18)),
-			workbench.Mnemonic(loc.T("label.out_dir"), 'o', th, false) + " : " + workbench.Truncate(valueOrDash(p.s.OutDir), maxInt(8, innerW-18)),
+			bindRow(workbench.Mnemonic(loc.T("action.path"), 'p', th, false)+" ONNX : ", p.s.ONNXPath, "", p.s.ONNXPath != ""),
+			bindRow(workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false)+" : ", profRaw, profStyled, profRaw != ""),
+			bindRow(workbench.Mnemonic(loc.T("action.calib"), 'c', th, false)+" : ", sampleRaw, "", sampleRaw != ""),
+			bindRow(workbench.Mnemonic(loc.T("label.out_dir"), 'o', th, false)+" : ", p.s.OutDir, "", false),
 			"",
 			fmt.Sprintf("%s : %s", workbench.Mnemonic(loc.T("param.verify.label"), 'v', th, p.s.VerifyAfterCompile), verState),
 			fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
@@ -467,14 +530,16 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 	if p.cursor >= p.scroll+listH {
 		p.scroll = p.cursor - listH + 1
 	}
+	lw := maxInt(14, minInt(26, innerW/2))
+	valAvail := maxInt(6, innerW-(2+lw+3))
 	end := minInt(len(params), p.scroll+listH)
 	var lines []string
 	for i := p.scroll; i < end; i++ {
 		pr := params[i]
 		label := loc.TFallback(pr.LabelKey, pr.DefaultLabel)
 		var val string
-		if i == p.cursor && p.edit {
-			val = p.editBuf + "█"
+		if i == p.cursor && p.edit && (pr.Type == "number" || pr.Type == "path") {
+			val = workbench.TailFit(p.editBuf, maxInt(4, valAvail-1)) + "█"
 		} else {
 			switch pr.Type {
 			case "bool":
@@ -495,6 +560,8 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 						break
 					}
 				}
+			case "path":
+				val = workbench.TailFit(valueOrDash(asStr(p.s.Params[pr.ID])), valAvail)
 			default:
 				val = valueOrDash(fmt.Sprint(p.s.Params[pr.ID]))
 			}
@@ -503,7 +570,6 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 		if i == p.cursor {
 			ptr = "▸ "
 		}
-		lw := maxInt(14, minInt(26, innerW/2))
 		dispLabel := workbench.PadRight(workbench.Truncate(label, lw), lw)
 		if i == p.cursor && lipgloss.Width(label) > lw {
 			dispLabel = workbench.Marquee(label, lw, p.host.UITick())

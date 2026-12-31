@@ -319,6 +319,8 @@ func (p *QuantizePlugin) ContextMenu() *workbench.ContextMenuSpec {
 }
 
 func (p *QuantizePlugin) toggleConfigView() {
+	p.cfgEdit = false
+	p.cfgBuf = ""
 	if p.report == nil {
 		p.showConfig = true
 		return
@@ -406,6 +408,8 @@ func (p *QuantizePlugin) bindToCompile() {
 
 // StartQuantize runs `anf-cc quantize` in a sibling staging directory and atomically swaps on success.
 func (p *QuantizePlugin) StartQuantize() tea.Cmd {
+	p.cfgEdit = false
+	p.cfgBuf = ""
 	if p.s.ONNXPath == "" {
 		p.host.SetError(p.host.Loc().T("error.missing_onnx"))
 		return nil
@@ -824,6 +828,13 @@ func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		return true, nil
 	case "r":
 		return true, p.StartQuantize()
+	case "delete", "backspace":
+		if p.cfgCursor == 0 {
+			p.calibPath = ""
+		} else if p.cfgCursor == 9 {
+			p.outDir = "./quant_out"
+		}
+		return true, nil
 	case "enter", " ":
 		return true, p.activateSetupRow(p.cfgCursor)
 	}
@@ -831,6 +842,8 @@ func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 }
 
 func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
+	p.cfgEdit = false
+	p.cfgBuf = ""
 	loc := p.host.Loc()
 	switch row {
 	case 0: // Calibration path -> directly open PathPicker!
@@ -858,7 +871,11 @@ func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
 		p.sensitivity = !p.sensitivity
 	case 9: // Output directory -> directly open PathPicker!
 		p.host.OpenPicker(loc.T("picker.open_out"), p.outDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
-			p.outDir = coreclient.SanitizeInputPath(sel)
+			if sel == "" {
+				p.outDir = "./quant_out"
+			} else {
+				p.outDir = coreclient.SanitizeInputPath(sel)
+			}
 			return nil
 		})
 	case 10:
@@ -990,10 +1007,31 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 
 	// Setup form mouse clicks
 	if ev.PaneID == "quant_setup" {
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			p.cfgEdit = false
+			p.cfgBuf = ""
+			maxRow := 11
+			if p.report != nil {
+				maxRow = 12
+			}
+			if msg.Button == tea.MouseButtonWheelUp && p.cfgCursor > 0 {
+				p.cfgCursor--
+			} else if msg.Button == tea.MouseButtonWheelDown && p.cfgCursor+1 < maxRow {
+				p.cfgCursor++
+			}
+			return nil
+		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			p.cfgEdit = false
+			p.cfgBuf = ""
 			// Rows start at LocalY=4 inside setup card
 			row := ev.LocalY - 4
 			if row >= 0 && row <= 11 {
+				if row == 0 && p.calibPath != "" && ev.LocalX >= ev.W-6 {
+					p.cfgCursor = 0
+					p.calibPath = ""
+					return nil
+				}
 				if row == 10 {
 					return p.activateSetupRow(10)
 				}
@@ -1150,6 +1188,8 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 	my := maxInt(0, (h-mh)/2)
 
 	if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+		p.ovrEdit = false
+		p.ovrBuf = ""
 		if msg.Button == tea.MouseButtonWheelUp && p.ovrCursor > 0 {
 			p.ovrCursor--
 		} else if msg.Button == tea.MouseButtonWheelDown && p.ovrCursor < 6 {
@@ -1164,6 +1204,7 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 	if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
 		p.ovrOpen = false
 		p.ovrEdit = false
+		p.ovrBuf = ""
 		return nil
 	}
 	localY := msg.Y - my
@@ -1171,6 +1212,7 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 	if localY == 0 && localX >= mw-9 {
 		p.ovrOpen = false
 		p.ovrEdit = false
+		p.ovrBuf = ""
 		return nil
 	}
 	// Row mapping inside modal box:
@@ -1185,6 +1227,8 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 		mapped = 6
 	}
 	if mapped >= 0 {
+		p.ovrEdit = false
+		p.ovrBuf = ""
 		p.ovrCursor = mapped
 		p.handleOverrideKey(tea.KeyMsg{Type: tea.KeyEnter})
 	}
@@ -1252,6 +1296,48 @@ func (p *QuantizePlugin) RenderPane(paneID string, w, h int, focused bool) strin
 	return ""
 }
 
+func (p *QuantizePlugin) formatPreset(v string) string {
+	key := strings.ReplaceAll(v, "-", "_")
+	return p.host.Loc().TFallback("choice.quant_preset."+key, v)
+}
+
+func (p *QuantizePlugin) formatActMethod(v string) string {
+	return p.host.Loc().TFallback("choice.quant_method."+v, v)
+}
+
+func (p *QuantizePlugin) formatWeightMethod(v string) string {
+	switch v {
+	case "per_channel_minmax":
+		return p.host.Loc().TFallback("choice.quant_weight.minmax", v)
+	case "per_channel_mse":
+		return p.host.Loc().TFallback("choice.quant_weight.mse", v)
+	default:
+		return v
+	}
+}
+
+func (p *QuantizePlugin) formatOverrideBias(v string) string {
+	if v == "" {
+		return ""
+	}
+	loc := p.host.Loc()
+	isZH := strings.HasPrefix(strings.ToLower(loc.Active()), "zh")
+	switch v {
+	case "on":
+		if isZH {
+			return loc.T("label.on") + " (on)"
+		}
+		return loc.T("label.on")
+	case "off":
+		if isZH {
+			return loc.T("label.off") + " (off)"
+		}
+		return loc.T("label.off")
+	default:
+		return v
+	}
+}
+
 func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 	th := p.host.Theme()
 	loc := p.host.Loc()
@@ -1268,44 +1354,50 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 		}
 		return fg(th.Dim, false).Render("○ " + loc.T("label.off"))
 	}
+	lw := minInt(26, maxInt(14, innerW/3))
+	valAvail := maxInt(6, innerW-(2+lw+3))
 	row := func(idx int, label, val string) string {
 		ptr := "  "
 		if p.cfgCursor == idx {
 			ptr = "▸ "
 		}
-		if p.cfgCursor == idx && p.cfgEdit {
-			val = p.cfgBuf + "█"
+		if p.cfgCursor == idx && p.cfgEdit && (idx == 3 || idx == 5) {
+			val = workbench.TailFit(p.cfgBuf, maxInt(4, valAvail-1)) + "█"
 		}
-		lw := minInt(26, maxInt(14, innerW/3))
 		dispLbl := workbench.PadRight(workbench.Truncate(label, lw), lw)
 		if p.cfgCursor == idx && lipgloss.Width(label) > lw {
 			dispLbl = workbench.Marquee(label, lw, p.host.UITick())
 		}
 		txt := ptr + dispLbl + " : " + val
+		if idx == 0 && p.calibPath != "" {
+			clearTag := " " + fg(th.Muted, false).Render("[×]")
+			gap := maxInt(1, innerW-lipgloss.Width(txt)-4)
+			txt = txt + strings.Repeat(" ", gap) + clearTag
+		}
 		if p.cfgCursor == idx {
 			return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
 		}
 		return workbench.SliceColumns(txt, 0, innerW)
 	}
 
-	calibVal := p.calibPath
-	if calibVal == "" {
+	calibVal := workbench.TailFit(p.calibPath, maxInt(4, valAvail-4))
+	if p.calibPath == "" {
 		calibVal = fg(th.Dim, false).Render(loc.T("quant.cfg.synthetic"))
 	}
 	lines := []string{
-		fmt.Sprintf("  ONNX: %s", workbench.Truncate(valueOrDash(p.s.ONNXPath), maxInt(12, innerW-10))),
+		fmt.Sprintf("  ONNX: %s", workbench.TailFit(valueOrDash(p.s.ONNXPath), maxInt(12, innerW-10))),
 		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
 		fg(th.Muted, false).Render("  " + loc.T("quant.cfg.subtitle")),
 		row(0, loc.T("quant.cfg.calib"), calibVal),
-		row(1, loc.T("quant.cfg.preset"), p.preset),
-		row(2, loc.T("quant.cfg.act_method"), p.actMethod),
+		row(1, loc.T("quant.cfg.preset"), p.formatPreset(p.preset)),
+		row(2, loc.T("quant.cfg.act_method"), p.formatActMethod(p.actMethod)),
 		row(3, loc.T("quant.cfg.percentile"), strconv.FormatFloat(p.percentile, 'f', -1, 64)),
-		row(4, loc.T("quant.cfg.weight_method"), p.weightMethod),
+		row(4, loc.T("quant.cfg.weight_method"), p.formatWeightMethod(p.weightMethod)),
 		row(5, loc.T("quant.cfg.max_samples"), strconv.Itoa(p.maxSamples)),
 		row(6, loc.T("quant.cfg.bias_corr"), boolStr(p.biasCorrection)),
 		row(7, loc.T("quant.cfg.cle"), boolStr(p.cle)),
 		row(8, loc.T("quant.cfg.sensitivity"), boolStr(p.sensitivity)),
-		row(9, loc.T("quant.cfg.out_dir"), p.outDir),
+		row(9, loc.T("quant.cfg.out_dir"), workbench.TailFit(p.outDir, valAvail)),
 		row(10, workbench.Mnemonic(loc.T("quant.cfg.run_btn"), 'r', th, p.cfgCursor == 10), "⏎"),
 	}
 	if p.report != nil {
@@ -1391,7 +1483,7 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 		if p.searchMode {
 			cur = "█"
 		}
-		lines = append(lines, fg(th.Accent, true).Render("/")+" "+p.searchQuery+cur)
+		lines = append(lines, fg(th.Accent, true).Render("/")+" "+workbench.TailFit(p.searchQuery, maxInt(4, innerW-4))+cur)
 	}
 
 	nameW := maxInt(10, innerW-40)
@@ -1563,13 +1655,14 @@ func (p *QuantizePlugin) RenderModal(w, _ int) string {
 		}
 		return s
 	}
+	valAvail := maxInt(6, innerW-(2+22+3))
 	row := func(idx int, label, val string) string {
 		ptr := "  "
 		if p.ovrCursor == idx {
 			ptr = "▸ "
 		}
-		if p.ovrCursor == idx && p.ovrEdit {
-			val = p.ovrBuf + "█"
+		if p.ovrCursor == idx && p.ovrEdit && (idx == 1 || idx == 3) {
+			val = workbench.TailFit(p.ovrBuf, maxInt(4, valAvail-1)) + "█"
 		}
 		txt := ptr + workbench.PadRight(label, 22) + " : " + val
 		if p.ovrCursor == idx {
@@ -1578,14 +1671,22 @@ func (p *QuantizePlugin) RenderModal(w, _ int) string {
 		return workbench.Truncate(txt, innerW)
 	}
 	d := p.draft
+	actDisp := ""
+	if d.ActMethod != "" {
+		actDisp = p.formatActMethod(d.ActMethod)
+	}
+	wgtDisp := ""
+	if d.WeightMethod != "" {
+		wgtDisp = p.formatWeightMethod(d.WeightMethod)
+	}
 	lines := []string{
 		fg(th.Muted, false).Render(workbench.Truncate(fmt.Sprintf("%s: %s", loc.T("quant.col.layer"), d.LayerName), innerW)),
 		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
-		row(0, loc.T("quant.cfg.act_method"), inh(d.ActMethod)),
+		row(0, loc.T("quant.cfg.act_method"), inh(actDisp)),
 		row(1, loc.T("quant.cfg.percentile"), inh(d.Percentile)),
-		row(2, loc.T("quant.cfg.weight_method"), inh(d.WeightMethod)),
+		row(2, loc.T("quant.cfg.weight_method"), inh(wgtDisp)),
 		row(3, loc.T("quant.ovr.fixed_scale"), inh(d.FixedScale)),
-		row(4, loc.T("quant.cfg.bias_corr"), inh(d.BiasCorrect)),
+		row(4, loc.T("quant.cfg.bias_corr"), inh(p.formatOverrideBias(d.BiasCorrect))),
 		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
 		row(5, loc.T("quant.ovr.save"), "⏎"),
 		row(6, loc.T("quant.ovr.clear"), "⏎"),
