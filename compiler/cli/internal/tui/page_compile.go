@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,73 +10,231 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
-func (m *Model) startCompile() tea.Cmd {
-	if m.onnxPath == "" {
-		m.lastErr = m.loc.T("error.missing_onnx")
+// CompilePlugin merges input/profile bindings and schema-driven target parameters in a resizable SplitTree.
+type CompilePlugin struct {
+	s      *CompilerSession
+	host   workbench.WorkbenchHost
+	tree   *workbench.SplitNode
+	vis    map[string]bool
+	status workbench.StepStatus
+	evCh   <-chan coreclient.CoreEvent
+
+	cursor  int
+	edit    bool
+	editBuf string
+	scroll  int
+}
+
+func newCompilePlugin(s *CompilerSession) *CompilePlugin {
+	return &CompilePlugin{
+		s: s,
+		tree: workbench.HSplit("compile_root", 0.43,
+			workbench.Leaf("compile_bindings"),
+			workbench.Leaf("compile_params"),
+		),
+		vis: map[string]bool{
+			"compile_bindings": true,
+			"compile_params":   true,
+		},
+	}
+}
+
+func (p *CompilePlugin) ID() string                            { return "compile" }
+func (p *CompilePlugin) Title(loc workbench.Translator) string { return loc.T("nav.compile") }
+func (p *CompilePlugin) Status() workbench.StepStatus          { return p.status }
+func (p *CompilePlugin) Init(host workbench.WorkbenchHost) {
+	p.host = host
+	host.Bus().Subscribe("quant.profile_bound", func(v any) {
+		if path, ok := v.(string); ok {
+			p.s.Params["quant_profile"] = path
+		}
+	})
+}
+func (p *CompilePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
+	return p.tree, p.vis
+}
+func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
+func (p *CompilePlugin) HasBlockingInput() bool                  { return p.edit }
+func (p *CompilePlugin) RenderModal(_, _ int) string             { return "" }
+
+func (p *CompilePlugin) Actions() []workbench.ActionSpec {
+	return []workbench.ActionSpec{
+		{ID: "compile.run", Scope: "page:compile", Key: "r", MenuRune: 'r', LabelKey: "action.run", DescKey: "desc.compile_run", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.StartCompile() }},
+		{ID: "compile.onnx", Scope: "page:compile", Key: "p", MenuRune: 'p', LabelKey: "action.path", DescKey: "desc.open_onnx", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickONNX(); return nil }},
+		{ID: "compile.profile", Scope: "page:compile", Key: "q", MenuRune: 'q', LabelKey: "action.bind_compile", DescKey: "desc.compile_profile", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickProfile(); return nil }},
+		{ID: "compile.out", Scope: "page:compile", Key: "o", MenuRune: 'o', LabelKey: "label.out_dir", DescKey: "desc.compile_out", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickOut(); return nil }},
+		{ID: "compile.verify", Scope: "page:compile", Key: "v", MenuRune: 'v', LabelKey: "param.verify.label", DescKey: "desc.compile_verify", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile; return nil }},
+		{ID: "compile.reset", Scope: "page:compile", Key: "x", MenuRune: 'x', LabelKey: "action.reset", DescKey: "desc.compile_reset", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.ResetParamsFromSchema(); p.cursor = 0; return nil }},
+	}
+}
+
+func (p *CompilePlugin) pickONNX() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_onnx"), p.s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
+		p.s.SetONNXPath(sel)
+		return nil
+	})
+}
+func (p *CompilePlugin) pickProfile() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_profile"), asStr(p.s.Params["quant_profile"]), workbench.PickerFile, []string{".json"}, func(sel string) tea.Cmd {
+		p.s.Params["quant_profile"] = coreclient.SanitizeInputPath(sel)
+		return nil
+	})
+}
+func (p *CompilePlugin) pickCalib() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_calib"), asStr(p.s.Params["sample"]), workbench.PickerAny, []string{".npy", ".npz", ".txt", ".json"}, func(sel string) tea.Cmd {
+		p.s.Params["sample"] = coreclient.SanitizeInputPath(sel)
+		return nil
+	})
+}
+func (p *CompilePlugin) pickOut() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_out"), p.s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+		p.s.SetOutDir(sel)
+		return nil
+	})
+}
+
+// StartCompile runs `anf-cc compile` into a staging directory and atomically swaps on success.
+func (p *CompilePlugin) StartCompile() tea.Cmd {
+	if p.s.ONNXPath == "" {
+		p.host.SetError(p.host.Loc().T("error.missing_onnx"))
 		return nil
 	}
-	if m.outDir == "" {
-		m.lastErr = m.loc.T("error.missing_out")
+	if p.s.OutDir == "" {
+		p.host.SetError(p.host.Loc().T("error.missing_out"))
 		return nil
 	}
-	if m.client == nil {
-		m.lastErr = m.loc.T("error.core_not_found")
+	if p.s.Client == nil {
+		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
-	t := m.currentTarget()
 	targetID := ""
-	if t != nil {
+	if t := p.s.CurrentTarget(); t != nil {
 		targetID = t.ID
 	}
-	m.beginTask(PageCompile, "status.compiling")
+	ctx := p.host.BeginTask("compile", "status.compiling")
+	p.status = workbench.StatusRunning
 	ch := make(chan coreclient.CoreEvent, 32)
-	m.evCh = ch
+	p.evCh = ch
 
+	c := p.s.Client
+	targetOut := p.s.OutDir
 	req := coreclient.CompileRequest{
 		Target:       targetID,
-		ONNXPath:     m.onnxPath,
-		OutDir:       m.outDir,
-		Params:       m.compileParams(),
-		IgnoreCompat: m.ignoreCompat,
+		ONNXPath:     p.s.ONNXPath,
+		Params:       p.s.CompileParams(),
+		IgnoreCompat: p.s.IgnoreCompat,
 	}
-	c := m.client
 	runCmd := func() tea.Msg {
-		res, err := c.CompileStream(context.Background(), req, func(ev coreclient.CoreEvent) {
+		defer close(ch)
+		stageDir, stageCleanup, serr := workbench.MakeStageDir(targetOut)
+		if serr != nil {
+			return compileDoneMsg{err: serr}
+		}
+		defer stageCleanup()
+
+		req.OutDir = stageDir
+		res, err := c.CompileStream(ctx, req, func(ev coreclient.CoreEvent) {
 			select {
 			case ch <- ev:
 			default:
 			}
 		})
-		close(ch)
-		return compileDoneMsg{res: res, err: err}
+		if err != nil {
+			return compileDoneMsg{err: err}
+		}
+		if swapErr := workbench.AtomicSwapDir(stageDir, targetOut); swapErr != nil {
+			return compileDoneMsg{err: swapErr}
+		}
+		return compileDoneMsg{res: res}
 	}
-	return tea.Batch(runCmd, waitNextEvent(ch), tickCmd())
+	return tea.Batch(runCmd, waitNextEvent(ch))
 }
 
-func (m *Model) handleCompileKey(msg tea.KeyMsg) (bool, tea.Cmd) {
-	key := msg.String()
-	params := m.visibleParams()
+func (p *CompilePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
+	switch m := msg.(type) {
+	case compileEventMsg:
+		if p.evCh == nil {
+			return nil
+		}
+		ev := m.ev
+		if ev.Event == "progress" {
+			p.host.UpdateProgress(ev.Percent)
+			if ev.I18nKey != "" {
+				p.host.Log(fmt.Sprintf("[%3d%%] %s", ev.Percent, p.host.Loc().T(ev.I18nKey)))
+			}
+		} else if ev.Event == "error" {
+			errStr := p.host.Loc().TFallback("diag."+ev.Code, ev.Message)
+			p.host.SetError(errStr)
+			p.host.Log(errStr)
+			if len(ev.Issues) > 0 {
+				p.s.CompatIssues = ev.Issues
+			}
+		}
+		return waitNextEvent(p.evCh)
 
-	if m.compileEdit {
+	case compileDoneMsg:
+		p.evCh = nil
+		if m.err != nil {
+			p.status = workbench.StatusFail
+			var cerr *coreclient.CoreError
+			if errors.As(m.err, &cerr) {
+				p.host.SetError(p.host.Loc().TFallback("diag."+cerr.Code, cerr.Message))
+			} else {
+				p.host.SetError(m.err.Error())
+			}
+			p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
+			p.host.FinishTask("compile", m.err, false)
+			return nil
+		}
+		p.host.UpdateProgress(100)
+		p.s.CompatIssues = nil
+		p.s.RunCompatAnalysis()
+		if m.res != nil {
+			p.s.CompileRes = map[string]any{"analysis": m.res.Analysis, "verify": m.res.Verify}
+			if m.res.Analysis != nil {
+				p.s.Analysis = m.res.Analysis
+				p.host.Bus().Publish("bundle.analyzed", m.res.Analysis)
+			}
+			if m.res.Verify != nil {
+				p.s.VerifyRes = m.res.Verify
+				p.host.Bus().Publish("bundle.verified", m.res.Verify)
+				p.host.Log(p.host.Loc().T("log.verify_summary", map[string]any{
+					"ins":   m.res.Verify["num_instructions"],
+					"bytes": m.res.Verify["physical_bytes_checked"],
+					"bad":   m.res.Verify["total_mismatches"],
+				}))
+			}
+		}
+		p.status = workbench.StatusPass
+		p.host.SetStatus("status.done")
+		p.host.FinishTask("compile", nil, false)
+	}
+	return nil
+}
+
+func (p *CompilePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
+	key := msg.String()
+	params := p.s.VisibleParams()
+	if p.edit {
 		switch key {
 		case "esc":
-			m.compileEdit = false
-			m.compileEditBuf = ""
+			p.edit = false
+			p.editBuf = ""
 		case "enter":
-			m.commitCompileParamEdit()
-			m.compileEdit = false
+			p.commitParamEdit()
+			p.edit = false
 		case "backspace":
-			r := []rune(m.compileEditBuf)
+			r := []rune(p.editBuf)
 			if len(r) > 0 {
-				m.compileEditBuf = string(r[:len(r)-1])
+				p.editBuf = string(r[:len(r)-1])
 			}
 		default:
 			for _, r := range msg.Runes {
 				if isPrintableInputRune(r) {
-					m.compileEditBuf += string(r)
+					p.editBuf += string(r)
 				}
 			}
 		}
@@ -85,260 +243,271 @@ func (m *Model) handleCompileKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 
 	switch key {
 	case "p":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_onnx"), "onnx", m.onnxPath, widgets.PickerFile, []string{".onnx"})
+		p.pickONNX()
 		return true, nil
 	case "q":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_profile"), "compile_profile", asStr(m.params["quant_profile"]), widgets.PickerFile, []string{".json"})
+		p.pickProfile()
 		return true, nil
 	case "c":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_calib"), "compile_calib", asStr(m.params["sample"]), widgets.PickerAny, []string{".npy", ".npz", ".txt", ".json"})
+		p.pickCalib()
 		return true, nil
 	case "o":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_out"), "compile_out", m.outDir, widgets.PickerDir, nil)
+		p.pickOut()
 		return true, nil
 	case "v":
-		m.verifyAfterCompile = !m.verifyAfterCompile
+		p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile
 		return true, nil
 	case "x":
-		m.resetParamsFromSchema()
-		m.compileCursor = 0
+		p.s.ResetParamsFromSchema()
+		p.cursor = 0
 		return true, nil
 	case "r":
-		if !m.busy {
-			return true, m.startCompile()
-		}
-		return true, nil
+		return true, p.StartCompile()
 	case "up", "k":
-		if m.compileCursor > 0 {
-			m.compileCursor--
+		if p.cursor > 0 {
+			p.cursor--
 		}
 		return true, nil
 	case "down", "j":
-		if m.compileCursor+1 < len(params) {
-			m.compileCursor++
+		if p.cursor+1 < len(params) {
+			p.cursor++
 		}
 		return true, nil
 	case "enter", " ":
-		if m.compileCursor < len(params) {
-			p := params[m.compileCursor]
-			switch p.Type {
-			case "bool":
-				cur, _ := m.params[p.ID].(bool)
-				m.params[p.ID] = !cur
-			case "enum":
-				cur, _ := m.params[p.ID].(string)
-				choices := make([]string, len(p.Choices))
-				for i, ch := range p.Choices {
-					choices[i] = ch.Value
-				}
-				if len(choices) > 0 {
-					m.params[p.ID] = cycleString(cur, choices)
-				}
-			case "number", "path":
-				m.compileEdit = true
-				m.compileEditBuf = fmt.Sprint(m.params[p.ID])
-				if p.ID == "nms_threshold" && m.compileEditBuf == "<nil>" {
-					m.compileEditBuf = ""
-				}
-			}
-		}
+		p.activateParam(params)
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m *Model) commitCompileParamEdit() {
-	params := m.visibleParams()
-	if m.compileCursor >= len(params) {
+func (p *CompilePlugin) activateParam(params []coreclient.ParamSchema) {
+	if p.cursor >= len(params) {
 		return
 	}
-	p := params[m.compileCursor]
-	cleaned := coreclient.SanitizeInputPath(m.compileEditBuf)
-	if p.Type == "number" {
+	pr := params[p.cursor]
+	switch pr.Type {
+	case "bool":
+		cur, _ := p.s.Params[pr.ID].(bool)
+		p.s.Params[pr.ID] = !cur
+	case "enum":
+		cur, _ := p.s.Params[pr.ID].(string)
+		choices := make([]string, len(pr.Choices))
+		for i, ch := range pr.Choices {
+			choices[i] = ch.Value
+		}
+		if len(choices) > 0 {
+			p.s.Params[pr.ID] = cycleString(cur, choices)
+		}
+	case "number", "path":
+		p.edit = true
+		p.editBuf = fmt.Sprint(p.s.Params[pr.ID])
+		if pr.ID == "nms_threshold" && p.editBuf == "<nil>" {
+			p.editBuf = ""
+		}
+	}
+}
+
+func (p *CompilePlugin) commitParamEdit() {
+	params := p.s.VisibleParams()
+	if p.cursor >= len(params) {
+		return
+	}
+	pr := params[p.cursor]
+	cleaned := coreclient.SanitizeInputPath(p.editBuf)
+	if pr.Type == "number" {
 		f, err := strconv.ParseFloat(cleaned, 64)
-		if p.ID == "nms_threshold" {
+		if pr.ID == "nms_threshold" {
 			if cleaned == "" {
 				return
 			}
 			if err != nil || !(f > 0 && f < 1) {
-				m.lastErr = m.loc.T("error.nms_threshold")
+				p.host.SetError(p.host.Loc().T("error.nms_threshold"))
 				return
 			}
-			m.lastErr = ""
+			p.host.SetError("")
 		}
 		if err == nil {
-			if p.Min != nil && f < *p.Min {
-				f = *p.Min
+			if pr.Min != nil && f < *pr.Min {
+				f = *pr.Min
 			}
-			if p.Max != nil && f > *p.Max {
-				f = *p.Max
+			if pr.Max != nil && f > *pr.Max {
+				f = *pr.Max
 			}
-			m.params[p.ID] = f
+			p.s.Params[pr.ID] = f
 		}
 	} else {
-		m.params[p.ID] = cleaned
+		p.s.Params[pr.ID] = cleaned
 	}
 }
 
-func (m Model) renderCompilePage(w, h int) string {
-	showRight := m.showDetailPane && w >= 84
-	if showRight {
-		leftW := (w * 43) / 100
-		rightW := w - leftW - 1
-		left := m.renderCompileLeftPane(leftW, h, m.focusPane == 0)
-		right := m.renderCompileParamsPane(rightW, h, m.focusPane == 1)
-		return lipgloss.JoinHorizontal(lipgloss.Top, left, " ", right)
+func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
+	msg := ev.Msg
+	if ev.PaneID == "compile_bindings" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		switch ev.LocalY - 1 {
+		case 1:
+			p.pickONNX()
+		case 2:
+			p.pickProfile()
+		case 3:
+			p.pickCalib()
+		case 4:
+			p.pickOut()
+		case 6:
+			p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile
+		}
+		return nil
 	}
-	if m.focusPane == 1 {
-		return m.renderCompileParamsPane(w, h, true)
+	if ev.PaneID == "compile_params" {
+		params := p.s.VisibleParams()
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			if msg.Button == tea.MouseButtonWheelUp {
+				p.cursor = maxInt(0, p.cursor-2)
+			} else if len(params) > 0 {
+				p.cursor = minInt(len(params)-1, p.cursor+2)
+			}
+			return nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			idx := p.scroll + (ev.LocalY - 1)
+			if idx >= 0 && idx < len(params) {
+				p.cursor = idx
+				p.activateParam(params)
+			}
+		}
 	}
-	return m.renderCompileLeftPane(w, h, true)
+	return nil
 }
 
-func (m Model) renderCompileLeftPane(width, height int, focused bool) string {
-	th := m.theme()
-	innerW := width - 4
+func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(12, w-4)
 	divCh := "─"
-	if m.asciiMode {
+	if ascii {
 		divCh = "-"
 	}
-	tgt := "-"
-	if t := m.currentTarget(); t != nil {
-		tgt = t.DisplayName
-	}
-	prof := asStr(m.params["quant_profile"])
-	if prof == "" {
-		prof = m.st(th.Dim, false).Render("one-shot (no profile)")
-	} else {
-		prof = m.st(th.Green, false).Render(m.shortBase(prof))
-	}
-	verState := m.st(th.Dim, false).Render("OFF")
-	if m.verifyAfterCompile {
-		verState = m.st(th.Green, true).Render("ON")
-	}
 
-	lines := []string{
-		m.st(th.Muted, false).Render("Target  : ") + widgets.Truncate(tgt, innerW-10),
-		widgets.Mnemonic("path", 'p', th, false) + " ONNX   : " + widgets.Truncate(valueOrDash(m.onnxPath), maxInt(8, innerW-17)),
-		widgets.Mnemonic("quant", 'q', th, false) + " Prof  : " + widgets.Truncate(prof, maxInt(8, innerW-17)),
-		widgets.Mnemonic("calib", 'c', th, false) + " Calib : " + widgets.Truncate(valueOrDash(asStr(m.params["sample"])), maxInt(8, innerW-17)),
-		widgets.Mnemonic("out", 'o', th, false) + " Dir     : " + widgets.Truncate(valueOrDash(m.outDir), maxInt(8, innerW-17)),
-		"",
-		fmt.Sprintf("%s : %s", widgets.Mnemonic("verify after compile", 'v', th, m.verifyAfterCompile), verState),
-		m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
-	}
-	if m.busy {
-		barW := maxInt(10, innerW-14)
-		bar := widgets.GradientBar(float64(m.progress)/100.0, barW, true, th, m.asciiMode)
-		lines = append(lines, fmt.Sprintf("[%s] %3d%%", bar, m.progress))
-	}
-	if m.compileRes != nil {
-		lines = append(lines, m.st(th.Green, true).Render("✓ "+m.loc.T("status.done")))
-		if an := asMap(m.compileRes["analysis"]); an != nil {
-			comp := asMap(an["compute"])
-			lat := asMap(an["latency"])
-			lines = append(lines,
-				fmt.Sprintf("  Instr  : %.0f", asNum(comp["num_instructions"])),
-				fmt.Sprintf("  Overlap: %.3f ms (%.1f FPS)", asNum(lat["overlap_ms"]), asNum(lat["overlap_fps"])),
-			)
+	if paneID == "compile_bindings" {
+		tgt := "-"
+		if t := p.s.CurrentTarget(); t != nil {
+			tgt = t.DisplayName
 		}
-		if vr := asMap(m.compileRes["verify"]); vr != nil {
-			ok, _ := vr["passed"].(bool)
-			badge := m.st(th.Green, true).Render("PASS")
-			if !ok {
-				badge = m.st(th.Red, true).Render("FAIL")
-			}
-			lines = append(lines, fmt.Sprintf("  Verify : %s (mismatches=%.0f)", badge, asNum(vr["total_mismatches"])))
-		}
-	} else {
-		lines = append(lines, m.st(th.Muted, false).Render(m.loc.T("compile.summary_pending")))
-	}
-	meta := widgets.Mnemonic(m.loc.T("action.run"), 'r', th, false) + "  " +
-		widgets.Mnemonic(m.loc.T("action.reset"), 'x', th, false)
-	return widgets.TitledBox(m.loc.T("compile.pane.bindings"), meta, strings.Join(lines, "\n"), width, height, focused, th, m.asciiMode)
-}
-
-func (m Model) renderCompileParamsPane(width, height int, focused bool) string {
-	th := m.theme()
-	innerW := width - 4
-	params := m.visibleParams()
-	if len(params) == 0 {
-		return widgets.TitledBox(m.loc.T("compile.pane.params"), "", m.st(th.Muted, false).Render("-"), width, height, focused, th, m.asciiMode)
-	}
-	descH := 3
-	listH := maxInt(3, height-2-descH)
-	if m.compileCursor >= len(params) {
-		m.compileCursor = len(params) - 1
-	}
-	start := 0
-	if m.compileCursor >= listH {
-		start = m.compileCursor - listH + 1
-	}
-	end := minInt(len(params), start+listH)
-
-	var lines []string
-	for i := start; i < end; i++ {
-		p := params[i]
-		label := m.loc.TFallback(p.LabelKey, p.DefaultLabel)
-		var val string
-		if i == m.compileCursor && m.compileEdit {
-			val = m.compileEditBuf + "█"
+		prof := asStr(p.s.Params["quant_profile"])
+		if prof == "" {
+			prof = fg(th.Dim, false).Render(loc.T("compile.one_shot"))
 		} else {
-			switch p.Type {
+			prof = fg(th.Green, false).Render(p.s.ShortBase(prof))
+		}
+		verState := fg(th.Dim, false).Render(loc.T("label.off"))
+		if p.s.VerifyAfterCompile {
+			verState = fg(th.Green, true).Render(loc.T("label.on"))
+		}
+		lines := []string{
+			fg(th.Muted, false).Render(loc.T("label.target")+": ") + workbench.Truncate(tgt, maxInt(8, innerW-12)),
+			workbench.Mnemonic(loc.T("action.path"), 'p', th, false) + " ONNX : " + workbench.Truncate(valueOrDash(p.s.ONNXPath), maxInt(8, innerW-18)),
+			workbench.Mnemonic(loc.T("action.bind_compile"), 'q', th, false) + " : " + workbench.Truncate(prof, maxInt(8, innerW-18)),
+			workbench.Mnemonic(loc.T("action.calib"), 'c', th, false) + " : " + workbench.Truncate(valueOrDash(asStr(p.s.Params["sample"])), maxInt(8, innerW-18)),
+			workbench.Mnemonic(loc.T("label.out_dir"), 'o', th, false) + " : " + workbench.Truncate(valueOrDash(p.s.OutDir), maxInt(8, innerW-18)),
+			"",
+			fmt.Sprintf("%s : %s", workbench.Mnemonic(loc.T("param.verify.label"), 'v', th, p.s.VerifyAfterCompile), verState),
+			fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+		}
+		if p.s.CompileRes != nil {
+			lines = append(lines, fg(th.Green, true).Render("✓ "+loc.T("status.done")))
+			if an := asMap(p.s.CompileRes["analysis"]); an != nil {
+				comp := asMap(an["compute"])
+				lat := asMap(an["latency"])
+				lines = append(lines,
+					fmt.Sprintf("  Instr  : %.0f", asNum(comp["num_instructions"])),
+					fmt.Sprintf("  Overlap: %.3f ms (%.1f FPS)", asNum(lat["overlap_ms"]), asNum(lat["overlap_fps"])),
+				)
+			}
+			if vr := asMap(p.s.CompileRes["verify"]); vr != nil {
+				ok, _ := vr["passed"].(bool)
+				badge := fg(th.Green, true).Render("PASS")
+				if !ok {
+					badge = fg(th.Red, true).Render("FAIL")
+				}
+				lines = append(lines, fmt.Sprintf("  Verify : %s (mismatches=%.0f)", badge, asNum(vr["total_mismatches"])))
+			}
+		} else {
+			lines = append(lines, fg(th.Muted, false).Render(loc.T("compile.summary_pending")))
+		}
+		meta := workbench.Mnemonic(loc.T("action.run"), 'r', th, false) + " " + workbench.Mnemonic(loc.T("action.reset"), 'x', th, false)
+		return workbench.TitledBox(loc.T("compile.pane.bindings"), meta, strings.Join(lines, "\n"), w, h, focused, th, ascii)
+	}
+
+	// compile_params
+	params := p.s.VisibleParams()
+	if len(params) == 0 {
+		return workbench.TitledBox(loc.T("compile.pane.params"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
+	}
+	listH := maxInt(3, h-5)
+	if p.cursor >= len(params) {
+		p.cursor = len(params) - 1
+	}
+	if p.cursor < p.scroll {
+		p.scroll = p.cursor
+	}
+	if p.cursor >= p.scroll+listH {
+		p.scroll = p.cursor - listH + 1
+	}
+	end := minInt(len(params), p.scroll+listH)
+	var lines []string
+	for i := p.scroll; i < end; i++ {
+		pr := params[i]
+		label := loc.TFallback(pr.LabelKey, pr.DefaultLabel)
+		var val string
+		if i == p.cursor && p.edit {
+			val = p.editBuf + "█"
+		} else {
+			switch pr.Type {
 			case "bool":
-				if v, _ := m.params[p.ID].(bool); v {
-					val = m.st(th.Green, true).Render("● " + m.loc.T("label.on"))
+				if v, _ := p.s.Params[pr.ID].(bool); v {
+					val = fg(th.Green, true).Render("● " + loc.T("label.on"))
 				} else {
-					val = m.st(th.Dim, false).Render("○ " + m.loc.T("label.off"))
+					val = fg(th.Dim, false).Render("○ " + loc.T("label.off"))
 				}
 			case "enum":
-				cur := fmt.Sprint(m.params[p.ID])
+				cur := fmt.Sprint(p.s.Params[pr.ID])
 				val = cur
-				for _, ch := range p.Choices {
+				for _, ch := range pr.Choices {
 					if ch.Value == cur {
-						val = m.loc.TFallback(ch.LabelKey, ch.Value)
-						if p.ID == "pipeline" && cur == "auto" && m.effectivePipeline() != "" {
-							val += " · " + m.loc.T("choice.pipeline."+m.effectivePipeline())
+						val = loc.TFallback(ch.LabelKey, ch.Value)
+						if pr.ID == "pipeline" && cur == "auto" && p.s.EffectivePipeline() != "" {
+							val += " · " + loc.T("choice.pipeline."+p.s.EffectivePipeline())
 						}
 						break
 					}
 				}
 			default:
-				val = valueOrDash(fmt.Sprint(m.params[p.ID]))
+				val = valueOrDash(fmt.Sprint(p.s.Params[pr.ID]))
 			}
 		}
 		ptr := "  "
-		if i == m.compileCursor {
+		if i == p.cursor {
 			ptr = "▸ "
 		}
-		lw := maxInt(16, minInt(28, innerW/2))
-		row := ptr + widgets.PadRight(widgets.Truncate(label, lw), lw) + " : " + val
-		if i == m.compileCursor {
-			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(widgets.PadRight(widgets.SliceColumns(row, 0, innerW), innerW))
+		lw := maxInt(14, minInt(26, innerW/2))
+		row := ptr + workbench.PadRight(workbench.Truncate(label, lw), lw) + " : " + val
+		if i == p.cursor {
+			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(row, 0, innerW), innerW))
 		}
 		lines = append(lines, row)
 	}
 	for len(lines) < listH {
 		lines = append(lines, "")
 	}
-	divCh := "─"
-	if m.asciiMode {
-		divCh = "-"
-	}
-	lines = append(lines, m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)))
-	sel := params[m.compileCursor]
-	descLines := widgets.WrapDisplay(m.loc.TFallback(sel.DescKey, sel.DefaultDesc), innerW)
+	sel := params[p.cursor]
+	desc := workbench.WrapDisplay(loc.TFallback(sel.DescKey, sel.DefaultDesc), innerW)
+	lines = append(lines, fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)))
 	for i := 0; i < 2; i++ {
-		if i < len(descLines) {
-			lines = append(lines, m.st(th.Muted, false).Render(descLines[i]))
+		if i < len(desc) {
+			lines = append(lines, fg(th.Muted, false).Render(desc[i]))
 		} else {
 			lines = append(lines, "")
 		}
 	}
-	meta := fmt.Sprintf("%d/%d", m.compileCursor+1, len(params))
-	return widgets.TitledBox(m.loc.T("compile.pane.params"), meta, strings.Join(lines, "\n"), width, height, focused, th, m.asciiMode)
+	return workbench.TitledBox(loc.T("compile.pane.params"), fmt.Sprintf("%d/%d", p.cursor+1, len(params)), strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }

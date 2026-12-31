@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -16,7 +16,7 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/calibprep"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
 type quantSortMode int
@@ -38,12 +38,12 @@ const (
 	qFilterConv
 )
 
-type quantModalKind int
+type quantLayoutPreset int
 
 const (
-	qModalNone quantModalKind = iota
-	qModalLayerOverride
-	qModalCalibConfig
+	qLayout4Pane quantLayoutPreset = iota
+	qLayout3Pane
+	qLayout2Pane
 )
 
 type layerOverrideDraft struct {
@@ -83,7 +83,27 @@ func (d layerOverrideDraft) toCLISpec() string {
 	return d.LayerName + ":" + strings.Join(kv, ",")
 }
 
-type quantState struct {
+type quantDoneMsg struct {
+	res      *coreclient.CoreEvent
+	report   *quantreport.Report
+	profPath string
+	htmlPath string
+	err      error
+}
+
+// QuantizePlugin provides flattened calibration setup, 4/3/2-pane SplitTree diagnostics,
+// simultaneous zoomable SQNR curve + histogram, per-layer overrides, and atomic staging.
+type QuantizePlugin struct {
+	s      *CompilerSession
+	host   workbench.WorkbenchHost
+	status workbench.StepStatus
+	evCh   <-chan coreclient.CoreEvent
+
+	// Config / Setup state
+	showConfig     bool
+	cfgCursor      int
+	cfgEdit        bool
+	cfgBuf         string
 	outDir         string
 	calibPath      string
 	preset         string
@@ -96,98 +116,354 @@ type quantState struct {
 	sensitivity    bool
 	dumpOutputs    string
 
+	// Reports & overrides
 	overrides  map[string]layerOverrideDraft
 	report     *quantreport.Report
 	prevReport *quantreport.Report
 	profPath   string
 	htmlPath   string
 
-	sortMode    quantSortMode
-	filterMode  quantFilterMode
-	searchMode  bool
-	searchQuery string
-	diffMode    bool
-	showHist    bool // false = SQNR curve, true = dual histogram
-	cursor      int
-	scroll      int
+	// Layout & pane visibility
+	presetLayout quantLayoutPreset
+	setupTree    *workbench.SplitNode
+	diagTree     *workbench.SplitNode
+	showDetail   bool
+	showSQNR     bool
+	showHist     bool
 
-	modal       quantModalKind
-	modalCursor int
-	modalEdit   bool
-	modalBuf    string
-	draft       layerOverrideDraft
+	// Table & search state
+	sortMode      quantSortMode
+	filterMode    quantFilterMode
+	searchMode    bool
+	searchQuery   string
+	diffMode      bool
+	cursor        int
+	scroll        int
+	lastClickRow  int
+	lastClickTime time.Time
+
+	// Chart zoom & pan state
+	chartZoom      int // 1, 2, 4, 8
+	chartPan       int // start layer index
+	chartDragging  bool
+	chartDragStart int
+	chartPanStart  int
+
+	// Per-layer override modal
+	ovrOpen   bool
+	ovrCursor int
+	ovrEdit   bool
+	ovrBuf    string
+	draft     layerOverrideDraft
 }
 
-func newQuantState() quantState {
-	return quantState{
+func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
+	p := &QuantizePlugin{
+		s:            s,
+		showConfig:   true,
 		outDir:       "./quant_out",
 		preset:       "auto",
 		actMethod:    "minmax",
 		percentile:   99.99,
 		weightMethod: "per_channel_minmax",
 		overrides:    make(map[string]layerOverrideDraft),
+		presetLayout: qLayout4Pane,
+		showDetail:   true,
+		showSQNR:     true,
+		showHist:     true,
+		chartZoom:    1,
+		lastClickRow: -1,
+		setupTree:    workbench.Leaf("quant_setup"),
+	}
+	p.diagTree = p.buildDiagTree()
+	return p
+}
+
+func (p *QuantizePlugin) buildDiagTree() *workbench.SplitNode {
+	switch p.presetLayout {
+	case qLayout2Pane:
+		return workbench.VFixed("q_root", 3,
+			workbench.Leaf("quant_summary"),
+			workbench.HSplit("q_main", 0.54,
+				workbench.Leaf("quant_table"),
+				workbench.Leaf("quant_sqnr"),
+			),
+		)
+	case qLayout3Pane:
+		return workbench.VFixed("q_root", 3,
+			workbench.Leaf("quant_summary"),
+			workbench.HSplit("q_main", 0.54,
+				workbench.Leaf("quant_table"),
+				workbench.VSplit("q_right", 0.36,
+					workbench.Leaf("quant_detail"),
+					workbench.Leaf("quant_sqnr"),
+				),
+			),
+		)
+	default: // 4-pane simultaneous (Table + Detail + SQNR + Histogram side-by-side/stacked!)
+		return workbench.VFixed("q_root", 3,
+			workbench.Leaf("quant_summary"),
+			workbench.HSplit("q_main", 0.52,
+				workbench.Leaf("quant_table"),
+				workbench.VSplit("q_right", 0.30,
+					workbench.Leaf("quant_detail"),
+					workbench.VSplit("q_charts", 0.52,
+						workbench.Leaf("quant_sqnr"),
+						workbench.Leaf("quant_hist"),
+					),
+				),
+			),
+		)
 	}
 }
 
-// SetQuantReport injects a QuantReport directly (used by tests or preload).
-func (m *Model) SetQuantReport(rep *quantreport.Report) {
-	if m.quant.report != nil {
-		m.quant.prevReport = m.quant.report
+func (p *QuantizePlugin) ID() string                            { return "quantize" }
+func (p *QuantizePlugin) Title(loc workbench.Translator) string { return loc.T("nav.quantize") }
+func (p *QuantizePlugin) Status() workbench.StepStatus          { return p.status }
+func (p *QuantizePlugin) Init(host workbench.WorkbenchHost)     { p.host = host }
+func (p *QuantizePlugin) HasBlockingInput() bool                { return p.ovrOpen || p.searchMode || p.cfgEdit }
+
+func (p *QuantizePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
+	if p.showConfig || p.report == nil {
+		return p.setupTree, map[string]bool{"quant_setup": true}
 	}
-	m.quant.report = rep
-	m.quant.cursor = 0
-	m.quant.scroll = 0
+	vis := map[string]bool{
+		"quant_summary": true,
+		"quant_table":   true,
+		"quant_detail":  p.showDetail,
+		"quant_sqnr":    p.showSQNR,
+		"quant_hist":    p.showHist,
+	}
+	return p.diagTree, vis
+}
+
+// SetReport injects a QuantReport directly (used by preload / tests).
+func (p *QuantizePlugin) SetReport(rep *quantreport.Report) {
+	if p.report != nil {
+		p.prevReport = p.report
+	}
+	p.report = rep
+	p.cursor = 0
+	p.scroll = 0
+	p.chartPan = 0
 	if rep != nil {
+		p.showConfig = false
 		if rep.Summary.HighRiskCount > 0 {
-			m.stepStatus[PageQuantize] = StatusWarn
+			p.status = workbench.StatusWarn
 		} else {
-			m.stepStatus[PageQuantize] = StatusPass
+			p.status = workbench.StatusPass
+		}
+	} else {
+		p.showConfig = true
+	}
+	if p.host != nil {
+		p.host.RefreshLayout()
+	}
+}
+
+func (p *QuantizePlugin) setLayoutPreset(lp quantLayoutPreset) {
+	p.presetLayout = lp
+	switch lp {
+	case qLayout2Pane:
+		p.showDetail, p.showSQNR, p.showHist = false, true, false
+	case qLayout3Pane:
+		p.showDetail, p.showSQNR, p.showHist = true, true, false
+	default:
+		p.showDetail, p.showSQNR, p.showHist = true, true, true
+	}
+	p.diagTree = p.buildDiagTree()
+	if p.host != nil {
+		p.host.RefreshLayout()
+	}
+}
+
+func (p *QuantizePlugin) Actions() []workbench.ActionSpec {
+	return []workbench.ActionSpec{
+		{ID: "quant.run", Scope: "page:quantize", Key: "r", MenuRune: 'r', LabelKey: "action.run", DescKey: "desc.quant_run", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.StartQuantize() }},
+		{ID: "quant.config", Scope: "page:quantize", Key: "o", MenuRune: 'o', LabelKey: "action.setup_view", DescKey: "desc.quant_setup", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.toggleConfigView(); return nil }},
+		{ID: "quant.sort", Scope: "page:quantize", Key: "s", MenuRune: 's', LabelKey: "action.sort", DescKey: "desc.quant_sort", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.sortMode = (p.sortMode + 1) % 4; p.cursor = 0; return nil }},
+		{ID: "quant.filter", Scope: "page:quantize", Key: "f", MenuRune: 'f', LabelKey: "action.filter", DescKey: "desc.quant_filter", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.filterMode = (p.filterMode + 1) % 5; p.cursor = 0; return nil }},
+		{ID: "quant.search", Scope: "page:quantize", Key: "/", MenuRune: '/', LabelKey: "action.search", DescKey: "desc.quant_search", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.searchMode = true; return nil }},
+		{ID: "quant.diff", Scope: "page:quantize", Key: "d", MenuRune: 'd', LabelKey: "action.diff", DescKey: "desc.quant_diff", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.diffMode = !p.diffMode; return nil }},
+		{ID: "quant.export", Scope: "page:quantize", Key: "e", MenuRune: 'e', LabelKey: "action.export_report", DescKey: "desc.quant_export", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.exportReport(); return nil }},
+		{ID: "quant.bind", Scope: "page:quantize", Key: "b", MenuRune: 'b', LabelKey: "action.bind_compile", DescKey: "desc.quant_bind", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.bindToCompile(); return nil }},
+		{ID: "quant.clear_ovr", Scope: "page:quantize", Key: "x", MenuRune: 'x', LabelKey: "menu.item.clear_overrides", DescKey: "desc.quant_clear_ovr", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
+		{ID: "quant.chart.zoomin", Scope: "pane:quant_sqnr", Key: "+", LabelKey: "action.chart_zoom_in", DescKey: "desc.chart_zoom", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.zoomChart(1); return nil }},
+		{ID: "quant.chart.zoomout", Scope: "pane:quant_sqnr", Key: "-", LabelKey: "action.chart_zoom_out", DescKey: "desc.chart_zoom", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.zoomChart(-1); return nil }},
+		{ID: "quant.chart.reset", Scope: "pane:quant_sqnr", Key: "0", LabelKey: "action.chart_reset", DescKey: "desc.chart_reset", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.chartZoom = 1; p.chartPan = 0; return nil }},
+	}
+}
+
+// ContextMenu contributes the MS Office-style contextual accent menu ("量化工具(X)").
+func (p *QuantizePlugin) ContextMenu() *workbench.ContextMenuSpec {
+	loc := p.host.Loc()
+	l4 := p.presetLayout == qLayout4Pane
+	l3 := p.presetLayout == qLayout3Pane
+	l2 := p.presetLayout == qLayout2Pane
+	sd, ss, sh := p.showDetail, p.showSQNR, p.showHist
+	return &workbench.ContextMenuSpec{
+		Label: loc.T("menu.context.quantize"),
+		Key:   'X',
+		Items: []workbench.MenuItemSpec{
+			{Key: '4', Label: loc.T("menu.item.layout_4pane"), Checked: &l4, Run: func() tea.Cmd { p.showConfig = false; p.setLayoutPreset(qLayout4Pane); return nil }},
+			{Key: '3', Label: loc.T("menu.item.layout_3pane"), Checked: &l3, Run: func() tea.Cmd { p.showConfig = false; p.setLayoutPreset(qLayout3Pane); return nil }},
+			{Key: '2', Label: loc.T("menu.item.layout_2pane"), Checked: &l2, Run: func() tea.Cmd { p.showConfig = false; p.setLayoutPreset(qLayout2Pane); return nil }},
+			{Key: 'd', Label: loc.T("menu.item.pane_detail"), Checked: &sd, Run: func() tea.Cmd { p.showDetail = !p.showDetail; p.host.RefreshLayout(); return nil }},
+			{Key: 'q', Label: loc.T("menu.item.pane_sqnr"), Checked: &ss, Run: func() tea.Cmd { p.showSQNR = !p.showSQNR; p.host.RefreshLayout(); return nil }},
+			{Key: 'h', Label: loc.T("menu.item.pane_hist"), Checked: &sh, Run: func() tea.Cmd { p.showHist = !p.showHist; p.host.RefreshLayout(); return nil }},
+			{Key: 'o', Label: loc.T("menu.item.reconfigure"), Run: func() tea.Cmd { p.toggleConfigView(); return nil }},
+			{Key: 'x', Label: loc.T("menu.item.clear_overrides"), Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
+		},
+	}
+}
+
+func (p *QuantizePlugin) toggleConfigView() {
+	if p.report == nil {
+		p.showConfig = true
+		return
+	}
+	p.showConfig = !p.showConfig
+	if p.host != nil {
+		p.host.RefreshLayout()
+	}
+}
+
+func (p *QuantizePlugin) zoomChart(dir int) {
+	if dir > 0 {
+		if p.chartZoom < 8 {
+			p.chartZoom *= 2
+		}
+	} else {
+		if p.chartZoom > 1 {
+			p.chartZoom /= 2
 		}
 	}
+	p.centerChartOnCursor()
 }
 
-func (m *Model) startQuantize() tea.Cmd {
-	if m.onnxPath == "" {
-		m.lastErr = m.loc.T("error.missing_onnx")
-		return nil
+func (p *QuantizePlugin) chartWindow() (start, end int) {
+	if p.report == nil || len(p.report.Layers) == 0 {
+		return 0, 0
 	}
-	if m.quant.outDir == "" {
-		m.quant.outDir = "./quant_out"
+	n := len(p.report.Layers)
+	if p.chartZoom <= 1 || n <= 6 {
+		return 0, n
 	}
-	if m.client == nil {
-		m.lastErr = m.loc.T("error.core_not_found")
-		return nil
+	win := maxInt(6, n/p.chartZoom)
+	if p.chartPan < 0 {
+		p.chartPan = 0
 	}
-	m.beginTask(PageQuantize, "status.quantizing")
+	if p.chartPan+win > n {
+		p.chartPan = maxInt(0, n-win)
+	}
+	return p.chartPan, minInt(n, p.chartPan+win)
+}
 
+func (p *QuantizePlugin) centerChartOnCursor() {
+	if p.report == nil || len(p.report.Layers) == 0 || p.chartZoom <= 1 {
+		p.chartPan = 0
+		return
+	}
+	layers := p.filteredLayers()
+	if len(layers) == 0 || p.cursor >= len(layers) {
+		return
+	}
+	n := len(p.report.Layers)
+	win := maxInt(6, n/p.chartZoom)
+	idx := layers[p.cursor].OpIdx
+	p.chartPan = maxInt(0, minInt(n-win, idx-win/2))
+}
+
+func (p *QuantizePlugin) exportReport() {
+	if p.report == nil {
+		return
+	}
+	if p.htmlPath == "" {
+		p.htmlPath = filepath.Join(p.outDir, "quant_report.html")
+	}
+	if err := quantreport.WriteHTML(p.report, p.htmlPath); err != nil {
+		p.host.SetError(err.Error())
+		p.host.Log("Export HTML failed: " + err.Error())
+		return
+	}
+	p.host.SetStatus("status.report_exported")
+	p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.export_report"), p.htmlPath))
+}
+
+func (p *QuantizePlugin) bindToCompile() {
+	if p.report == nil {
+		return
+	}
+	if p.profPath == "" {
+		p.profPath = filepath.Join(p.outDir, "quant_profile.json")
+	}
+	p.s.Params["quant_profile"] = p.profPath
+	p.host.Bus().Publish("quant.profile_bound", p.profPath)
+	p.host.SetStatus("status.profile_bound")
+	p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.bind_compile"), p.profPath))
+}
+
+// StartQuantize runs `anf-cc quantize` in a sibling staging directory and atomically swaps on success.
+func (p *QuantizePlugin) StartQuantize() tea.Cmd {
+	if p.s.ONNXPath == "" {
+		p.host.SetError(p.host.Loc().T("error.missing_onnx"))
+		return nil
+	}
+	if p.s.Client == nil {
+		p.host.SetError(p.host.Loc().T("error.core_not_found"))
+		return nil
+	}
+	if p.outDir == "" {
+		p.outDir = "./quant_out"
+	}
+
+	ctx := p.host.BeginTask("quantize", "status.quantizing")
+	p.status = workbench.StatusRunning
 	ch := make(chan coreclient.CoreEvent, 32)
-	m.evCh = ch
+	p.evCh = ch
 
-	c := m.client
-	onnxPath := m.onnxPath
-	pipe := m.effectivePipeline()
+	c := p.s.Client
+	onnxPath := p.s.ONNXPath
+	targetOut := p.outDir
+	pipe := p.s.EffectivePipeline()
 	if pipe == "" {
 		pipe = "auto"
 	}
-	qst := m.quant
+	calibArgIn := p.calibPath
+	preset := p.preset
+	actMethod := p.actMethod
+	pct := p.percentile
+	wMethod := p.weightMethod
+	maxS := p.maxSamples
+	bc := p.biasCorrection
+	cle := p.cle
+	sens := p.sensitivity
+	dump := p.dumpOutputs
+
 	var ovSpecs []string
-	keys := make([]string, 0, len(qst.overrides))
-	for k := range qst.overrides {
+	keys := make([]string, 0, len(p.overrides))
+	for k := range p.overrides {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if sp := qst.overrides[k].toCLISpec(); sp != "" {
+		if sp := p.overrides[k].toCLISpec(); sp != "" {
 			ovSpecs = append(ovSpecs, sp)
 		}
 	}
 
 	runCmd := func() tea.Msg {
 		defer close(ch)
-		calibArg := qst.calibPath
+		stageDir, stageCleanup, serr := workbench.MakeStageDir(targetOut)
+		if serr != nil {
+			return quantDoneMsg{err: serr}
+		}
+		defer stageCleanup()
+
+		calibArg := calibArgIn
 		cleanup := func() {}
 		if calibArg != "" {
-			info, ierr := c.InspectModel(context.Background(), onnxPath)
+			info, ierr := c.InspectModel(ctx, onnxPath)
 			var inShape []int64
 			sugg := pipe
 			if ierr == nil {
@@ -206,11 +482,11 @@ func (m *Model) startQuantize() tea.Cmd {
 					}
 				}
 			}
-			pcfg, perr := calibprep.ResolvePreset(qst.preset, sugg)
+			pcfg, perr := calibprep.ResolvePreset(preset, sugg)
 			if perr != nil {
 				return quantDoneMsg{err: perr}
 			}
-			prep, perr := calibprep.Prepare(calibArg, inShape, pcfg, qst.maxSamples)
+			prep, perr := calibprep.Prepare(calibArg, inShape, pcfg, maxS)
 			if perr != nil {
 				return quantDoneMsg{err: perr}
 			}
@@ -221,20 +497,20 @@ func (m *Model) startQuantize() tea.Cmd {
 
 		req := coreclient.QuantizeRequest{
 			ONNXPath:        onnxPath,
-			OutDir:          qst.outDir,
+			OutDir:          stageDir,
 			Pipeline:        pipe,
 			CalibPath:       calibArg,
-			Method:          qst.actMethod,
-			Percentile:      qst.percentile,
-			WeightMethod:    qst.weightMethod,
-			MaxSamples:      qst.maxSamples,
-			BiasCorrection:  qst.biasCorrection,
-			CLE:             qst.cle,
-			Sensitivity:     qst.sensitivity,
-			DumpOutputsPath: qst.dumpOutputs,
+			Method:          actMethod,
+			Percentile:      pct,
+			WeightMethod:    wMethod,
+			MaxSamples:      maxS,
+			BiasCorrection:  bc,
+			CLE:             cle,
+			Sensitivity:     sens,
+			DumpOutputsPath: dump,
 			LayerOverrides:  ovSpecs,
 		}
-		res, err := c.QuantizeStream(context.Background(), req, func(ev coreclient.CoreEvent) {
+		res, err := c.QuantizeStream(ctx, req, func(ev coreclient.CoreEvent) {
 			select {
 			case ch <- ev:
 			default:
@@ -243,72 +519,105 @@ func (m *Model) startQuantize() tea.Cmd {
 		if err != nil {
 			return quantDoneMsg{err: err}
 		}
-		repPath := filepath.Join(qst.outDir, "quant_report.json")
-		rep, rerr := quantreport.LoadReport(repPath)
+		rep, rerr := quantreport.LoadReport(filepath.Join(stageDir, "quant_report.json"))
 		if rerr != nil {
 			return quantDoneMsg{res: res, err: rerr}
 		}
-		htmlPath := filepath.Join(qst.outDir, "quant_report.html")
-		_ = quantreport.WriteHTML(rep, htmlPath)
+		_ = quantreport.WriteHTML(rep, filepath.Join(stageDir, "quant_report.html"))
+
+		// Commit staging directory atomically only after full verification & report generation!
+		if swapErr := workbench.AtomicSwapDir(stageDir, targetOut); swapErr != nil {
+			return quantDoneMsg{err: swapErr}
+		}
 		return quantDoneMsg{
 			res:      res,
 			report:   rep,
-			profPath: filepath.Join(qst.outDir, "quant_profile.json"),
-			htmlPath: htmlPath,
+			profPath: filepath.Join(targetOut, "quant_profile.json"),
+			htmlPath: filepath.Join(targetOut, "quant_report.html"),
 		}
 	}
-	return tea.Batch(runCmd, waitNextEvent(ch), tickCmd())
+	return tea.Batch(runCmd, waitNextEvent(ch))
 }
 
-func (m *Model) handleQuantDone(msg quantDoneMsg) {
-	if msg.err != nil {
-		var cerr *coreclient.CoreError
-		if errors.As(msg.err, &cerr) {
-			m.lastErr = m.loc.TFallback("diag."+cerr.Code, cerr.Message)
+func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
+	switch m := msg.(type) {
+	case compileEventMsg:
+		if p.evCh == nil {
+			return nil
+		}
+		ev := m.ev
+		if ev.Event == "progress" {
+			p.host.UpdateProgress(ev.Percent)
+			if ev.I18nKey != "" {
+				p.host.Log(fmt.Sprintf("[%3d%%] %s", ev.Percent, p.host.Loc().T(ev.I18nKey)))
+			}
+		} else if ev.Event == "error" {
+			msgStr := p.host.Loc().TFallback("diag."+ev.Code, ev.Message)
+			p.host.SetError(msgStr)
+			p.host.Log(msgStr)
+		}
+		return waitNextEvent(p.evCh)
+
+	case quantDoneMsg:
+		p.evCh = nil
+		if m.err != nil {
+			p.status = workbench.StatusFail
+			var cerr *coreclient.CoreError
+			if errors.As(m.err, &cerr) {
+				p.host.SetError(p.host.Loc().TFallback("diag."+cerr.Code, cerr.Message))
+			} else {
+				p.host.SetError(m.err.Error())
+			}
+			p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
+			p.host.FinishTask("quantize", m.err, false)
+			return nil
+		}
+		p.host.UpdateProgress(100)
+		if p.report != nil {
+			p.prevReport = p.report
+		}
+		p.report = m.report
+		p.profPath = m.profPath
+		p.htmlPath = m.htmlPath
+		p.cursor = 0
+		p.scroll = 0
+		p.chartPan = 0
+		p.showConfig = false
+		warn := false
+		if m.report != nil {
+			s := m.report.Summary
+			warn = s.HighRiskCount > 0
+			p.host.Log(fmt.Sprintf("%s (%s, %d): Out SQNR=%.2f dB, Cos=%.5f, %dP/%dW/%dH",
+				p.host.Loc().T("status.quant_done"), s.ActMethod, s.CalibSamples,
+				s.OutputSQNRdB, s.OutputCosineSim, s.PassCount, s.WarnCount, s.HighRiskCount))
+		}
+		if warn {
+			p.status = workbench.StatusWarn
 		} else {
-			m.lastErr = msg.err.Error()
+			p.status = workbench.StatusPass
 		}
-		m.appendLog(m.loc.T("error.generic", map[string]any{"msg": msg.err.Error()}))
-		m.finishTask(PageQuantize, msg.err, false)
-		return
+		p.host.SetStatus("status.quant_done")
+		p.host.RefreshLayout()
+		p.host.FinishTask("quantize", nil, warn)
 	}
-	m.progress = 100
-	if m.quant.report != nil {
-		m.quant.prevReport = m.quant.report
-	}
-	m.quant.report = msg.report
-	m.quant.profPath = msg.profPath
-	m.quant.htmlPath = msg.htmlPath
-	m.quant.cursor = 0
-	m.quant.scroll = 0
-	m.statusKey = "status.quant_done"
-	m.lastErr = ""
-	warn := false
-	if msg.report != nil {
-		s := msg.report.Summary
-		warn = s.HighRiskCount > 0
-		m.appendLog(fmt.Sprintf("Quantize done (%s, %d samples): Out SQNR=%.2f dB, Cos=%.5f, Risk=%dP/%dW/%dH",
-			s.ActMethod, s.CalibSamples, s.OutputSQNRdB, s.OutputCosineSim, s.PassCount, s.WarnCount, s.HighRiskCount))
-	}
-	m.finishTask(PageQuantize, nil, warn)
+	return nil
 }
 
-func (m *Model) filteredQuantLayers() []quantreport.LayerMetrics {
-	if m.quant.report == nil {
+func (p *QuantizePlugin) filteredLayers() []quantreport.LayerMetrics {
+	if p.report == nil {
 		return nil
 	}
-	q := strings.ToLower(strings.TrimSpace(m.quant.searchQuery))
-	out := make([]quantreport.LayerMetrics, 0, len(m.quant.report.Layers))
-	for _, l := range m.quant.report.Layers {
-		if q != "" {
-			if !strings.Contains(strings.ToLower(l.Name), q) &&
-				!strings.Contains(strings.ToLower(l.OpType), q) &&
-				!strings.Contains(strings.ToLower(l.OutName), q) {
-				continue
-			}
+	q := strings.ToLower(strings.TrimSpace(p.searchQuery))
+	out := make([]quantreport.LayerMetrics, 0, len(p.report.Layers))
+	for _, l := range p.report.Layers {
+		if q != "" &&
+			!strings.Contains(strings.ToLower(l.Name), q) &&
+			!strings.Contains(strings.ToLower(l.OpType), q) &&
+			!strings.Contains(strings.ToLower(l.OutName), q) {
+			continue
 		}
-		_, hasLocalOv := m.quant.overrides[l.Name]
-		switch m.quant.filterMode {
+		_, hasLocalOv := p.overrides[l.Name]
+		switch p.filterMode {
 		case qFilterRisk:
 			if l.RiskLevel != "WARN" && l.RiskLevel != "HIGH_RISK" {
 				continue
@@ -328,7 +637,7 @@ func (m *Model) filteredQuantLayers() []quantreport.LayerMetrics {
 		}
 		out = append(out, l)
 	}
-	switch m.quant.sortMode {
+	switch p.sortMode {
 	case qSortSQNRAsc:
 		sort.SliceStable(out, func(i, j int) bool { return out[i].SQNRdB < out[j].SQNRdB })
 	case qSortClipDesc:
@@ -341,437 +650,598 @@ func (m *Model) filteredQuantLayers() []quantreport.LayerMetrics {
 	return out
 }
 
-func (m *Model) hasQuantBlockingInput() bool {
-	return m.quant.modal != qModalNone || m.quant.searchMode
-}
-
-func (m *Model) handleQuantizeKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, tea.Cmd) {
 	key := msg.String()
-	if m.quant.modal != qModalNone {
-		return true, m.handleQuantModalKey(msg)
+	if p.ovrOpen {
+		return true, p.handleOverrideKey(msg)
 	}
-	if m.quant.searchMode {
+	if p.searchMode {
 		switch key {
 		case "esc":
-			m.quant.searchMode = false
-			m.quant.searchQuery = ""
-			m.quant.cursor = 0
+			p.searchMode = false
+			p.searchQuery = ""
+			p.cursor = 0
 		case "enter":
-			m.quant.searchMode = false
-			m.quant.cursor = 0
+			p.searchMode = false
+			p.cursor = 0
 		case "backspace":
-			r := []rune(m.quant.searchQuery)
+			r := []rune(p.searchQuery)
 			if len(r) > 0 {
-				m.quant.searchQuery = string(r[:len(r)-1])
-				m.quant.cursor = 0
+				p.searchQuery = string(r[:len(r)-1])
+				p.cursor = 0
 			}
 		default:
 			for _, r := range msg.Runes {
 				if isPrintableInputRune(r) {
-					m.quant.searchQuery += string(r)
-					m.quant.cursor = 0
+					p.searchQuery += string(r)
+					p.cursor = 0
 				}
 			}
 		}
 		return true, nil
 	}
 
-	layers := m.filteredQuantLayers()
+	// Flattened setup view
+	if p.showConfig || p.report == nil {
+		return p.handleSetupKey(msg)
+	}
+
+	// Chart zoom keys work anywhere in report view; ←/→ pan when SQNR chart is focused
+	switch key {
+	case "+", "=":
+		p.zoomChart(1)
+		return true, nil
+	case "-":
+		p.zoomChart(-1)
+		return true, nil
+	case "0":
+		p.chartZoom = 1
+		p.chartPan = 0
+		return true, nil
+	}
+	if focusedPane == "quant_sqnr" {
+		switch key {
+		case "left":
+			p.chartPan = maxInt(0, p.chartPan-maxInt(1, len(p.report.Layers)/(p.chartZoom*4)))
+			return true, nil
+		case "right":
+			start, end := p.chartWindow()
+			win := end - start
+			p.chartPan = minInt(maxInt(0, len(p.report.Layers)-win), p.chartPan+maxInt(1, len(p.report.Layers)/(p.chartZoom*4)))
+			return true, nil
+		}
+	}
+
+	layers := p.filteredLayers()
 	switch key {
 	case "up", "k":
-		if m.quant.cursor > 0 {
-			m.quant.cursor--
+		if p.cursor > 0 {
+			p.cursor--
+			p.centerChartOnCursor()
 		}
 		return true, nil
 	case "down", "j":
-		if m.quant.cursor+1 < len(layers) {
-			m.quant.cursor++
+		if p.cursor+1 < len(layers) {
+			p.cursor++
+			p.centerChartOnCursor()
 		}
 		return true, nil
 	case "pgup":
-		m.quant.cursor = maxInt(0, m.quant.cursor-8)
+		p.cursor = maxInt(0, p.cursor-8)
+		p.centerChartOnCursor()
 		return true, nil
 	case "pgdown":
 		if len(layers) > 0 {
-			m.quant.cursor = minInt(len(layers)-1, m.quant.cursor+8)
+			p.cursor = minInt(len(layers)-1, p.cursor+8)
+			p.centerChartOnCursor()
 		}
 		return true, nil
 	case "s":
-		m.quant.sortMode = (m.quant.sortMode + 1) % 4
-		m.quant.cursor = 0
+		p.sortMode = (p.sortMode + 1) % 4
+		p.cursor = 0
 		return true, nil
 	case "f":
-		m.quant.filterMode = (m.quant.filterMode + 1) % 5
-		m.quant.cursor = 0
+		p.filterMode = (p.filterMode + 1) % 5
+		p.cursor = 0
 		return true, nil
 	case "/":
-		m.quant.searchMode = true
+		p.searchMode = true
 		return true, nil
 	case "d":
-		m.quant.diffMode = !m.quant.diffMode
+		p.diffMode = !p.diffMode
 		return true, nil
 	case "g":
-		m.quant.showHist = !m.quant.showHist
+		// Quick toggle histogram pane visibility
+		p.showHist = !p.showHist
+		p.host.RefreshLayout()
 		return true, nil
 	case "o":
-		m.quant.modal = qModalCalibConfig
-		m.quant.modalCursor = 0
-		m.quant.modalEdit = false
-		return true, nil
-	case "c":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_calib"), "quant_calib", m.quant.calibPath, widgets.PickerAny, []string{".npy", ".npz", ".txt", ".json", ".jpg", ".png"})
-		return true, nil
-	case "enter", " ":
-		if len(layers) > 0 && m.quant.cursor < len(layers) {
-			sel := layers[m.quant.cursor]
-			draft, ok := m.quant.overrides[sel.Name]
-			if !ok {
-				draft = layerOverrideDraft{LayerName: sel.Name, OutName: sel.OutName}
-			}
-			m.quant.draft = draft
-			m.quant.modal = qModalLayerOverride
-			m.quant.modalCursor = 0
-			m.quant.modalEdit = false
-		}
+		p.toggleConfigView()
 		return true, nil
 	case "r":
-		if !m.busy {
-			return true, m.startQuantize()
-		}
-		return true, nil
+		return true, p.StartQuantize()
 	case "e":
-		if m.quant.report != nil {
-			if m.quant.htmlPath == "" {
-				m.quant.htmlPath = filepath.Join(m.quant.outDir, "quant_report.html")
-			}
-			_ = quantreport.WriteHTML(m.quant.report, m.quant.htmlPath)
-			if m.quant.profPath == "" {
-				m.quant.profPath = filepath.Join(m.quant.outDir, "quant_profile.json")
-			}
-			m.params["quant_profile"] = m.quant.profPath
-			m.statusKey = "status.quant_exported"
-			m.appendLog(fmt.Sprintf("Exported HTML -> %s & bound quant_profile -> %s", m.quant.htmlPath, m.quant.profPath))
-		}
+		p.exportReport()
+		return true, nil
+	case "b":
+		p.bindToCompile()
+		return true, nil
+	case "x":
+		p.overrides = make(map[string]layerOverrideDraft)
+		return true, nil
+	case "enter", " ":
+		p.openOverrideForCursor(layers)
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m *Model) handleQuantModalKey(msg tea.KeyMsg) tea.Cmd {
+func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 	key := msg.String()
-	if m.quant.modalEdit {
+	if p.cfgEdit {
 		switch key {
 		case "esc":
-			m.quant.modalEdit = false
-			m.quant.modalBuf = ""
+			p.cfgEdit = false
+			p.cfgBuf = ""
 		case "enter":
-			m.commitQuantModalEdit()
-			m.quant.modalEdit = false
+			p.commitSetupEdit()
+			p.cfgEdit = false
 		case "backspace":
-			r := []rune(m.quant.modalBuf)
+			r := []rune(p.cfgBuf)
 			if len(r) > 0 {
-				m.quant.modalBuf = string(r[:len(r)-1])
+				p.cfgBuf = string(r[:len(r)-1])
 			}
 		default:
 			for _, r := range msg.Runes {
 				if isPrintableInputRune(r) {
-					m.quant.modalBuf += string(r)
+					p.cfgBuf += string(r)
 				}
 			}
 		}
-		return nil
+		return true, nil
 	}
-
-	maxRows := 7
-	if m.quant.modal == qModalCalibConfig {
-		maxRows = 11
+	maxRow := 11 // 0..10 + Run; 11 = View Report if exists
+	if p.report != nil {
+		maxRow = 12
 	}
-
 	switch key {
-	case "esc", "q":
-		m.quant.modal = qModalNone
 	case "up", "k":
-		if m.quant.modalCursor > 0 {
-			m.quant.modalCursor--
+		if p.cfgCursor > 0 {
+			p.cfgCursor--
 		}
+		return true, nil
 	case "down", "j":
-		if m.quant.modalCursor+1 < maxRows {
-			m.quant.modalCursor++
+		if p.cfgCursor+1 < maxRow {
+			p.cfgCursor++
 		}
-	case "p":
-		if m.quant.modal == qModalCalibConfig {
-			if m.quant.modalCursor == 0 {
-				m.globalModal = ModalPathPicker
-				m.picker.Open(m.loc.T("picker.open_calib"), "quant_calib", m.quant.calibPath, widgets.PickerAny, []string{".npy", ".npz", ".txt", ".json", ".jpg", ".png"})
-			} else if m.quant.modalCursor == 9 {
-				m.globalModal = ModalPathPicker
-				m.picker.Open(m.loc.T("picker.open_out"), "quant_out", m.quant.outDir, widgets.PickerDir, nil)
-			}
+		return true, nil
+	case "o":
+		if p.report != nil {
+			p.showConfig = false
+			p.host.RefreshLayout()
 		}
+		return true, nil
+	case "r":
+		return true, p.StartQuantize()
 	case "enter", " ":
-		return m.activateQuantModalRow()
+		return true, p.activateSetupRow(p.cfgCursor)
 	}
-	return nil
+	return false, nil
 }
 
-func (m *Model) activateQuantModalRow() tea.Cmd {
-	if m.quant.modal == qModalLayerOverride {
-		switch m.quant.modalCursor {
-		case 0:
-			m.quant.draft.ActMethod = cycleString(m.quant.draft.ActMethod, []string{"", "minmax", "percentile", "entropy", "mse"})
-		case 1:
-			m.quant.modalEdit = true
-			m.quant.modalBuf = m.quant.draft.Percentile
-		case 2:
-			m.quant.draft.WeightMethod = cycleString(m.quant.draft.WeightMethod, []string{"", "per_channel_minmax", "per_channel_mse"})
-		case 3:
-			m.quant.modalEdit = true
-			m.quant.modalBuf = m.quant.draft.FixedScale
-		case 4:
-			m.quant.draft.BiasCorrect = cycleString(m.quant.draft.BiasCorrect, []string{"", "on", "off"})
-		case 5:
-			if m.quant.draft.isEmpty() {
-				delete(m.quant.overrides, m.quant.draft.LayerName)
-			} else {
-				m.quant.overrides[m.quant.draft.LayerName] = m.quant.draft
-			}
-			m.quant.modal = qModalNone
-		case 6:
-			delete(m.quant.overrides, m.quant.draft.LayerName)
-			m.quant.modal = qModalNone
-		}
-		return nil
-	}
-
-	switch m.quant.modalCursor {
-	case 0:
-		m.quant.modalEdit = true
-		m.quant.modalBuf = m.quant.calibPath
+func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
+	loc := p.host.Loc()
+	switch row {
+	case 0: // Calibration path -> directly open PathPicker!
+		p.host.OpenPicker(loc.T("picker.open_calib"), p.calibPath, workbench.PickerAny, []string{".npy", ".npz", ".txt", ".json", ".jpg", ".png"}, func(sel string) tea.Cmd {
+			p.calibPath = coreclient.SanitizeInputPath(sel)
+			return nil
+		})
 	case 1:
-		m.quant.preset = cycleString(m.quant.preset, []string{"auto", "yolo", "imagenet", "raw-01", "custom"})
+		p.preset = cycleString(p.preset, []string{"auto", "yolo", "imagenet", "raw-01", "custom"})
 	case 2:
-		m.quant.actMethod = cycleString(m.quant.actMethod, []string{"minmax", "percentile", "entropy", "mse"})
+		p.actMethod = cycleString(p.actMethod, []string{"minmax", "percentile", "entropy", "mse"})
 	case 3:
-		m.quant.modalEdit = true
-		m.quant.modalBuf = strconv.FormatFloat(m.quant.percentile, 'f', -1, 64)
+		p.cfgEdit = true
+		p.cfgBuf = strconv.FormatFloat(p.percentile, 'f', -1, 64)
 	case 4:
-		m.quant.weightMethod = cycleString(m.quant.weightMethod, []string{"per_channel_minmax", "per_channel_mse"})
+		p.weightMethod = cycleString(p.weightMethod, []string{"per_channel_minmax", "per_channel_mse"})
 	case 5:
-		m.quant.modalEdit = true
-		m.quant.modalBuf = strconv.Itoa(m.quant.maxSamples)
+		p.cfgEdit = true
+		p.cfgBuf = strconv.Itoa(p.maxSamples)
 	case 6:
-		m.quant.biasCorrection = !m.quant.biasCorrection
+		p.biasCorrection = !p.biasCorrection
 	case 7:
-		m.quant.cle = !m.quant.cle
+		p.cle = !p.cle
 	case 8:
-		m.quant.sensitivity = !m.quant.sensitivity
-	case 9:
-		m.quant.modalEdit = true
-		m.quant.modalBuf = m.quant.outDir
+		p.sensitivity = !p.sensitivity
+	case 9: // Output directory -> directly open PathPicker!
+		p.host.OpenPicker(loc.T("picker.open_out"), p.outDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+			p.outDir = coreclient.SanitizeInputPath(sel)
+			return nil
+		})
 	case 10:
-		m.quant.modal = qModalNone
-		if !m.busy && m.client != nil {
-			return m.startQuantize()
+		return p.StartQuantize()
+	case 11:
+		if p.report != nil {
+			p.showConfig = false
+			p.host.RefreshLayout()
 		}
 	}
 	return nil
 }
 
-func (m *Model) commitQuantModalEdit() {
-	val := coreclient.SanitizeInputPath(m.quant.modalBuf)
-	if m.quant.modal == qModalLayerOverride {
-		switch m.quant.modalCursor {
-		case 1:
-			m.quant.draft.Percentile = strings.TrimSpace(val)
-		case 3:
-			m.quant.draft.FixedScale = strings.TrimSpace(val)
+func (p *QuantizePlugin) commitSetupEdit() {
+	val := strings.TrimSpace(p.cfgBuf)
+	switch p.cfgCursor {
+	case 3:
+		if f, err := strconv.ParseFloat(val, 64); err == nil && f > 50 && f <= 100 {
+			p.percentile = f
 		}
+	case 5:
+		if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+			p.maxSamples = n
+		}
+	}
+}
+
+func (p *QuantizePlugin) openOverrideForCursor(layers []quantreport.LayerMetrics) {
+	if len(layers) == 0 || p.cursor >= len(layers) {
 		return
 	}
-	switch m.quant.modalCursor {
-	case 0:
-		m.quant.calibPath = val
-	case 3:
-		if f, err := strconv.ParseFloat(strings.TrimSpace(val), 64); err == nil && f > 50 && f <= 100 {
-			m.quant.percentile = f
-		}
-	case 5:
-		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
-			m.quant.maxSamples = n
-		}
-	case 9:
-		if val != "" {
-			m.quant.outDir = val
-		}
+	sel := layers[p.cursor]
+	draft, ok := p.overrides[sel.Name]
+	if !ok {
+		draft = layerOverrideDraft{LayerName: sel.Name, OutName: sel.OutName}
 	}
+	p.draft = draft
+	p.ovrOpen = true
+	p.ovrCursor = 0
+	p.ovrEdit = false
 }
 
-func sortLabel(s quantSortMode) string {
-	switch s {
+func (p *QuantizePlugin) handleOverrideKey(msg tea.KeyMsg) tea.Cmd {
+	key := msg.String()
+	if p.ovrEdit {
+		switch key {
+		case "esc":
+			p.ovrEdit = false
+			p.ovrBuf = ""
+		case "enter":
+			val := strings.TrimSpace(p.ovrBuf)
+			if p.ovrCursor == 1 {
+				p.draft.Percentile = val
+			} else if p.ovrCursor == 3 {
+				p.draft.FixedScale = val
+			}
+			p.ovrEdit = false
+		case "backspace":
+			r := []rune(p.ovrBuf)
+			if len(r) > 0 {
+				p.ovrBuf = string(r[:len(r)-1])
+			}
+		default:
+			for _, r := range msg.Runes {
+				if isPrintableInputRune(r) {
+					p.ovrBuf += string(r)
+				}
+			}
+		}
+		return nil
+	}
+	switch key {
+	case "esc", "q":
+		p.ovrOpen = false
+	case "up", "k":
+		if p.ovrCursor > 0 {
+			p.ovrCursor--
+		}
+	case "down", "j":
+		if p.ovrCursor < 6 {
+			p.ovrCursor++
+		}
+	case "enter", " ":
+		switch p.ovrCursor {
+		case 0:
+			p.draft.ActMethod = cycleString(p.draft.ActMethod, []string{"", "minmax", "percentile", "entropy", "mse"})
+		case 1:
+			p.ovrEdit = true
+			p.ovrBuf = p.draft.Percentile
+		case 2:
+			p.draft.WeightMethod = cycleString(p.draft.WeightMethod, []string{"", "per_channel_minmax", "per_channel_mse"})
+		case 3:
+			p.ovrEdit = true
+			p.ovrBuf = p.draft.FixedScale
+		case 4:
+			p.draft.BiasCorrect = cycleString(p.draft.BiasCorrect, []string{"", "on", "off"})
+		case 5:
+			if p.draft.isEmpty() {
+				delete(p.overrides, p.draft.LayerName)
+			} else {
+				p.overrides[p.draft.LayerName] = p.draft
+			}
+			p.ovrOpen = false
+		case 6:
+			delete(p.overrides, p.draft.LayerName)
+			p.ovrOpen = false
+		}
+	}
+	return nil
+}
+
+func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
+	msg := ev.Msg
+	// Handle drag release anywhere
+	if p.chartDragging {
+		if msg.Action == tea.MouseActionRelease {
+			p.chartDragging = false
+			return nil
+		}
+		if msg.Action == tea.MouseActionMotion && p.report != nil && p.chartZoom > 1 {
+			dx := p.chartDragStart - ev.LocalX
+			n := len(p.report.Layers)
+			win := maxInt(6, n/p.chartZoom)
+			deltaIdx := dx * win / maxInt(1, ev.W-4)
+			p.chartPan = maxInt(0, minInt(n-win, p.chartPanStart+deltaIdx))
+			return nil
+		}
+	}
+
+	// Setup form mouse clicks
+	if ev.PaneID == "quant_setup" {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			// Rows start at LocalY=4 inside setup card
+			row := ev.LocalY - 4
+			if row >= 0 && row <= 11 {
+				if row == 10 {
+					return p.activateSetupRow(10)
+				}
+				if row == 11 && p.report != nil {
+					return p.activateSetupRow(11)
+				}
+				if row < 10 {
+					p.cfgCursor = row
+					return p.activateSetupRow(row)
+				}
+			}
+		}
+		return nil
+	}
+
+	// Chart zoom wheel & drag pan
+	if ev.PaneID == "quant_sqnr" && p.report != nil {
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			if msg.Button == tea.MouseButtonWheelUp {
+				p.zoomChart(1)
+			} else {
+				p.zoomChart(-1)
+			}
+			return nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			p.chartDragging = true
+			p.chartDragStart = ev.LocalX
+			p.chartPanStart = p.chartPan
+			return nil
+		}
+	}
+
+	// Layer table wheel & click / double-click
+	if ev.PaneID == "quant_table" {
+		layers := p.filteredLayers()
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			if msg.Button == tea.MouseButtonWheelUp {
+				p.cursor = maxInt(0, p.cursor-2)
+			} else if len(layers) > 0 {
+				p.cursor = minInt(len(layers)-1, p.cursor+2)
+			}
+			p.centerChartOnCursor()
+			return nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			headerRows := 3 // border + hdr + div
+			if p.searchMode || p.searchQuery != "" {
+				headerRows++
+			}
+			idx := p.scroll + (ev.LocalY - headerRows)
+			if idx >= 0 && idx < len(layers) {
+				now := time.Now()
+				isDouble := (idx == p.lastClickRow && now.Sub(p.lastClickTime) < 480*time.Millisecond)
+				p.cursor = idx
+				p.lastClickRow = idx
+				p.lastClickTime = now
+				p.centerChartOnCursor()
+				if isDouble {
+					p.openOverrideForCursor(layers)
+				}
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func (p *QuantizePlugin) sortLabel() string {
+	loc := p.host.Loc()
+	switch p.sortMode {
 	case qSortSQNRAsc:
-		return "SQNR↑"
+		return loc.T("quant.sort.sqnr")
 	case qSortClipDesc:
-		return "Clip%↓"
+		return loc.T("quant.sort.clip")
 	case qSortErrDesc:
-		return "Err↓"
+		return loc.T("quant.sort.err")
 	default:
-		return "Idx"
+		return loc.T("quant.sort.idx")
 	}
 }
 
-func filterLabel(f quantFilterMode) string {
-	switch f {
+func (p *QuantizePlugin) filterLabel() string {
+	loc := p.host.Loc()
+	switch p.filterMode {
 	case qFilterRisk:
-		return "WARN+HIGH"
+		return loc.T("quant.filter.risk")
 	case qFilterHigh:
-		return "HIGH"
+		return loc.T("quant.filter.high")
 	case qFilterOverridden:
-		return "OVR"
+		return loc.T("quant.filter.ovr")
 	case qFilterConv:
-		return "CONV"
+		return loc.T("quant.filter.conv")
 	default:
-		return "ALL"
+		return loc.T("quant.filter.all")
 	}
 }
 
-func (m Model) riskBadge(risk string) string {
-	th := m.theme()
+func (p *QuantizePlugin) riskBadge(risk string) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
 	switch risk {
 	case "HIGH_RISK":
-		return m.st(th.Red, true).Render("HIGH")
+		return fg(th.Red, true).Render(loc.T("quant.risk.high"))
 	case "WARN":
-		return m.st(th.Amber, true).Render("WARN")
+		return fg(th.Amber, true).Render(loc.T("quant.risk.warn"))
 	default:
-		return m.st(th.Green, true).Render("PASS")
+		return fg(th.Green, true).Render(loc.T("quant.risk.pass"))
 	}
 }
 
-func (m Model) renderQuantizePage(w, h int) string {
-	th := m.theme()
-	if h < 12 {
-		h = 12
+func (p *QuantizePlugin) RenderPane(paneID string, w, h int, focused bool) string {
+	switch paneID {
+	case "quant_setup":
+		return p.renderSetupPane(w, h, focused)
+	case "quant_summary":
+		return p.renderSummaryStrip(w, h)
+	case "quant_table":
+		return p.renderTablePane(w, h, focused)
+	case "quant_detail":
+		return p.renderDetailPane(w, h, focused)
+	case "quant_sqnr":
+		return p.renderSQNRPane(w, h, focused)
+	case "quant_hist":
+		return p.renderHistPane(w, h, focused)
 	}
-
-	strip := m.renderQuantTelemetryStrip(w)
-	bodyH := maxInt(8, h-3)
-
-	var base string
-	if m.quant.report == nil {
-		emptyMsg := strings.Join([]string{
-			"",
-			m.st(th.Accent, true).Render(m.loc.T("quant.empty.title")),
-			m.st(th.Muted, false).Render(m.loc.T("quant.empty.hint")),
-			"",
-			fmt.Sprintf("  ONNX   : %s", valueOrDash(m.onnxPath)),
-			fmt.Sprintf("  Calib  : %s (preset=%s, max=%d)", func() string {
-				if m.quant.calibPath == "" {
-					return "<synthetic>"
-				}
-				return m.quant.calibPath
-			}(), m.quant.preset, m.quant.maxSamples),
-			fmt.Sprintf("  Method : %s / %s (p=%.2f%%) · BC=%v · CLE=%v · Sens=%v",
-				m.quant.actMethod, m.quant.weightMethod, m.quant.percentile,
-				m.quant.biasCorrection, m.quant.cle, m.quant.sensitivity),
-			fmt.Sprintf("  OutDir : %s", m.quant.outDir),
-		}, "\n")
-		meta := widgets.Mnemonic(m.loc.T("action.options"), 'o', th, false) + "  " +
-			widgets.Mnemonic(m.loc.T("action.calib"), 'c', th, false) + "  " +
-			widgets.Mnemonic(m.loc.T("action.run"), 'r', th, false)
-		base = strip + "\n" + widgets.TitledBox(m.loc.T("quant.pane.workbench"), meta, emptyMsg, w, bodyH, true, th, m.asciiMode)
-	} else {
-		layers := m.filteredQuantLayers()
-		if m.quant.cursor >= len(layers) && len(layers) > 0 {
-			m.quant.cursor = len(layers) - 1
-		}
-		showRight := m.showDetailPane && w >= 88
-		if showRight {
-			leftW := (w * 56) / 100
-			rightW := w - leftW - 1
-			tablePane := m.renderQuantLayerTable(layers, leftW, bodyH, m.focusPane == 0)
-
-			topRightH := maxInt(6, minInt(9, bodyH/2))
-			botRightH := maxInt(6, bodyH-topRightH)
-			detailPane := m.renderQuantDetailCard(layers, rightW, topRightH, m.focusPane == 1)
-			chartPane := m.renderQuantChartPane(layers, rightW, botRightH, m.focusPane == 1)
-			rightCol := lipgloss.JoinVertical(lipgloss.Left, detailPane, chartPane)
-			base = strip + "\n" + lipgloss.JoinHorizontal(lipgloss.Top, tablePane, " ", rightCol)
-		} else {
-			base = strip + "\n" + m.renderQuantLayerTable(layers, w, bodyH, true)
-		}
-	}
-
-	if m.quant.modal != qModalNone {
-		modal := m.renderQuantModal(w)
-		return widgets.PlaceOverlay(base, modal, (w-lipgloss.Width(strings.Split(modal, "\n")[0]))/2, maxInt(1, (h-len(strings.Split(modal, "\n")))/2), w, h)
-	}
-	return base
+	return ""
 }
 
-func (m Model) renderQuantTelemetryStrip(w int) string {
-	th := m.theme()
-	innerW := w - 4
-	actions := strings.Join([]string{
-		widgets.Mnemonic(m.loc.T("action.run"), 'r', th, false),
-		widgets.Mnemonic(m.loc.T("action.options"), 'o', th, false),
-		widgets.Mnemonic(m.loc.T("action.calib"), 'c', th, false),
-		widgets.Mnemonic(m.loc.T("action.diff"), 'd', th, m.quant.diffMode),
-		widgets.Mnemonic(m.loc.T("action.export"), 'e', th, false),
-	}, "  ")
-
-	var line string
-	if m.quant.report == nil {
-		line = fmt.Sprintf("%s %s │ %s %s │ %s %d",
-			m.st(th.Muted, false).Render("METH"), m.quant.actMethod,
-			m.st(th.Muted, false).Render("CALIB"), m.shortBase(m.quant.calibPath),
-			m.st(th.Muted, false).Render("OVR"), len(m.quant.overrides))
-	} else {
-		s := m.quant.report.Summary
-		sqnrCol := widgets.GradientColor(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/35.0)), true)
-		sqnrTxt := lipgloss.NewStyle().Foreground(sqnrCol).Bold(true).Render(fmt.Sprintf("%.2fdB", s.OutputSQNRdB))
-		riskTxt := fmt.Sprintf("%s/%s/%s",
-			m.st(th.Green, true).Render(fmt.Sprintf("%dP", s.PassCount)),
-			m.st(th.Amber, true).Render(fmt.Sprintf("%dW", s.WarnCount)),
-			m.st(th.Red, true).Render(fmt.Sprintf("%dH", s.HighRiskCount)))
-		bar := widgets.GradientBar(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/40.0)), 8, true, th, m.asciiMode)
-		line = fmt.Sprintf("CAL %d(%s) │ OUT %s %s Cos %.4f │ %s",
-			s.CalibSamples, s.ActMethod, sqnrTxt, bar, s.OutputCosineSim, riskTxt)
-		if m.quant.diffMode && m.quant.prevReport != nil {
-			d := s.OutputSQNRdB - m.quant.prevReport.Summary.OutputSQNRdB
-			dCol := th.Green
-			if d < 0 {
-				dCol = th.Red
-			}
-			line += " │ Δ " + m.st(dCol, true).Render(fmt.Sprintf("%+.2fdB", d))
-		}
+func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(16, w-4)
+	divCh := "─"
+	if ascii {
+		divCh = "-"
 	}
-	return widgets.TitledBox(m.loc.T("quant.pane.telemetry"), actions, widgets.SliceColumns(line, 0, innerW), w, 3, false, th, m.asciiMode)
+
+	boolStr := func(v bool) string {
+		if v {
+			return fg(th.Green, true).Render("● " + loc.T("label.on"))
+		}
+		return fg(th.Dim, false).Render("○ " + loc.T("label.off"))
+	}
+	row := func(idx int, label, val string) string {
+		ptr := "  "
+		if p.cfgCursor == idx {
+			ptr = "▸ "
+		}
+		if p.cfgCursor == idx && p.cfgEdit {
+			val = p.cfgBuf + "█"
+		}
+		lw := minInt(26, maxInt(14, innerW/3))
+		txt := ptr + workbench.PadRight(workbench.Truncate(label, lw), lw) + " : " + val
+		if p.cfgCursor == idx {
+			return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
+		}
+		return workbench.SliceColumns(txt, 0, innerW)
+	}
+
+	calibVal := p.calibPath
+	if calibVal == "" {
+		calibVal = fg(th.Dim, false).Render(loc.T("quant.cfg.synthetic"))
+	}
+	lines := []string{
+		fmt.Sprintf("  ONNX: %s", workbench.Truncate(valueOrDash(p.s.ONNXPath), maxInt(12, innerW-10))),
+		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+		fg(th.Muted, false).Render("  " + loc.T("quant.cfg.subtitle")),
+		row(0, loc.T("quant.cfg.calib"), calibVal),
+		row(1, loc.T("quant.cfg.preset"), p.preset),
+		row(2, loc.T("quant.cfg.act_method"), p.actMethod),
+		row(3, loc.T("quant.cfg.percentile"), strconv.FormatFloat(p.percentile, 'f', -1, 64)),
+		row(4, loc.T("quant.cfg.weight_method"), p.weightMethod),
+		row(5, loc.T("quant.cfg.max_samples"), strconv.Itoa(p.maxSamples)),
+		row(6, loc.T("quant.cfg.bias_corr"), boolStr(p.biasCorrection)),
+		row(7, loc.T("quant.cfg.cle"), boolStr(p.cle)),
+		row(8, loc.T("quant.cfg.sensitivity"), boolStr(p.sensitivity)),
+		row(9, loc.T("quant.cfg.out_dir"), p.outDir),
+		row(10, workbench.Mnemonic(loc.T("quant.cfg.run_btn"), 'r', th, p.cfgCursor == 10), "⏎"),
+	}
+	if p.report != nil {
+		lines = append(lines, row(11, workbench.Mnemonic(loc.T("quant.cfg.back_report"), 'o', th, p.cfgCursor == 11), "⏎"))
+	}
+	meta := workbench.Mnemonic(loc.T("action.run"), 'r', th, false)
+	return workbench.TitledBox(loc.T("quant.pane.setup"), meta, strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }
 
-func (m Model) renderQuantLayerTable(layers []quantreport.LayerMetrics, width, height int, focused bool) string {
-	th := m.theme()
-	innerW := width - 4
-	rowsAvail := height - 4
-	if m.quant.searchMode || m.quant.searchQuery != "" {
+func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(10, w-4)
+	s := p.report.Summary
+
+	sqnrCol := workbench.GradientColor(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/35.0)), true)
+	sqnrTxt := lipgloss.NewStyle().Foreground(sqnrCol).Bold(true).Render(fmt.Sprintf("%.2fdB", s.OutputSQNRdB))
+	riskTxt := fmt.Sprintf("%s/%s/%s",
+		fg(th.Green, true).Render(fmt.Sprintf("%dP", s.PassCount)),
+		fg(th.Amber, true).Render(fmt.Sprintf("%dW", s.WarnCount)),
+		fg(th.Red, true).Render(fmt.Sprintf("%dH", s.HighRiskCount)))
+	bar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/40.0)), 8, true, th, ascii)
+	line := fmt.Sprintf("%s %d(%s) │ OUT %s %s Cos %.4f │ %s",
+		loc.T("quant.kpi.cal"), s.CalibSamples, s.ActMethod, sqnrTxt, bar, s.OutputCosineSim, riskTxt)
+	if p.diffMode && p.prevReport != nil {
+		d := s.OutputSQNRdB - p.prevReport.Summary.OutputSQNRdB
+		col := th.Green
+		if d < 0 {
+			col = th.Red
+		}
+		line += " │ Δ " + fg(col, true).Render(fmt.Sprintf("%+.2fdB", d))
+	}
+
+	meta := strings.Join([]string{
+		workbench.Mnemonic(loc.T("action.run"), 'r', th, false),
+		workbench.Mnemonic(loc.T("action.setup_view"), 'o', th, false),
+		workbench.Mnemonic(loc.T("action.diff"), 'd', th, p.diffMode),
+		workbench.Mnemonic(loc.T("action.export_report"), 'e', th, false),
+		workbench.Mnemonic(loc.T("action.bind_compile"), 'b', th, false),
+	}, " ")
+	return workbench.TitledBox(loc.T("quant.pane.telemetry"), meta, workbench.SliceColumns(line, 0, innerW), w, h, false, th, ascii)
+}
+
+func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	layers := p.filteredLayers()
+	if p.cursor >= len(layers) && len(layers) > 0 {
+		p.cursor = len(layers) - 1
+	}
+	innerW := maxInt(16, w-4)
+	rowsAvail := maxInt(2, h-4)
+	if p.searchMode || p.searchQuery != "" {
 		rowsAvail--
 	}
-	if rowsAvail < 2 {
-		rowsAvail = 2
+	if p.cursor < p.scroll {
+		p.scroll = p.cursor
 	}
-	scroll := m.quant.scroll
-	if m.quant.cursor < scroll {
-		scroll = m.quant.cursor
+	if p.cursor >= p.scroll+rowsAvail {
+		p.scroll = p.cursor - rowsAvail + 1
 	}
-	if m.quant.cursor >= scroll+rowsAvail {
-		scroll = m.quant.cursor - rowsAvail + 1
-	}
-	if scroll < 0 {
-		scroll = 0
+	if p.scroll < 0 {
+		p.scroll = 0
 	}
 
 	var diffMap map[string]quantreport.LayerDiff
-	if m.quant.diffMode && m.quant.prevReport != nil && m.quant.report != nil {
-		dr := quantreport.CompareReports(m.quant.prevReport, m.quant.report, "prev", "cur")
+	if p.diffMode && p.prevReport != nil && p.report != nil {
+		dr := quantreport.CompareReports(p.prevReport, p.report, "prev", "cur")
 		diffMap = make(map[string]quantreport.LayerDiff, len(dr.Layers))
 		for _, dl := range dr.Layers {
 			diffMap[dl.Name] = dl
@@ -779,43 +1249,43 @@ func (m Model) renderQuantLayerTable(layers []quantreport.LayerMetrics, width, h
 	}
 
 	var lines []string
-	if m.quant.searchMode || m.quant.searchQuery != "" {
+	if p.searchMode || p.searchQuery != "" {
 		cur := ""
-		if m.quant.searchMode {
+		if p.searchMode {
 			cur = "█"
 		}
-		lines = append(lines, m.st(th.Accent, true).Render("/")+" "+m.quant.searchQuery+cur)
+		lines = append(lines, fg(th.Accent, true).Render("/")+" "+p.searchQuery+cur)
 	}
 
-	nameW := maxInt(10, innerW-42)
-	if m.quant.diffMode && diffMap != nil {
-		hdr := fmt.Sprintf("  %-3s %-*s %7s %7s %7s %-4s", "#", nameW, "Layer", "Base", "Cur", "ΔSQNR", "Risk")
-		lines = append(lines, m.st(th.Muted, false).Render(widgets.Truncate(hdr, innerW)))
+	nameW := maxInt(10, innerW-40)
+	if p.diffMode && diffMap != nil {
+		lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate(
+			fmt.Sprintf("  %-3s %-*s %7s %7s %7s %-4s", "#", nameW, loc.T("quant.col.layer"), loc.T("quant.col.base"), loc.T("quant.col.cur"), "ΔSQNR", loc.T("quant.col.risk")), innerW)))
 	} else {
-		hdr := fmt.Sprintf("  %-3s %-*s %-6s %6s %6s %6s %-4s", "#", nameW, "Layer", "Op", "SQNR", "Cos", "Clip%", "Risk")
-		lines = append(lines, m.st(th.Muted, false).Render(widgets.Truncate(hdr, innerW)))
+		lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate(
+			fmt.Sprintf("  %-3s %-*s %-6s %6s %6s %6s %-4s", "#", nameW, loc.T("quant.col.layer"), loc.T("quant.col.op"), "SQNR", "Cos", "Clip%", loc.T("quant.col.risk")), innerW)))
 	}
-	divChar := "─"
-	if m.asciiMode {
-		divChar = "-"
+	divCh := "─"
+	if ascii {
+		divCh = "-"
 	}
-	lines = append(lines, m.st(th.Dim, false).Render(strings.Repeat(divChar, innerW)))
+	lines = append(lines, fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)))
 
-	end := minInt(len(layers), scroll+rowsAvail)
-	for i := scroll; i < end; i++ {
+	end := minInt(len(layers), p.scroll+rowsAvail)
+	for i := p.scroll; i < end; i++ {
 		l := layers[i]
-		_, hasLocalOv := m.quant.overrides[l.Name]
+		_, hasLocalOv := p.overrides[l.Name]
 		tag := ""
 		if l.Overridden || hasLocalOv {
 			tag = "*"
 		}
-		prefix := "  "
-		if i == m.quant.cursor {
-			prefix = "▸ "
+		ptr := "  "
+		if i == p.cursor {
+			ptr = "▸ "
 		}
-		dispName := widgets.Truncate(l.Name+tag, nameW)
+		dispName := workbench.Truncate(l.Name+tag, nameW)
 		var row string
-		if m.quant.diffMode && diffMap != nil {
+		if p.diffMode && diffMap != nil {
 			dl := diffMap[l.Name]
 			dCol := th.Green
 			if dl.DeltaSQNRdB < -0.05 {
@@ -824,79 +1294,69 @@ func (m Model) renderQuantLayerTable(layers []quantreport.LayerMetrics, width, h
 				dCol = th.Muted
 			}
 			row = fmt.Sprintf("%s%-3d %s %7.2f %7.2f %s %s",
-				prefix, l.OpIdx, widgets.PadRight(dispName, nameW),
-				dl.BaseSQNRdB, dl.CurSQNRdB, m.st(dCol, false).Render(fmt.Sprintf("%+7.2f", dl.DeltaSQNRdB)),
-				m.riskBadge(l.RiskLevel))
+				ptr, l.OpIdx, workbench.PadRight(dispName, nameW),
+				dl.BaseSQNRdB, dl.CurSQNRdB, fg(dCol, false).Render(fmt.Sprintf("%+7.2f", dl.DeltaSQNRdB)),
+				p.riskBadge(l.RiskLevel))
 		} else {
-			sqCol := widgets.GradientColor(math.Min(1.0, math.Max(0.0, l.SQNRdB/35.0)), true)
-			sqTxt := lipgloss.NewStyle().Foreground(sqCol).Render(fmt.Sprintf("%6.2f", l.SQNRdB))
+			sqCol := workbench.GradientColor(math.Min(1.0, math.Max(0.0, l.SQNRdB/35.0)), true)
 			row = fmt.Sprintf("%s%-3d %s %-6s %s %6.4f %5.1f%% %s",
-				prefix, l.OpIdx, widgets.PadRight(dispName, nameW), widgets.Truncate(l.OpType, 6),
-				sqTxt, l.CosineSim, l.ClipRate*100.0, m.riskBadge(l.RiskLevel))
+				ptr, l.OpIdx, workbench.PadRight(dispName, nameW), workbench.Truncate(l.OpType, 6),
+				fg(sqCol, false).Render(fmt.Sprintf("%6.2f", l.SQNRdB)), l.CosineSim, l.ClipRate*100.0, p.riskBadge(l.RiskLevel))
 		}
-		if i == m.quant.cursor {
-			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(widgets.PadRight(widgets.SliceColumns(row, 0, innerW), innerW))
+		if i == p.cursor {
+			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(row, 0, innerW), innerW))
 		}
 		lines = append(lines, row)
 	}
-
-	meta := fmt.Sprintf("%s:%s  %s:%s  %d/%d",
-		widgets.Mnemonic("sort", 's', th, false), sortLabel(m.quant.sortMode),
-		widgets.Mnemonic("filter", 'f', th, false), filterLabel(m.quant.filterMode),
-		len(layers), len(m.quant.report.Layers))
-	title := m.loc.T("quant.pane.layers")
-	if m.quant.diffMode {
-		title += " [DIFF]"
+	title := loc.T("quant.pane.layers")
+	if p.diffMode {
+		title += " [" + loc.T("action.diff") + "]"
 	}
-	return widgets.TitledBox(title, meta, strings.Join(lines, "\n"), width, height, focused, th, m.asciiMode)
+	meta := fmt.Sprintf("%s:%s %s:%s %d/%d",
+		workbench.Mnemonic(loc.T("action.sort"), 's', th, false), p.sortLabel(),
+		workbench.Mnemonic(loc.T("action.filter"), 'f', th, false), p.filterLabel(),
+		len(layers), len(p.report.Layers))
+	return workbench.TitledBox(title, meta, strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }
 
-func (m Model) renderQuantDetailCard(filtered []quantreport.LayerMetrics, width, height int, focused bool) string {
-	th := m.theme()
-	innerW := width - 4
-	if len(filtered) == 0 || m.quant.cursor >= len(filtered) {
-		return widgets.TitledBox(m.loc.T("quant.pane.detail"), "", m.st(th.Muted, false).Render("-"), width, height, focused, th, m.asciiMode)
+func (p *QuantizePlugin) renderDetailPane(w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	layers := p.filteredLayers()
+	innerW := maxInt(12, w-4)
+	if len(layers) == 0 || p.cursor >= len(layers) {
+		return workbench.TitledBox(loc.T("quant.pane.detail"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
 	}
-	l := filtered[m.quant.cursor]
-	ovTxt := m.st(th.Dim, false).Render("default")
-	if ov, ok := m.quant.overrides[l.Name]; ok && !ov.isEmpty() {
-		ovTxt = m.st(th.Amber, true).Render("OVR:" + ov.toCLISpec())
+	l := layers[p.cursor]
+	ovTxt := fg(th.Dim, false).Render(loc.T("quant.ovr.default"))
+	if ov, ok := p.overrides[l.Name]; ok && !ov.isEmpty() {
+		ovTxt = fg(th.Amber, true).Render(ov.toCLISpec())
 	} else if l.Overridden {
-		ovTxt = m.st(th.Amber, true).Render("OVERRIDDEN")
+		ovTxt = fg(th.Amber, true).Render(loc.T("quant.ovr.active"))
 	}
-	barW := maxInt(8, minInt(18, innerW-22))
-	utilBar := widgets.GradientBar(math.Min(1.0, math.Max(0.0, l.DynamicRangeUtil)), barW, true, th, m.asciiMode)
+	barW := maxInt(6, minInt(16, innerW-32))
+	utilBar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, l.DynamicRangeUtil)), barW, true, th, ascii)
 	lines := []string{
-		fmt.Sprintf("#%d %s (%s)  %s", l.OpIdx, m.st(th.Accent, true).Render(widgets.Truncate(l.Name, maxInt(10, innerW-20))), l.OpType, m.riskBadge(l.RiskLevel)),
-		fmt.Sprintf("Scale %.2e · Sh %d · MSE %.2e · MaxErr %.4f", l.OutScale, l.Shift, l.MSE, l.MaxAbsErr),
-		fmt.Sprintf("Util  [%s] %3.0f%%  Clip %.2f%%  Sat %.2f%%", utilBar, l.DynamicRangeUtil*100.0, l.ClipRate*100.0, l.SaturationRate*100.0),
-		fmt.Sprintf("WP486 %d · Override: %s", l.WP486ClampedCount, widgets.Truncate(ovTxt, maxInt(8, innerW-22))),
+		fmt.Sprintf("#%d %s (%s) %s", l.OpIdx, fg(th.Accent, true).Render(workbench.Truncate(l.Name, maxInt(8, innerW-20))), l.OpType, p.riskBadge(l.RiskLevel)),
+		fmt.Sprintf("Scale %.2e · Sh %d · MSE %.2e · Max %.3f", l.OutScale, l.Shift, l.MSE, l.MaxAbsErr),
+		fmt.Sprintf("%s %s %3.0f%%  Clip %.2f%%  Sat %.2f%%", loc.T("quant.detail.util"), utilBar, l.DynamicRangeUtil*100.0, l.ClipRate*100.0, l.SaturationRate*100.0),
+		fmt.Sprintf("WP486 %d · %s: %s", l.WP486ClampedCount, loc.T("quant.detail.override"), workbench.Truncate(ovTxt, maxInt(8, innerW-22))),
 	}
 	if l.SensitivitySQNRdB != nil {
-		lines = append(lines, fmt.Sprintf("Sens  %.2f dB · %s", *l.SensitivitySQNRdB, widgets.Truncate(l.Suggestion, maxInt(8, innerW-20))))
+		lines = append(lines, fmt.Sprintf("%s %.2f dB · %s", loc.T("quant.detail.sens"), *l.SensitivitySQNRdB, workbench.Truncate(l.Suggestion, maxInt(8, innerW-22))))
 	}
-	return widgets.TitledBox(m.loc.T("quant.pane.detail"), "Enter ovr", strings.Join(lines, "\n"), width, height, focused, th, m.asciiMode)
+	return workbench.TitledBox(loc.T("quant.pane.detail"), "Enter "+loc.T("quant.detail.override"), strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }
 
-func (m Model) renderQuantChartPane(filtered []quantreport.LayerMetrics, width, height int, focused bool) string {
-	th := m.theme()
-	innerW := width - 4
-	chartH := maxInt(2, height-4)
-	toggleMeta := widgets.Mnemonic("graph", 'g', th, m.quant.showHist)
+func (p *QuantizePlugin) renderSQNRPane(w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(8, w-4)
+	chartH := maxInt(2, h-3)
 
-	if m.quant.showHist && len(filtered) > 0 && m.quant.cursor < len(filtered) {
-		l := filtered[m.quant.cursor]
-		hist := widgets.DualHistogramChart(l.FP32Hist, l.INT8Hist, innerW, chartH, th, m.asciiMode)
-		legend := fmt.Sprintf("%s FP32  %s INT8  %s Overlap │ [%.2f, %.2f]",
-			m.st(th.Accent, false).Render("■"),
-			m.st(th.Amber, false).Render("■"),
-			m.st(th.Green, false).Render("■"),
-			l.HistLo, l.HistHi)
-		body := hist + "\n" + widgets.SliceColumns(legend, 0, innerW)
-		return widgets.TitledBox(m.loc.T("quant.pane.hist"), toggleMeta, body, width, height, focused, th, m.asciiMode)
-	}
-
-	all := m.quant.report.Layers
+	all := p.report.Layers
 	vals := make([]float64, len(all))
 	maxV := 40.0
 	for i, l := range all {
@@ -906,87 +1366,87 @@ func (m Model) renderQuantChartPane(filtered []quantreport.LayerMetrics, width, 
 			maxV = math.Ceil(v/5.0) * 5.0
 		}
 	}
+	layers := p.filteredLayers()
 	hlIdx := -1
-	if len(filtered) > 0 && m.quant.cursor < len(filtered) {
-		hlIdx = filtered[m.quant.cursor].OpIdx
+	if len(layers) > 0 && p.cursor < len(layers) {
+		hlIdx = layers[p.cursor].OpIdx
 	}
-	chart := widgets.BrailleLineChart(vals, 0, maxV, innerW, chartH, hlIdx, th, m.asciiMode)
-	axis := m.st(th.Dim, false).Render(fmt.Sprintf("0..%.0fdB │ mean %.1fdB │ min %.1fdB (%s)",
-		maxV, m.quant.report.Summary.MeanSQNRdB, m.quant.report.Summary.MinSQNRdB,
-		widgets.Truncate(m.quant.report.Summary.WorstSQNRLayer, 14)))
-	body := chart + "\n" + widgets.Truncate(axis, innerW)
-	return widgets.TitledBox(m.loc.T("quant.pane.sqnr_curve"), toggleMeta, body, width, height, focused, th, m.asciiMode)
+	start, end := p.chartWindow()
+	chart := workbench.BrailleLineChartWindow(vals, start, end, 0, maxV, innerW, chartH, hlIdx, th, ascii)
+	axis := fg(th.Dim, false).Render(fmt.Sprintf("L%d..L%d/%d (%dx) │ 0..%.0fdB │ mean %.1f │ min %.1f",
+		start, maxInt(0, end-1), len(all), p.chartZoom, maxV, p.report.Summary.MeanSQNRdB, p.report.Summary.MinSQNRdB))
+	meta := "+/- " + loc.T("quant.chart.zoom") + " · ←/→"
+	return workbench.TitledBox(loc.T("quant.pane.sqnr_curve"), meta, chart+"\n"+workbench.Truncate(axis, innerW), w, h, focused, th, ascii)
 }
 
-func (m Model) renderQuantModal(outerW int) string {
-	th := m.theme()
-	mw := minInt(70, maxInt(46, outerW-6))
+func (p *QuantizePlugin) renderHistPane(w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(8, w-4)
+	chartH := maxInt(2, h-3)
+	layers := p.filteredLayers()
+	if len(layers) == 0 || p.cursor >= len(layers) {
+		return workbench.TitledBox(loc.T("quant.pane.hist"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
+	}
+	l := layers[p.cursor]
+	hist := workbench.DualHistogramChart(l.FP32Hist, l.INT8Hist, innerW, chartH, th, ascii)
+	legend := fmt.Sprintf("%s FP32  %s INT8  %s %s │ [%.2f, %.2f]",
+		fg(th.Accent, false).Render("■"),
+		fg(th.Amber, false).Render("■"),
+		fg(th.Green, false).Render("■"),
+		loc.T("quant.chart.overlap"),
+		l.HistLo, l.HistHi)
+	return workbench.TitledBox(loc.T("quant.pane.hist"), fmt.Sprintf("#%d", l.OpIdx), hist+"\n"+workbench.SliceColumns(legend, 0, innerW), w, h, focused, th, ascii)
+}
+
+func (p *QuantizePlugin) RenderModal(w, _ int) string {
+	if !p.ovrOpen {
+		return ""
+	}
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	mw := minInt(66, maxInt(44, w-6))
 	innerW := mw - 4
 	divCh := "─"
-	if m.asciiMode {
+	if ascii {
 		divCh = "-"
 	}
+	inh := func(s string) string {
+		if s == "" {
+			return fg(th.Dim, false).Render("<" + loc.T("quant.ovr.default") + ">")
+		}
+		return s
+	}
 	row := func(idx int, label, val string) string {
-		prefix := "  "
-		if m.quant.modalCursor == idx {
-			prefix = "▸ "
+		ptr := "  "
+		if p.ovrCursor == idx {
+			ptr = "▸ "
 		}
-		if m.quant.modalCursor == idx && m.quant.modalEdit {
-			val = m.quant.modalBuf + "█"
+		if p.ovrCursor == idx && p.ovrEdit {
+			val = p.ovrBuf + "█"
 		}
-		ln := prefix + widgets.PadRight(label, 22) + " : " + val
-		if m.quant.modalCursor == idx {
-			return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(widgets.PadRight(widgets.Truncate(ln, innerW), innerW))
+		txt := ptr + workbench.PadRight(label, 22) + " : " + val
+		if p.ovrCursor == idx {
+			return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW))
 		}
-		return widgets.Truncate(ln, innerW)
+		return workbench.Truncate(txt, innerW)
 	}
-
-	if m.quant.modal == qModalLayerOverride {
-		d := m.quant.draft
-		inh := func(s string) string {
-			if s == "" {
-				return m.st(th.Dim, false).Render("<inherit>")
-			}
-			return s
-		}
-		lines := []string{
-			m.st(th.Muted, false).Render(widgets.Truncate(fmt.Sprintf("Target: %s (out=%s)", d.LayerName, d.OutName), innerW)),
-			m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
-			row(0, "Act Method", inh(d.ActMethod)),
-			row(1, "Percentile (%)", inh(d.Percentile)),
-			row(2, "Weight Method", inh(d.WeightMethod)),
-			row(3, "Fixed Out Scale", inh(d.FixedScale)),
-			row(4, "Bias Correction", inh(d.BiasCorrect)),
-			m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
-			row(5, "Save Override", "⏎"),
-			row(6, "Clear Override", "⏎"),
-			"",
-			m.st(th.Dim, false).Render("↑/↓ select · Enter edit/cycle · Esc close"),
-		}
-		return widgets.TitledBox(m.loc.T("quant.modal.override_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, m.asciiMode)
-	}
-
-	boolStr := func(v bool) string {
-		if v {
-			return m.st(th.Green, true).Render("ON")
-		}
-		return m.st(th.Dim, false).Render("OFF")
-	}
+	d := p.draft
 	lines := []string{
-		row(0, "Calibration Path", valueOrDash(m.quant.calibPath)),
-		row(1, "Image Preset", m.quant.preset),
-		row(2, "Act Method", m.quant.actMethod),
-		row(3, "Percentile (%)", strconv.FormatFloat(m.quant.percentile, 'f', -1, 64)),
-		row(4, "Weight Method", m.quant.weightMethod),
-		row(5, "Max Samples (0=all)", strconv.Itoa(m.quant.maxSamples)),
-		row(6, "Bias Correction", boolStr(m.quant.biasCorrection)),
-		row(7, "Cross-Layer Eq (CLE)", boolStr(m.quant.cle)),
-		row(8, "Sensitivity Scan", boolStr(m.quant.sensitivity)),
-		row(9, "Output Directory", m.quant.outDir),
-		m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
-		row(10, "Save & Run Quantize", "⏎"),
+		fg(th.Muted, false).Render(workbench.Truncate(fmt.Sprintf("%s: %s", loc.T("quant.col.layer"), d.LayerName), innerW)),
+		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+		row(0, loc.T("quant.cfg.act_method"), inh(d.ActMethod)),
+		row(1, loc.T("quant.cfg.percentile"), inh(d.Percentile)),
+		row(2, loc.T("quant.cfg.weight_method"), inh(d.WeightMethod)),
+		row(3, loc.T("quant.ovr.fixed_scale"), inh(d.FixedScale)),
+		row(4, loc.T("quant.cfg.bias_corr"), inh(d.BiasCorrect)),
+		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+		row(5, loc.T("quant.ovr.save"), "⏎"),
+		row(6, loc.T("quant.ovr.clear"), "⏎"),
 		"",
-		m.st(th.Dim, false).Render("↑/↓ select · Enter edit/toggle · p browse · Esc close"),
+		fg(th.Dim, false).Render(loc.T("quant.ovr.hint")),
 	}
-	return widgets.TitledBox(m.loc.T("quant.modal.config_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, m.asciiMode)
+	return workbench.TitledBox(loc.T("quant.modal.override_title"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
 }

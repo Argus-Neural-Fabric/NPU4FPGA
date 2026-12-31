@@ -1,0 +1,473 @@
+package tui
+
+import (
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
+)
+
+// Async backend messages routed via workbench to plugins.
+type inspectDoneMsg struct {
+	path string
+	info map[string]any
+	err  error
+}
+
+type compileEventMsg struct {
+	ev coreclient.CoreEvent
+}
+
+type compileDoneMsg struct {
+	res *coreclient.CoreEvent
+	err error
+}
+
+type analyzeDoneMsg struct {
+	bundleDir string
+	res       map[string]any
+	err       error
+}
+
+type verifyDoneMsg struct {
+	bundleDir string
+	res       map[string]any
+	err       error
+}
+
+// CompilerSession holds shared domain state across all compiler workbench plugins.
+type CompilerSession struct {
+	Client           *coreclient.Client
+	Schema           *coreclient.SchemaDocument
+	TargetIdx        int
+	Loc              *i18n.Bundle
+	IgnoreCompat     bool
+	CompatBundleDir  string
+	CompatHWManifest string
+	CompatReport     *compat.Report
+
+	ONNXPath           string
+	RecentPaths        []string
+	OutDir             string
+	Params             map[string]any
+	ModelInfo          map[string]any
+	CompatIssues       []map[string]any
+	Analysis           map[string]any
+	VerifyRes          map[string]any
+	CompileRes         map[string]any
+	VerifyAfterCompile bool
+
+	// Modal editing state for Compat modal
+	CompatCursor int
+	CompatEdit   bool
+	CompatBuf    string
+}
+
+func (s *CompilerSession) CurrentTarget() *coreclient.TargetSchema {
+	if s.Schema == nil || len(s.Schema.Targets) == 0 {
+		return nil
+	}
+	if s.TargetIdx < 0 || s.TargetIdx >= len(s.Schema.Targets) {
+		s.TargetIdx = 0
+	}
+	return &s.Schema.Targets[s.TargetIdx]
+}
+
+func (s *CompilerSession) ResetParamsFromSchema() {
+	s.Params = make(map[string]any)
+	t := s.CurrentTarget()
+	if t == nil {
+		return
+	}
+	for _, p := range t.Params {
+		s.Params[p.ID] = p.Default
+	}
+}
+
+func (s *CompilerSession) EffectivePipeline() string {
+	pipeline, _ := s.Params["pipeline"].(string)
+	if pipeline == "auto" {
+		pipeline, _ = s.ModelInfo["suggested_pipeline"].(string)
+	}
+	return pipeline
+}
+
+func (s *CompilerSession) VisibleParams() []coreclient.ParamSchema {
+	t := s.CurrentTarget()
+	if t == nil {
+		return nil
+	}
+	detection := s.EffectivePipeline() == "detection"
+	visible := make([]coreclient.ParamSchema, 0, len(t.Params))
+	for _, p := range t.Params {
+		detectionOnly := p.GroupKey == "group.detection" || p.ID == "compact_heads" ||
+			p.ID == "opt_concat_fuse" || p.ID == "nms_threshold"
+		if detectionOnly && !detection {
+			continue
+		}
+		if p.ID == "nms_threshold" && s.Params["compact_heads"] != true {
+			continue
+		}
+		visible = append(visible, p)
+	}
+	return visible
+}
+
+func (s *CompilerSession) CompileParams() map[string]any {
+	params := make(map[string]any)
+	for _, p := range s.VisibleParams() {
+		params[p.ID] = s.Params[p.ID]
+	}
+	if s.VerifyAfterCompile {
+		params["verify"] = true
+	}
+	return params
+}
+
+func (s *CompilerSession) SetONNXPath(p string) {
+	cleaned := coreclient.SanitizeInputPath(p)
+	if cleaned == "" {
+		return
+	}
+	if cleaned != s.ONNXPath {
+		s.ONNXPath = cleaned
+		s.ModelInfo = nil
+		s.CompatIssues = nil
+	}
+	out := []string{cleaned}
+	for _, old := range s.RecentPaths {
+		if old != cleaned && len(out) < 5 {
+			out = append(out, old)
+		}
+	}
+	s.RecentPaths = out
+}
+
+func (s *CompilerSession) SetOutDir(p string) {
+	cleaned := coreclient.SanitizeInputPath(p)
+	if cleaned == "" {
+		return
+	}
+	follow := s.CompatBundleDir == "" || s.CompatBundleDir == s.OutDir
+	s.OutDir = cleaned
+	if follow {
+		s.CompatBundleDir = cleaned
+		s.RunCompatAnalysis()
+	}
+}
+
+func (s *CompilerSession) RunCompatAnalysis() {
+	corePath := ""
+	if s.Client != nil {
+		corePath = s.Client.CoreBin
+	}
+	rep := compat.Analyze(compat.AnalyzeInput{
+		CoreBin:            corePath,
+		Schema:             s.Schema,
+		BundleDir:          s.CompatBundleDir,
+		AllowPendingBundle: true,
+		HWManifestPath:     s.CompatHWManifest,
+		IgnoreCompat:       s.IgnoreCompat,
+	})
+	s.CompatReport = &rep
+}
+
+func (s *CompilerSession) ShortBase(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "-"
+	}
+	return filepath.Base(p)
+}
+
+func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.CustomModal {
+	return workbench.CustomModal{
+		ID: "compat",
+		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
+			key := msg.String()
+			if s.CompatEdit {
+				switch key {
+				case "esc":
+					s.CompatEdit = false
+					s.CompatBuf = ""
+				case "enter":
+					val := coreclient.SanitizeInputPath(s.CompatBuf)
+					if s.CompatCursor == 0 {
+						s.CompatBundleDir = val
+					} else if s.CompatCursor == 1 {
+						s.CompatHWManifest = val
+					}
+					s.CompatEdit = false
+					s.RunCompatAnalysis()
+				case "backspace":
+					r := []rune(s.CompatBuf)
+					if len(r) > 0 {
+						s.CompatBuf = string(r[:len(r)-1])
+					}
+				default:
+					for _, r := range msg.Runes {
+						if isPrintableInputRune(r) {
+							s.CompatBuf += string(r)
+						}
+					}
+				}
+				return true, nil
+			}
+			switch key {
+			case "esc", "q":
+				host.CloseModal()
+			case "up", "k":
+				if s.CompatCursor > 0 {
+					s.CompatCursor--
+				}
+			case "down", "j":
+				if s.CompatCursor < 3 {
+					s.CompatCursor++
+				}
+			case "i":
+				s.IgnoreCompat = !s.IgnoreCompat
+				s.RunCompatAnalysis()
+			case "r":
+				s.RunCompatAnalysis()
+			case "enter", " ":
+				switch s.CompatCursor {
+				case 0:
+					s.CompatEdit = true
+					s.CompatBuf = s.CompatBundleDir
+				case 1:
+					s.CompatEdit = true
+					s.CompatBuf = s.CompatHWManifest
+				case 2:
+					s.IgnoreCompat = !s.IgnoreCompat
+					s.RunCompatAnalysis()
+				case 3:
+					s.RunCompatAnalysis()
+				}
+			}
+			return true, nil
+		},
+		Render: func(w, h int, th workbench.Theme, ascii bool) string {
+			mw := minInt(82, maxInt(50, w-6))
+			mh := minInt(26, maxInt(16, h-4))
+			innerW := mw - 4
+			row := func(idx int, label, val string) string {
+				ptr := "  "
+				if s.CompatCursor == idx {
+					ptr = "▸ "
+				}
+				if s.CompatCursor == idx && s.CompatEdit {
+					val = s.CompatBuf + "█"
+				}
+				txt := ptr + workbench.PadRight(label, 22) + " : " + val
+				if s.CompatCursor == idx {
+					return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW))
+				}
+				return workbench.Truncate(txt, innerW)
+			}
+			ign := s.Loc.T("label.off")
+			if s.IgnoreCompat {
+				ign = fg(th.Amber, true).Render(s.Loc.T("label.on"))
+			}
+			divCh := "─"
+			if ascii {
+				divCh = "-"
+			}
+			lines := []string{
+				row(0, s.Loc.T("label.bundle_dir"), valueOrDash(s.CompatBundleDir)),
+				row(1, s.Loc.T("label.hw_manifest"), valueOrDash(s.CompatHWManifest)),
+				row(2, s.Loc.T("label.ignore_compat"), ign),
+				row(3, workbench.Mnemonic(s.Loc.T("btn.run_compat"), 'r', th, s.CompatCursor == 3), "⏎"),
+				fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+			}
+			if s.CompatReport == nil || len(s.CompatReport.Items) == 0 {
+				lines = append(lines, fg(th.Muted, false).Render(s.Loc.T("compat.sys_pending")))
+			} else {
+				for _, it := range s.CompatReport.Items {
+					var badge string
+					switch it.Status {
+					case compat.StatusPending:
+						badge = fg(th.Dim, false).Render("[PEND]")
+					case compat.StatusFail:
+						badge = fg(th.Red, true).Render("[FAIL]")
+					case compat.StatusWarn:
+						badge = fg(th.Amber, true).Render("[WARN]")
+					default:
+						badge = fg(th.Green, true).Render("[PASS]")
+					}
+					if it.Overridden {
+						badge = fg(th.Amber, true).Render("[WARN*]")
+					}
+					lines = append(lines, workbench.Truncate(fmt.Sprintf(" %s %s  %s → %s", badge, s.Loc.T(it.TitleKey), it.Actual, it.Expected), innerW))
+					if it.SuggestionKey != "" && it.Status != compat.StatusPass {
+						lines = append(lines, fg(th.Muted, false).Render(workbench.Truncate("        → "+s.Loc.T(it.SuggestionKey), innerW)))
+					}
+				}
+			}
+			box := workbench.TitledBox(s.Loc.T("compat.title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
+			return workbench.CenterOverlay(box, w, h)
+		},
+	}
+}
+
+func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.CustomModal {
+	return workbench.CustomModal{
+		ID: "about",
+		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
+			if msg.String() == "esc" || msg.String() == "enter" || msg.String() == "q" || msg.String() == " " {
+				host.CloseModal()
+			}
+			return true, nil
+		},
+		Render: func(w, h int, th workbench.Theme, ascii bool) string {
+			mw := minInt(64, maxInt(42, w-8))
+			innerW := mw - 4
+			coreVer, coreSchema, bundleSchema, isaName := "-", "-", "-", fmt.Sprintf("ANF-ISA-v%d.%d", compat.ISAMajor, compat.ISAMinorMin)
+			if s.Schema != nil {
+				if s.Schema.CoreVersion != "" {
+					coreVer = "v" + s.Schema.CoreVersion
+				}
+				coreSchema = fmt.Sprintf("v%d", s.Schema.SchemaVersion)
+				if s.Schema.BundleSchemaVersion > 0 {
+					bundleSchema = fmt.Sprintf("v%d", s.Schema.BundleSchemaVersion)
+				}
+				if s.Schema.ISA != "" {
+					isaName = s.Schema.ISA
+				}
+			}
+			coreBin := "-"
+			if s.Client != nil && s.Client.CoreBin != "" {
+				coreBin = s.Client.CoreBin
+			}
+			lines := []string{
+				fg(th.Accent, true).Render("NPU4FPGA — ANF Compiler Workbench"),
+				fg(th.Muted, false).Render(s.Loc.T("app.subtitle")),
+				"",
+				fmt.Sprintf("  Frontend : v%s (git=%s)", compat.FrontendVersion, compat.GitCommit),
+				fmt.Sprintf("  Core     : %s (%s)", coreVer, workbench.Truncate(coreBin, maxInt(12, innerW-18))),
+				fmt.Sprintf("  Schema   : Core %s / Bundle %s", coreSchema, bundleSchema),
+				fmt.Sprintf("  HW ABI   : v%s .. v%s", compat.HWAbiMin, compat.HWAbiMax),
+				fmt.Sprintf("  ISA      : %s", isaName),
+				fmt.Sprintf("  Runtime  : %s/%s (%s)", runtime.GOOS, runtime.GOARCH, runtime.Version()),
+				"  License  : Apache-2.0 · THIRD_PARTY_NOTICES",
+				"",
+				fg(th.Dim, false).Render("Esc / Enter"),
+			}
+			box := workbench.TitledBox(s.Loc.T("menu.item.about"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
+			return workbench.CenterOverlay(box, w, h)
+		},
+	}
+}
+
+func waitNextEvent(ch <-chan coreclient.CoreEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return compileEventMsg{ev: ev}
+	}
+}
+
+func fg(col lipgloss.Color, bold bool) lipgloss.Style {
+	st := lipgloss.NewStyle().Foreground(col)
+	if bold {
+		st = st.Bold(true)
+	}
+	return st
+}
+
+func isPrintableInputRune(r rune) bool {
+	if r < 0x20 || r == 0x7f {
+		return false
+	}
+	if r == '\ufeff' || r == '\u200e' || r == '\u200f' ||
+		(r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+		return false
+	}
+	return true
+}
+
+func asMap(v any) map[string]any {
+	if mp, ok := v.(map[string]any); ok {
+		return mp
+	}
+	return nil
+}
+
+func asNum(v any) float64 {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	if i, ok := v.(int); ok {
+		return float64(i)
+	}
+	if i64, ok := v.(int64); ok {
+		return float64(i64)
+	}
+	return 0
+}
+
+func asStr(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
+func extractIssues(v any) []map[string]any {
+	if arr, ok := v.([]map[string]any); ok {
+		return arr
+	}
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		if mp, ok := item.(map[string]any); ok {
+			out = append(out, mp)
+		}
+	}
+	return out
+}
+
+func valueOrDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func cycleString(cur string, choices []string) string {
+	for i, c := range choices {
+		if c == cur {
+			return choices[(i+1)%len(choices)]
+		}
+	}
+	return choices[0]
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

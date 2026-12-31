@@ -1,116 +1,203 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
-func (m *Model) startVerify() tea.Cmd {
-	if m.outDir == "" {
-		m.lastErr = m.loc.T("error.missing_out")
-		return nil
-	}
-	if m.client == nil {
-		m.lastErr = m.loc.T("error.core_not_found")
-		return nil
-	}
-	m.beginTask(PageVerify, "status.verifying")
-	c := m.client
-	bundle := m.outDir
-	runCmd := func() tea.Msg {
-		res, err := c.VerifyBundle(context.Background(), bundle)
-		return verifyDoneMsg{bundleDir: bundle, res: res, err: err}
-	}
-	return tea.Batch(runCmd, tickCmd())
+// VerifyPlugin executes built-in VM verification and displays per-output mismatch checks.
+type VerifyPlugin struct {
+	s      *CompilerSession
+	host   workbench.WorkbenchHost
+	tree   *workbench.SplitNode
+	vis    map[string]bool
+	status workbench.StepStatus
+	cursor int
 }
 
-func (m *Model) handleVerifyKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+func newVerifyPlugin(s *CompilerSession) *VerifyPlugin {
+	return &VerifyPlugin{
+		s: s,
+		tree: workbench.VFixed("ver_root", 3,
+			workbench.Leaf("verify_summary"),
+			workbench.Leaf("verify_outputs"),
+		),
+		vis: map[string]bool{
+			"verify_summary": true,
+			"verify_outputs": true,
+		},
+	}
+}
+
+func (p *VerifyPlugin) ID() string                            { return "verify" }
+func (p *VerifyPlugin) Title(loc workbench.Translator) string { return loc.T("nav.verify") }
+func (p *VerifyPlugin) Status() workbench.StepStatus          { return p.status }
+func (p *VerifyPlugin) Init(host workbench.WorkbenchHost) {
+	p.host = host
+	host.Bus().Subscribe("bundle.verified", func(v any) {
+		if mp, ok := v.(map[string]any); ok {
+			p.s.VerifyRes = mp
+			if okB, _ := mp["passed"].(bool); okB {
+				p.status = workbench.StatusPass
+			} else {
+				p.status = workbench.StatusFail
+			}
+		}
+	})
+}
+func (p *VerifyPlugin) Layout() (*workbench.SplitNode, map[string]bool) {
+	return p.tree, p.vis
+}
+func (p *VerifyPlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
+func (p *VerifyPlugin) HasBlockingInput() bool                  { return false }
+func (p *VerifyPlugin) RenderModal(_, _ int) string             { return "" }
+
+func (p *VerifyPlugin) Actions() []workbench.ActionSpec {
+	return []workbench.ActionSpec{
+		{ID: "verify.bundle", Scope: "page:verify", Key: "b", MenuRune: 'b', LabelKey: "action.bundle", DescKey: "desc.open_bundle", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickBundle(); return nil }},
+		{ID: "verify.run", Scope: "page:verify", Key: "r", MenuRune: 'r', LabelKey: "action.run", DescKey: "desc.verify_run", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.StartVerify() }},
+	}
+}
+
+func (p *VerifyPlugin) pickBundle() {
+	p.host.OpenPicker(p.host.Loc().T("picker.open_bundle"), p.s.OutDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+		p.s.SetOutDir(sel)
+		return p.StartVerify()
+	})
+}
+
+// StartVerify runs `anf-cc verify` with cancellation support.
+func (p *VerifyPlugin) StartVerify() tea.Cmd {
+	if p.s.OutDir == "" {
+		p.host.SetError(p.host.Loc().T("error.missing_out"))
+		return nil
+	}
+	if p.s.Client == nil {
+		p.host.SetError(p.host.Loc().T("error.core_not_found"))
+		return nil
+	}
+	ctx := p.host.BeginTask("verify", "status.verifying")
+	p.status = workbench.StatusRunning
+	c := p.s.Client
+	bundle := p.s.OutDir
+	return func() tea.Msg {
+		res, err := c.VerifyBundle(ctx, bundle)
+		return verifyDoneMsg{bundleDir: bundle, res: res, err: err}
+	}
+}
+
+func (p *VerifyPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
+	m, ok := msg.(verifyDoneMsg)
+	if !ok {
+		return nil
+	}
+	if m.res != nil {
+		p.s.VerifyRes = m.res
+	}
+	if m.err != nil {
+		p.status = workbench.StatusFail
+		p.host.SetError(m.err.Error())
+		p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
+		p.host.FinishTask("verify", m.err, false)
+		return nil
+	}
+	passed, _ := m.res["passed"].(bool)
+	if passed {
+		p.status = workbench.StatusPass
+		p.host.SetStatus("status.verify_pass")
+		p.host.FinishTask("verify", nil, false)
+	} else {
+		p.status = workbench.StatusFail
+		p.host.SetStatus("status.verify_fail")
+		p.host.FinishTask("verify", nil, true)
+	}
+	return nil
+}
+
+func (p *VerifyPlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 	switch msg.String() {
 	case "b":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_bundle"), "bundle", m.outDir, widgets.PickerDir, nil)
+		p.pickBundle()
 		return true, nil
 	case "r":
-		if !m.busy {
-			return true, m.startVerify()
-		}
-		return true, nil
+		return true, p.StartVerify()
 	case "up", "k":
-		if m.verifyCursor > 0 {
-			m.verifyCursor--
+		if p.cursor > 0 {
+			p.cursor--
 		}
 		return true, nil
 	case "down", "j":
-		m.verifyCursor++
+		p.cursor++
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m Model) renderVerifyPage(w, h int) string {
-	th := m.theme()
-	actions := strings.Join([]string{
-		widgets.Mnemonic(m.loc.T("action.bundle"), 'b', th, false),
-		widgets.Mnemonic(m.loc.T("action.run"), 'r', th, false),
-	}, "  ")
+func (p *VerifyPlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
+	if ev.PaneID == "verify_outputs" && ev.Msg.Action == tea.MouseActionPress && ev.Msg.Button == tea.MouseButtonLeft {
+		idx := ev.LocalY - 3
+		if idx >= 0 {
+			p.cursor = idx
+		}
+	}
+	return nil
+}
 
-	if m.verifyRes == nil {
-		msg := strings.Join([]string{
-			"",
-			m.st(th.Muted, false).Render(m.loc.T("verify.empty_hint")),
-			fmt.Sprintf("  Bundle: %s", valueOrDash(m.outDir)),
-		}, "\n")
-		return widgets.TitledBox(m.loc.T("nav.verify"), actions, msg, w, h, false, th, m.asciiMode)
+func (p *VerifyPlugin) RenderPane(paneID string, w, h int, focused bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+	innerW := maxInt(10, w-4)
+	actions := workbench.Mnemonic(loc.T("action.bundle"), 'b', th, false) + " " + workbench.Mnemonic(loc.T("action.run"), 'r', th, false)
+
+	if p.s.VerifyRes == nil {
+		if paneID == "verify_summary" {
+			return workbench.TitledBox(loc.T("nav.verify"), actions, fg(th.Muted, false).Render(loc.T("verify.empty_hint")), w, h, focused, th, ascii)
+		}
+		return workbench.TitledBox(loc.T("verify.outputs"), "", fg(th.Dim, false).Render("Bundle: "+valueOrDash(p.s.OutDir)), w, h, focused, th, ascii)
 	}
 
-	passed, _ := m.verifyRes["passed"].(bool)
-	ins := asNum(m.verifyRes["num_instructions"])
-	bytesChecked := asNum(m.verifyRes["physical_bytes_checked"])
-	mismatches := asNum(m.verifyRes["total_mismatches"])
+	passed, _ := p.s.VerifyRes["passed"].(bool)
+	ins := asNum(p.s.VerifyRes["num_instructions"])
+	bc := asNum(p.s.VerifyRes["physical_bytes_checked"])
+	bad := asNum(p.s.VerifyRes["total_mismatches"])
 
-	badge := m.st(th.Green, true).Render("✓ PASS (0 mismatches)")
-	if !passed {
-		badge = m.st(th.Red, true).Render(fmt.Sprintf("✗ FAIL (%.0f mismatches)", mismatches))
+	if paneID == "verify_summary" {
+		badge := fg(th.Green, true).Render("✓ PASS (0 mismatches)")
+		if !passed {
+			badge = fg(th.Red, true).Render(fmt.Sprintf("✗ FAIL (%.0f mismatches)", bad))
+		}
+		summary := fmt.Sprintf("%s │ Instr %.0f │ Bytes %.0f │ %s", badge, ins, bc, p.s.ShortBase(p.s.OutDir))
+		return workbench.TitledBox(loc.T("nav.verify"), actions, workbench.SliceColumns(summary, 0, innerW), w, h, focused || !passed, th, ascii)
 	}
-	summary := fmt.Sprintf("%s  │  Instructions: %.0f  │  Physical Bytes: %.0f  │  Bundle: %s",
-		badge, ins, bytesChecked, m.shortBase(m.outDir))
-	topBox := widgets.TitledBox(m.loc.T("nav.verify"), actions, widgets.SliceColumns(summary, 0, w-4), w, 3, !passed, th, m.asciiMode)
 
-	bodyH := maxInt(6, h-3)
-	innerW := w - 4
 	divCh := "─"
-	if m.asciiMode {
+	if ascii {
 		divCh = "-"
 	}
-	var lines []string
-	hdr := fmt.Sprintf("  %-36s %16s %14s %s", "Output Tensor", "Bytes Checked", "Mismatches", "Status")
-	lines = append(lines, m.st(th.Muted, false).Render(widgets.Truncate(hdr, innerW)))
-	lines = append(lines, m.st(th.Dim, false).Render(strings.Repeat(divCh, innerW)))
-
-	rawOuts, _ := m.verifyRes["outputs"].([]any)
+	lines := []string{
+		fg(th.Muted, false).Render(workbench.Truncate(fmt.Sprintf("  %-36s %16s %14s %s", loc.T("verify.col.tensor"), loc.T("verify.col.bytes"), loc.T("verify.col.mismatch"), loc.T("verify.col.status")), innerW)),
+		fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)),
+	}
+	rawOuts, _ := p.s.VerifyRes["outputs"].([]any)
 	for i, item := range rawOuts {
 		mp := asMap(item)
 		name := asStr(mp["name"])
-		bc := asNum(mp["bytes_checked"])
-		bad := asNum(mp["mismatches"])
-		st := m.st(th.Green, true).Render("PASS")
-		if bad > 0 {
-			st = m.st(th.Red, true).Render("FAIL")
+		b := asNum(mp["bytes_checked"])
+		m := asNum(mp["mismatches"])
+		st := fg(th.Green, true).Render("PASS")
+		if m > 0 {
+			st = fg(th.Red, true).Render("FAIL")
 		}
 		ptr := "  "
-		if i == m.verifyCursor {
+		if i == p.cursor {
 			ptr = "▸ "
 		}
-		row := fmt.Sprintf("%s%-36s %16.0f %14.0f %s", ptr, widgets.Truncate(name, 36), bc, bad, st)
-		lines = append(lines, row)
+		lines = append(lines, fmt.Sprintf("%s%-36s %16.0f %14.0f %s", ptr, workbench.Truncate(name, 36), b, m, st))
 	}
-	if len(rawOuts) == 0 {
-		lines = append(lines, m.st(th.Dim, false).Render("  No per-output breakdown returned."))
-	}
-	return topBox + "\n" + widgets.TitledBox(m.loc.T("verify.outputs"), fmt.Sprintf("%d tensors", len(rawOuts)), strings.Join(lines, "\n"), w, bodyH, false, th, m.asciiMode)
+	return workbench.TitledBox(loc.T("verify.outputs"), fmt.Sprintf("%d", len(rawOuts)), strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }

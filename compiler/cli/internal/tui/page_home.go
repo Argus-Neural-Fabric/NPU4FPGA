@@ -9,119 +9,157 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/compat"
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
-func (m *Model) handleHomeKey(msg tea.KeyMsg) (bool, tea.Cmd) {
+// HomePlugin renders the landing page with the centered ASCII banner (the only page displaying it).
+type HomePlugin struct {
+	s      *CompilerSession
+	host   workbench.WorkbenchHost
+	tree   *workbench.SplitNode
+	onOpen func(kind string) tea.Cmd
+}
+
+func newHomePlugin(s *CompilerSession, onOpen func(kind string) tea.Cmd) *HomePlugin {
+	return &HomePlugin{
+		s:      s,
+		tree:   workbench.Leaf("home_canvas"),
+		onOpen: onOpen,
+	}
+}
+
+func (p *HomePlugin) ID() string                               { return "home" }
+func (p *HomePlugin) Title(loc workbench.Translator) string    { return loc.T("nav.home") }
+func (p *HomePlugin) Status() workbench.StepStatus             { return workbench.StatusIdle }
+func (p *HomePlugin) Init(host workbench.WorkbenchHost)        { p.host = host }
+func (p *HomePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
+	return p.tree, map[string]bool{"home_canvas": true}
+}
+func (p *HomePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
+func (p *HomePlugin) HasBlockingInput() bool                  { return false }
+func (p *HomePlugin) HandleMsg(_ tea.Msg) tea.Cmd             { return nil }
+func (p *HomePlugin) RenderModal(_, _ int) string             { return "" }
+
+func (p *HomePlugin) Actions() []workbench.ActionSpec {
+	return []workbench.ActionSpec{
+		{ID: "home.open_onnx", Scope: "page:home", Key: "o", MenuRune: 'o', LabelKey: "home.open_onnx", DescKey: "desc.open_onnx", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("onnx") }},
+		{ID: "home.open_bundle", Scope: "page:home", Key: "b", MenuRune: 'b', LabelKey: "home.open_bundle", DescKey: "desc.open_bundle", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("bundle") }},
+		{ID: "home.open_report", Scope: "page:home", Key: "q", MenuRune: 'q', LabelKey: "home.open_report", DescKey: "desc.open_report", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.onOpen("report") }},
+		{ID: "home.next_inspect", Scope: "page:home", Key: "n", MenuRune: 'n', LabelKey: "home.go_inspect", DescKey: "desc.next_step", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.host.Navigate("inspect"); return nil }},
+		{ID: "home.compat", Scope: "page:home", Key: "c", MenuRune: 'c', LabelKey: "home.check_compat", DescKey: "desc.compat", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.RunCompatAnalysis(); p.host.OpenCustomModal("compat"); return nil }},
+	}
+}
+
+func (p *HomePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 	switch msg.String() {
 	case "o":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_onnx"), "onnx", m.onnxPath, widgets.PickerFile, []string{".onnx"})
-		return true, nil
+		return true, p.onOpen("onnx")
 	case "b":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_bundle"), "bundle", m.outDir, widgets.PickerDir, nil)
-		return true, nil
+		return true, p.onOpen("bundle")
 	case "q":
-		m.globalModal = ModalPathPicker
-		m.picker.Open(m.loc.T("picker.open_report"), "quant_report", m.quant.outDir, widgets.PickerFile, []string{".json"})
-		return true, nil
-	case "r":
-		if m.onnxPath != "" {
-			m.activePage = PageInspect
-			if m.modelInfo == nil && m.client != nil {
-				return true, m.startInspect()
-			}
-			return true, nil
-		}
-		if len(m.recentPaths) > 0 {
-			m.setONNXPath(m.recentPaths[0])
-			m.activePage = PageInspect
-			if m.client != nil {
-				return true, m.startInspect()
-			}
-		}
+		return true, p.onOpen("report")
+	case "n", "enter":
+		p.host.Navigate("inspect")
 		return true, nil
 	case "c":
-		m.runCompatAnalysis()
-		m.modalCursor = 0
-		m.modalEdit = false
-		m.globalModal = ModalCompat
-		return true, nil
-	case "n", "enter":
-		m.activePage = PageInspect
+		p.s.RunCompatAnalysis()
+		p.host.OpenCustomModal("compat")
 		return true, nil
 	}
 	return false, nil
 }
 
-func (m Model) renderHomePage(w, h int) string {
-	th := m.theme()
+func (p *HomePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
+	if ev.Msg.Action != tea.MouseActionPress || ev.Msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+	compact := ev.W < 62 || ev.H < 20
+	bannerH := len(strings.Split(renderCenteredBanner(ev.W, compact, p.host.Theme()), "\n")) + 1
+	topPad := 0
+	if ev.H > bannerH+10 {
+		topPad = minInt(3, (ev.H-bannerH-9)/3)
+	}
+	cardsTop := topPad + bannerH + 1
+	row := ev.LocalY - cardsTop - 1 // inside top border of card
+	if row < 0 {
+		return nil
+	}
+	if ev.W >= 84 && ev.LocalX >= (ev.W-1)/2 {
+		// Right card: compat trigger near bottom
+		if row >= 9 && row <= 11 {
+			p.s.RunCompatAnalysis()
+			p.host.OpenCustomModal("compat")
+		}
+		return nil
+	}
+	// Left card Quick Start rows
+	switch row {
+	case 0:
+		return p.onOpen("onnx")
+	case 1:
+		return p.onOpen("bundle")
+	case 2:
+		return p.onOpen("report")
+	case 3:
+		p.host.Navigate("inspect")
+	}
+	return nil
+}
+
+func (p *HomePlugin) RenderPane(_ string, w, h int, _ bool) string {
+	th := p.host.Theme()
+	loc := p.host.Loc()
+	ascii := p.host.ASCIIMode()
+
 	compact := w < 62 || h < 20
 	banner := renderCenteredBanner(w, compact, th)
-
 	tgt := "-"
-	if t := m.currentTarget(); t != nil {
+	if t := p.s.CurrentTarget(); t != nil {
 		tgt = t.ID
 	}
-	subtitle := fmt.Sprintf("NPU4FPGA Compiler  ·  v%s  ·  %s/%s  ·  Target: %s",
-		compat.FrontendVersion, runtime.GOOS, runtime.GOARCH, tgt)
+	subtitle := fmt.Sprintf("NPU4FPGA Compiler  ·  v%s  ·  %s/%s  ·  %s: %s",
+		compat.FrontendVersion, runtime.GOOS, runtime.GOARCH, loc.T("label.hero_target"), tgt)
 	subPad := maxInt(0, (w-lipgloss.Width(subtitle))/2)
-	subLine := strings.Repeat(" ", subPad) + m.st(th.Muted, false).Render(subtitle)
-
-	bannerBlock := banner + "\n" + subLine
+	bannerBlock := banner + "\n" + strings.Repeat(" ", subPad) + fg(th.Muted, false).Render(subtitle)
 	bannerH := len(strings.Split(bannerBlock, "\n"))
 
-	cardsAvailH := h - bannerH - 2
-	if cardsAvailH < 7 {
-		cardsAvailH = 7
-	}
-
-	// Vertical centering padding above banner when tall terminal
 	topPad := 0
-	if h > bannerH+cardsAvailH+3 {
-		topPad = (h - bannerH - cardsAvailH - 2) / 3
-		if topPad > 3 {
-			topPad = 3
-		}
+	if h > bannerH+10 {
+		topPad = minInt(3, (h-bannerH-9)/3)
 	}
-	cardsH := h - bannerH - topPad - 2
-	if cardsH < 7 {
-		cardsH = 7
-	}
+	cardsH := maxInt(7, h-bannerH-topPad-2)
 
-	// Build card contents
 	quickLines := []string{
-		" " + widgets.Mnemonic(m.loc.T("home.open_onnx"), 'o', th, false),
-		" " + widgets.Mnemonic(m.loc.T("home.open_bundle"), 'b', th, false),
-		" " + widgets.Mnemonic(m.loc.T("home.open_report"), 'q', th, false),
-		" " + widgets.Mnemonic(m.loc.T("home.go_inspect"), 'n', th, false),
+		" " + workbench.Mnemonic(loc.T("home.open_onnx"), 'o', th, false),
+		" " + workbench.Mnemonic(loc.T("home.open_bundle"), 'b', th, false),
+		" " + workbench.Mnemonic(loc.T("home.open_report"), 'q', th, false),
+		" " + workbench.Mnemonic(loc.T("home.go_inspect"), 'n', th, false),
 		"",
-		m.st(th.Dim, false).Render(" " + m.loc.T("home.workspace")),
-		"  ONNX    : " + m.st(th.Text, false).Render(m.shortBase(m.onnxPath)),
-		"  Profile : " + m.st(th.Text, false).Render(m.shortBase(asStr(m.params["quant_profile"]))),
-		"  Bundle  : " + m.st(th.Text, false).Render(valueOrDash(m.outDir)),
+		fg(th.Dim, false).Render(" " + loc.T("home.workspace")),
+		"  ONNX    : " + fg(th.Text, false).Render(p.s.ShortBase(p.s.ONNXPath)),
+		"  Profile : " + fg(th.Text, false).Render(p.s.ShortBase(asStr(p.s.Params["quant_profile"]))),
+		"  Bundle  : " + fg(th.Text, false).Render(valueOrDash(p.s.OutDir)),
 	}
-	if len(m.recentPaths) > 0 {
-		quickLines = append(quickLines, "", " "+widgets.Mnemonic(m.loc.T("home.recent"), 'r', th, false)+": "+m.st(th.Muted, false).Render(m.shortBase(m.recentPaths[0])))
+	if len(p.s.RecentPaths) > 0 {
+		quickLines = append(quickLines, "", "  "+loc.T("home.recent")+": "+fg(th.Muted, false).Render(p.s.ShortBase(p.s.RecentPaths[0])))
 	}
 
 	coreVer, schemaStr := "-", "-"
-	if m.schema != nil {
-		if m.schema.CoreVersion != "" {
-			coreVer = "v" + m.schema.CoreVersion
+	if p.s.Schema != nil {
+		if p.s.Schema.CoreVersion != "" {
+			coreVer = "v" + p.s.Schema.CoreVersion
 		}
-		schemaStr = fmt.Sprintf("core v%d / bundle v%d", m.schema.SchemaVersion, maxInt(1, m.schema.BundleSchemaVersion))
+		schemaStr = fmt.Sprintf("core v%d / bundle v%d", p.s.Schema.SchemaVersion, maxInt(1, p.s.Schema.BundleSchemaVersion))
 	}
-	compatBadge := m.st(th.Muted, false).Render("○ " + m.loc.T("compat.sys_pending"))
-	if m.compatReport != nil {
-		switch m.compatReport.Overall {
+	compatBadge := fg(th.Muted, false).Render("○ " + loc.T("compat.sys_pending"))
+	if p.s.CompatReport != nil {
+		switch p.s.CompatReport.Overall {
 		case compat.StatusPass:
-			compatBadge = m.st(th.Green, true).Render("✓ " + m.loc.T("compat.sys_ok"))
+			compatBadge = fg(th.Green, true).Render("✓ " + loc.T("compat.sys_ok"))
 		case compat.StatusWarn:
-			compatBadge = m.st(th.Amber, true).Render("! " + m.loc.T("compat.sys_warn"))
+			compatBadge = fg(th.Amber, true).Render("! " + loc.T("compat.sys_warn"))
 		case compat.StatusFail:
-			compatBadge = m.st(th.Red, true).Render("✗ " + m.loc.T("compat.sys_fail"))
+			compatBadge = fg(th.Red, true).Render("✗ " + loc.T("compat.sys_fail"))
 		}
 	}
 	envLines := []string{
@@ -131,30 +169,30 @@ func (m Model) renderHomePage(w, h int) string {
 		fmt.Sprintf("  HW ABI    : v%s .. v%s", compat.HWAbiMin, compat.HWAbiMax),
 		fmt.Sprintf("  Compat    : %s", compatBadge),
 		"",
-		fmt.Sprintf("  Theme     : %s", m.theme().Name),
-		fmt.Sprintf("  Language  : %s", m.loc.T("app.lang_name")),
-		fmt.Sprintf("  Render    : %s · Mouse:%v", func() string {
-			if m.asciiMode {
+		fmt.Sprintf("  Theme     : %s", th.Name),
+		fmt.Sprintf("  Language  : %s", loc.T("app.lang_name")),
+		fmt.Sprintf("  Render    : %s", func() string {
+			if ascii {
 				return "ASCII"
 			}
 			return "Unicode"
-		}(), m.mouseEnabled),
+		}()),
 		"",
-		" " + widgets.Mnemonic(m.loc.T("home.check_compat"), 'c', th, false),
+		" " + workbench.Mnemonic(loc.T("home.check_compat"), 'c', th, false),
 	}
 
 	var body string
 	if w >= 84 {
 		leftW := (w - 1) / 2
 		rightW := w - leftW - 1
-		c1 := widgets.TitledBox(m.loc.T("home.quick_start"), "1–6", strings.Join(quickLines, "\n"), leftW, cardsH, false, th, m.asciiMode)
-		c2 := widgets.TitledBox(m.loc.T("home.env_compat"), "V/T", strings.Join(envLines, "\n"), rightW, cardsH, false, th, m.asciiMode)
+		c1 := workbench.TitledBox(loc.T("home.quick_start"), "1–6", strings.Join(quickLines, "\n"), leftW, cardsH, false, th, ascii)
+		c2 := workbench.TitledBox(loc.T("home.env_compat"), "S/T/?", strings.Join(envLines, "\n"), rightW, cardsH, false, th, ascii)
 		body = lipgloss.JoinHorizontal(lipgloss.Top, c1, " ", c2)
 	} else {
 		topH := cardsH / 2
 		botH := cardsH - topH
-		c1 := widgets.TitledBox(m.loc.T("home.quick_start"), "1–6", strings.Join(quickLines, "\n"), w, topH, false, th, m.asciiMode)
-		c2 := widgets.TitledBox(m.loc.T("home.env_compat"), "V/T", strings.Join(envLines, "\n"), w, botH, false, th, m.asciiMode)
+		c1 := workbench.TitledBox(loc.T("home.quick_start"), "1–6", strings.Join(quickLines, "\n"), w, topH, false, th, ascii)
+		c2 := workbench.TitledBox(loc.T("home.env_compat"), "S/T/?", strings.Join(envLines, "\n"), w, botH, false, th, ascii)
 		body = c1 + "\n" + c2
 	}
 

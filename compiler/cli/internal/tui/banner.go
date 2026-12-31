@@ -5,7 +5,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/tui/widgets"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
 var bannerANFLines = []string{
@@ -25,7 +25,7 @@ var bannerCompilerLines = []string{
 	`                    /_/                     `,
 }
 
-func renderCenteredBanner(width int, compact bool, th widgets.Theme) string {
+func renderCenteredBanner(width int, compact bool, th workbench.Theme) string {
 	anfSty := lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
 	compSty := lipgloss.NewStyle().Foreground(th.Secondary)
 
@@ -34,9 +34,8 @@ func renderCenteredBanner(width int, compact bool, th widgets.Theme) string {
 		lines = append(lines, anfSty.Render("ANF"))
 		lines = append(lines, compSty.Render("NPU4FPGA Compiler"))
 	} else if width >= 92 {
-		// Side-by-side crisp emblem when plenty of horizontal space
-		for i := 0; i < len(bannerANFLines); i++ {
-			lines = append(lines, anfSty.Render(bannerANFLines[i]))
+		for _, l := range bannerANFLines {
+			lines = append(lines, anfSty.Render(l))
 		}
 		for _, l := range bannerCompilerLines {
 			lines = append(lines, compSty.Render(l))
@@ -49,8 +48,7 @@ func renderCenteredBanner(width int, compact bool, th widgets.Theme) string {
 
 	out := make([]string, len(lines))
 	for i, l := range lines {
-		w := lipgloss.Width(l)
-		pad := (width - w) / 2
+		pad := (width - lipgloss.Width(l)) / 2
 		if pad < 0 {
 			pad = 0
 		}
