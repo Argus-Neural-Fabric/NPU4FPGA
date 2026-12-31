@@ -123,3 +123,18 @@ func TestBuildCompileArgsWithSchemaValidation(t *testing.T) {
 		t.Fatalf("expected --ignore-compat and future_opt=yes in args: %s", joined)
 	}
 }
+
+func TestBuildQuantizeArgsCacheFlags(t *testing.T) {
+	req := QuantizeRequest{
+		ONNXPath: "m.onnx",
+		OutDir:   "qout",
+		Method:   "percentile",
+		CacheDir: `D:\cache\.anf_quant_cache`,
+		NoCache:  true,
+	}
+	got := BuildQuantizeArgs(req)
+	joined := strings.Join(got, " ")
+	if !strings.Contains(joined, `--cache-dir D:\cache\.anf_quant_cache`) || !strings.Contains(joined, "--no-cache") {
+		t.Fatalf("expected cache flags in quantize args, got: %s", joined)
+	}
+}

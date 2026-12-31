@@ -90,6 +90,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-quant-profile":         true,
 		"--dump-outputs":         true,
 		"-dump-outputs":          true,
+		"--cache-dir":            true,
+		"-cache-dir":             true,
 		"--compare":              true,
 		"-compare":               true,
 		"--html":                 true,
@@ -204,6 +206,8 @@ func main() {
 	enableCLE := fs.Bool("cle", false, "Enable cross-layer equalization (CLE)")
 	sensitivityScan := fs.Bool("sensitivity", false, "Run per-layer isolation sensitivity scan")
 	dumpOutputs := fs.String("dump-outputs", "", "Export dequantized & FP32 reference outputs (.npz)")
+	cacheDir := fs.String("cache-dir", "", "Persistent incremental quantization cache directory")
+	noCache := fs.Bool("no-cache", false, "Bypass incremental cache reads and force full recompute")
 	htmlReportPath := fs.String("html", "", "Explicit output path for offline HTML report (default <out>/quant_report.html)")
 	noHTML := fs.Bool("no-html", false, "Skip generating offline HTML report")
 	asciiTUI := fs.Bool("ascii", false, "Use pure ASCII fallback for TUI borders and charts")
@@ -441,6 +445,13 @@ func main() {
 		}
 		defer cleanupCalib()
 
+		effCacheDir := *cacheDir
+		if effCacheDir == "" {
+			if absOut, aerr := filepath.Abs(*outDir); aerr == nil {
+				effCacheDir = filepath.Join(filepath.Dir(absOut), ".anf_quant_cache")
+			}
+		}
+
 		qreq := coreclient.QuantizeRequest{
 			ONNXPath:        *onnxPath,
 			OutDir:          *outDir,
@@ -456,6 +467,8 @@ func main() {
 			CLE:             *enableCLE,
 			Sensitivity:     *sensitivityScan,
 			DumpOutputsPath: *dumpOutputs,
+			CacheDir:        effCacheDir,
+			NoCache:         *noCache,
 			LayerOverrides:  []string(layerOverrides),
 		}
 		res, err := client.QuantizeStream(ctx, qreq, func(ev coreclient.CoreEvent) {
@@ -504,6 +517,11 @@ func main() {
 				filepath.Join(*outDir, "quant_report.md"))
 			if htmlOutPath != "" && !*noHTML {
 				fmt.Printf("  html:    %s\n", htmlOutPath)
+			}
+			if rep.Summary.CacheStatus != "" && rep.Summary.CacheStatus != "disabled" {
+				fmt.Printf("  cache:   %s (fp32_hit=%v, reused=%d/%d layers, dir=%s)\n",
+					rep.Summary.CacheStatus, rep.Summary.CacheFP32Hit,
+					rep.Summary.CacheReusedLayers, rep.Summary.TotalLayers, effCacheDir)
 			}
 			if diffRep != nil {
 				fmt.Printf("\nDiff vs %s: dOutputSQNR=%+.2f dB, dMeanSQNR=%+.2f dB, dMinSQNR=%+.2f dB, dHighRisk=%+d\n",

@@ -128,6 +128,8 @@ type QuantizeRequest struct {
 	Sensitivity     bool     `json:"sensitivity,omitempty"`
 	SensitivityTopK int      `json:"sensitivity_top_k,omitempty"`
 	DumpOutputsPath string   `json:"dump_outputs_path,omitempty"`
+	CacheDir        string   `json:"cache_dir,omitempty"`
+	NoCache         bool     `json:"no_cache,omitempty"`
 	LayerOverrides  []string `json:"layer_overrides,omitempty"`
 }
 
@@ -446,6 +448,12 @@ func BuildQuantizeArgs(req QuantizeRequest) []string {
 	}
 	if req.DumpOutputsPath != "" {
 		args = append(args, "--dump-outputs", SanitizeInputPath(req.DumpOutputsPath))
+	}
+	if req.CacheDir != "" {
+		args = append(args, "--cache-dir", SanitizeInputPath(req.CacheDir))
+	}
+	if req.NoCache {
+		args = append(args, "--no-cache")
 	}
 	for _, ov := range req.LayerOverrides {
 		if strings.TrimSpace(ov) != "" {

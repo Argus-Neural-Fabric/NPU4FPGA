@@ -460,6 +460,9 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 	if w2 := len([]rune(bannerIconBraille[1])); w2 != 30 {
 		t.Fatalf("bannerIconBraille row 2 expected width 30 (aligned apex), got %d", w2)
 	}
+	if w9, w10, w11 := len([]rune(bannerIconBraille[8])), len([]rune(bannerIconBraille[9])), len([]rune(bannerIconBraille[10])); w9 != 37 || w10 != 38 || w11 != 39 {
+		t.Fatalf("bannerIconBraille rows 9-11 expected widths 37/38/39, got %d/%d/%d", w9, w10, w11)
+	}
 	if maxBrailleW != 47 {
 		t.Fatalf("bannerIconBraille expected max width 47 (aligned right leg), got %d", maxBrailleW)
 	}
@@ -514,5 +517,27 @@ func TestHomeBannerModesGlowingIconsAndTargetLabel(t *testing.T) {
 	vOff := workbench.StripANSI(m.View())
 	if strings.Contains(vOff, "/ ____/___") || !strings.Contains(vOff, "K26 SOM (kv260)") {
 		t.Fatalf("expected hidden banner mode keeping subtitle strip")
+	}
+
+	// Verify Quantize incremental cache toggle (row 9), full recompute action, and CACHE badge
+	m.WB.Navigate("quantize")
+	if !m.quantize.useCache {
+		t.Fatal("expected incremental cache enabled by default")
+	}
+	m.quantize.activateSetupRow(9)
+	if m.quantize.useCache {
+		t.Fatal("expected row 9 to toggle incremental cache off")
+	}
+	rep := sampleReport(24.0)
+	rep.Summary.CacheStatus = "partial_hit"
+	rep.Summary.CacheFP32Hit = true
+	rep.Summary.CacheReusedLayers = 8
+	rep.Summary.TotalLayers = 12
+	m.SetQuantReport(rep)
+	if !strings.Contains(workbench.StripANSI(m.View()), "CACHE 8/12") {
+		t.Fatalf("expected CACHE 8/12 badge in quantize summary strip")
+	}
+	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
+		t.Fatalf("ActionRegistry validation failed: %v", errs)
 	}
 }

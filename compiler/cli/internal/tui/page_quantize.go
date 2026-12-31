@@ -114,6 +114,7 @@ type QuantizePlugin struct {
 	biasCorrection bool
 	cle            bool
 	sensitivity    bool
+	useCache       bool
 	dumpOutputs    string
 
 	// Reports & overrides
@@ -167,6 +168,7 @@ func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
 		actMethod:    "minmax",
 		percentile:   99.99,
 		weightMethod: "per_channel_minmax",
+		useCache:     true,
 		overrides:    make(map[string]layerOverrideDraft),
 		presetLayout: qLayout4Pane,
 		showDetail:   true,
@@ -281,6 +283,7 @@ func (p *QuantizePlugin) setLayoutPreset(lp quantLayoutPreset) {
 func (p *QuantizePlugin) Actions() []workbench.ActionSpec {
 	return []workbench.ActionSpec{
 		{ID: "quant.run", Scope: "page:quantize", Key: "r", MenuRune: 'r', LabelKey: "action.run", DescKey: "desc.quant_run", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.StartQuantize() }},
+		{ID: "quant.run_full", Scope: "page:quantize", Key: "R", MenuRune: 'R', LabelKey: "action.run_full", DescKey: "desc.quant_run_full", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.StartQuantizeFull() }},
 		{ID: "quant.config", Scope: "page:quantize", Key: "o", MenuRune: 'o', LabelKey: "action.setup_view", DescKey: "desc.quant_setup", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.toggleConfigView(); return nil }},
 		{ID: "quant.sort", Scope: "page:quantize", Key: "s", MenuRune: 's', LabelKey: "action.sort", DescKey: "desc.quant_sort", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.sortMode = (p.sortMode + 1) % 4; p.cursor = 0; return nil }},
 		{ID: "quant.filter", Scope: "page:quantize", Key: "f", MenuRune: 'f', LabelKey: "action.filter", DescKey: "desc.quant_filter", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.filterMode = (p.filterMode + 1) % 5; p.cursor = 0; return nil }},
@@ -313,6 +316,7 @@ func (p *QuantizePlugin) ContextMenu() *workbench.ContextMenuSpec {
 			{Key: 'q', Label: loc.T("menu.item.pane_sqnr"), Checked: &ss, Run: func() tea.Cmd { p.showSQNR = !p.showSQNR; p.host.RefreshLayout(); return nil }},
 			{Key: 'h', Label: loc.T("menu.item.pane_hist"), Checked: &sh, Run: func() tea.Cmd { p.showHist = !p.showHist; p.host.RefreshLayout(); return nil }},
 			{Key: 'o', Label: loc.T("menu.item.reconfigure"), Run: func() tea.Cmd { p.toggleConfigView(); return nil }},
+			{Key: 'f', Label: loc.T("menu.item.force_full_quant"), Run: func() tea.Cmd { return p.StartQuantizeFull() }},
 			{Key: 'x', Label: loc.T("menu.item.clear_overrides"), Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
 		},
 	}
@@ -406,8 +410,17 @@ func (p *QuantizePlugin) bindToCompile() {
 	p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.bind_compile"), p.profPath))
 }
 
-// StartQuantize runs `anf-cc quantize` in a sibling staging directory and atomically swaps on success.
+// StartQuantize runs `anf-cc quantize` using the incremental cache setting.
 func (p *QuantizePlugin) StartQuantize() tea.Cmd {
+	return p.startQuantize(false)
+}
+
+// StartQuantizeFull bypasses incremental cache reads and forces full recomputation.
+func (p *QuantizePlugin) StartQuantizeFull() tea.Cmd {
+	return p.startQuantize(true)
+}
+
+func (p *QuantizePlugin) startQuantize(forceFull bool) tea.Cmd {
 	p.cfgEdit = false
 	p.cfgBuf = ""
 	if p.s.ONNXPath == "" {
@@ -430,6 +443,11 @@ func (p *QuantizePlugin) StartQuantize() tea.Cmd {
 	c := p.s.Client
 	onnxPath := p.s.ONNXPath
 	targetOut := p.outDir
+	cacheDir := ""
+	if absOut, aerr := filepath.Abs(targetOut); aerr == nil {
+		cacheDir = filepath.Join(filepath.Dir(absOut), ".anf_quant_cache")
+	}
+	noCache := forceFull || !p.useCache
 	pipe := p.s.EffectivePipeline()
 	if pipe == "" {
 		pipe = "auto"
@@ -513,6 +531,8 @@ func (p *QuantizePlugin) StartQuantize() tea.Cmd {
 			CLE:             cle,
 			Sensitivity:     sens,
 			DumpOutputsPath: dump,
+			CacheDir:        cacheDir,
+			NoCache:         noCache,
 			LayerOverrides:  ovSpecs,
 		}
 		res, err := c.QuantizeStream(ctx, req, func(ev coreclient.CoreEvent) {
@@ -595,6 +615,16 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 			p.host.Log(fmt.Sprintf("%s (%s, %d): Out SQNR=%.2f dB, Cos=%.5f, %dP/%dW/%dH",
 				p.host.Loc().T("status.quant_done"), s.ActMethod, s.CalibSamples,
 				s.OutputSQNRdB, s.OutputCosineSim, s.PassCount, s.WarnCount, s.HighRiskCount))
+			if s.CacheStatus != "" && s.CacheStatus != "disabled" {
+				p.host.Log(p.host.Loc().TFallback("log.quant_cache_hit",
+					"Cache: {status} (reused {reused}/{total} layers, fp32_hit={fp32})",
+					map[string]any{
+						"status": s.CacheStatus,
+						"reused": s.CacheReusedLayers,
+						"total":  s.TotalLayers,
+						"fp32":   s.CacheFP32Hit,
+					}))
+			}
 		}
 		if warn {
 			p.status = workbench.StatusWarn
@@ -765,6 +795,8 @@ func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, te
 		return true, nil
 	case "r":
 		return true, p.StartQuantize()
+	case "R":
+		return true, p.StartQuantizeFull()
 	case "e":
 		p.exportReport()
 		return true, nil
@@ -805,9 +837,9 @@ func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		}
 		return true, nil
 	}
-	maxRow := 11 // 0..10 + Run; 11 = View Report if exists
+	maxRow := 12 // 0..11 + Run; 12 = View Report if exists
 	if p.report != nil {
-		maxRow = 12
+		maxRow = 13
 	}
 	switch key {
 	case "up", "k":
@@ -828,10 +860,12 @@ func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 		return true, nil
 	case "r":
 		return true, p.StartQuantize()
+	case "R":
+		return true, p.StartQuantizeFull()
 	case "delete", "backspace":
 		if p.cfgCursor == 0 {
 			p.calibPath = ""
-		} else if p.cfgCursor == 9 {
+		} else if p.cfgCursor == 10 {
 			p.outDir = "./quant_out"
 		}
 		return true, nil
@@ -869,7 +903,9 @@ func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
 		p.cle = !p.cle
 	case 8:
 		p.sensitivity = !p.sensitivity
-	case 9: // Output directory -> directly open PathPicker!
+	case 9:
+		p.useCache = !p.useCache
+	case 10: // Output directory -> directly open PathPicker!
 		p.host.OpenPicker(loc.T("picker.open_out"), p.outDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
 			if sel == "" {
 				p.outDir = "./quant_out"
@@ -878,9 +914,9 @@ func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
 			}
 			return nil
 		})
-	case 10:
-		return p.StartQuantize()
 	case 11:
+		return p.StartQuantize()
+	case 12:
 		if p.report != nil {
 			p.showConfig = false
 			p.host.RefreshLayout()
@@ -1010,9 +1046,9 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
 			p.cfgEdit = false
 			p.cfgBuf = ""
-			maxRow := 11
+			maxRow := 12
 			if p.report != nil {
-				maxRow = 12
+				maxRow = 13
 			}
 			if msg.Button == tea.MouseButtonWheelUp && p.cfgCursor > 0 {
 				p.cfgCursor--
@@ -1026,19 +1062,19 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			p.cfgBuf = ""
 			// Rows start at LocalY=4 inside setup card
 			row := ev.LocalY - 4
-			if row >= 0 && row <= 11 {
+			if row >= 0 && row <= 12 {
 				if row == 0 && p.calibPath != "" && ev.LocalX >= ev.W-6 {
 					p.cfgCursor = 0
 					p.calibPath = ""
 					return nil
 				}
-				if row == 10 {
-					return p.activateSetupRow(10)
-				}
-				if row == 11 && p.report != nil {
+				if row == 11 {
 					return p.activateSetupRow(11)
 				}
-				if row < 10 {
+				if row == 12 && p.report != nil {
+					return p.activateSetupRow(12)
+				}
+				if row < 11 {
 					p.cfgCursor = row
 					return p.activateSetupRow(row)
 				}
@@ -1397,11 +1433,12 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 		row(6, loc.T("quant.cfg.bias_corr"), boolStr(p.biasCorrection)),
 		row(7, loc.T("quant.cfg.cle"), boolStr(p.cle)),
 		row(8, loc.T("quant.cfg.sensitivity"), boolStr(p.sensitivity)),
-		row(9, loc.T("quant.cfg.out_dir"), workbench.TailFit(p.outDir, valAvail)),
-		row(10, workbench.Mnemonic(loc.T("quant.cfg.run_btn"), 'r', th, p.cfgCursor == 10), "⏎"),
+		row(9, loc.T("quant.cfg.cache"), boolStr(p.useCache)),
+		row(10, loc.T("quant.cfg.out_dir"), workbench.TailFit(p.outDir, valAvail)),
+		row(11, workbench.Mnemonic(loc.T("quant.cfg.run_btn"), 'r', th, p.cfgCursor == 11), "⏎"),
 	}
 	if p.report != nil {
-		lines = append(lines, row(11, workbench.Mnemonic(loc.T("quant.cfg.back_report"), 'o', th, p.cfgCursor == 11), "⏎"))
+		lines = append(lines, row(12, workbench.Mnemonic(loc.T("quant.cfg.back_report"), 'o', th, p.cfgCursor == 12), "⏎"))
 	}
 	meta := workbench.Mnemonic(loc.T("action.run"), 'r', th, false)
 	return workbench.TitledBox(loc.T("quant.pane.setup"), meta, strings.Join(lines, "\n"), w, h, focused, th, ascii)
@@ -1424,6 +1461,13 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 		loc.T("quant.kpi.cal"), s.CalibSamples, s.ActMethod, sqnrTxt, bar, s.OutputCosineSim, riskTxt)
 	if p.profPath != "" && asStr(p.s.Params["quant_profile"]) == p.profPath {
 		line += " │ " + fg(th.Green, true).Render("✓ "+loc.T("status.profile_active"))
+	}
+	if s.CacheStatus == "full_hit" {
+		line += " │ " + fg(th.Green, true).Render("CACHE FULL")
+	} else if s.CacheStatus == "partial_hit" {
+		line += " │ " + fg(th.Accent, true).Render(fmt.Sprintf("CACHE %d/%d", s.CacheReusedLayers, s.TotalLayers))
+	} else if s.CacheStatus == "fp32_hit" {
+		line += " │ " + fg(th.Accent, true).Render("CACHE FP32")
 	}
 	if p.diffMode && p.prevReport != nil {
 		d := s.OutputSQNRdB - p.prevReport.Summary.OutputSQNRdB

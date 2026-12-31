@@ -33,6 +33,9 @@ type Summary struct {
 	WP486ClampedTotal  int     `json:"wp486_clamped_total"`
 	LUTLayersCount     int     `json:"lut_layers_count"`
 	ElapsedS           float64 `json:"elapsed_s"`
+	CacheStatus        string  `json:"cache_status,omitempty"`
+	CacheFP32Hit       bool    `json:"cache_fp32_hit,omitempty"`
+	CacheReusedLayers  int     `json:"cache_reused_layers,omitempty"`
 }
 
 // LayerMetrics mirrors each entry in quant_report.json["layers"].
