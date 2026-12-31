@@ -38,6 +38,7 @@ func (p *HomePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 func (p *HomePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
 func (p *HomePlugin) HasBlockingInput() bool                  { return false }
 func (p *HomePlugin) HandleMsg(_ tea.Msg) tea.Cmd             { return nil }
+func (p *HomePlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *HomePlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *HomePlugin) Actions() []workbench.ActionSpec {

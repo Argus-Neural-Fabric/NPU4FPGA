@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -47,6 +48,7 @@ func (p *InspectPlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 }
 func (p *InspectPlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
 func (p *InspectPlugin) HasBlockingInput() bool                  { return false }
+func (p *InspectPlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *InspectPlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *InspectPlugin) Actions() []workbench.ActionSpec {
@@ -162,8 +164,26 @@ func (p *InspectPlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		return nil
 	}
 	if ev.Msg.Action == tea.MouseActionPress && ev.Msg.Button == tea.MouseButtonLeft {
-		if ev.PaneID == "inspect_summary" && ev.LocalY == 1 {
-			p.openONNXPicker()
+		if ev.PaneID == "inspect_summary" {
+			if ev.LocalY == 0 {
+				loc := p.host.Loc()
+				rx := ev.W - 3 - ev.LocalX
+				wNext := lipgloss.Width(loc.T("action.next")) + 3
+				wRun := lipgloss.Width(loc.T("action.run")) + 3
+				wPath := lipgloss.Width(loc.T("action.path")) + 3
+				switch {
+				case rx >= 0 && rx < wNext+2:
+					p.host.Navigate("quantize")
+				case rx >= wNext+2 && rx < wNext+2+wRun+2:
+					return p.StartInspect()
+				case rx >= wNext+2+wRun+2 && rx < wNext+2+wRun+2+wPath+2:
+					p.openONNXPicker()
+				}
+				return nil
+			}
+			if ev.LocalY == 1 {
+				p.openONNXPicker()
+			}
 		}
 	}
 	return nil

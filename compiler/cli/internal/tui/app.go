@@ -102,6 +102,9 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		},
 		TargetLabel: func() string {
 			if t := s.CurrentTarget(); t != nil {
+				if t.ID == "kv260" {
+					return "K26 SOM"
+				}
 				return t.ID
 			}
 			return "-"
@@ -193,9 +196,9 @@ func (m *Model) SetQuantReport(rep *quantreport.Report) {
 
 func (m Model) Init() tea.Cmd {
 	if m.Session.Client != nil && m.Session.ONNXPath != "" {
-		return m.inspect.StartInspect()
+		return tea.Batch(m.WB.Init(), m.inspect.StartInspect())
 	}
-	return nil
+	return m.WB.Init()
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {

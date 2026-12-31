@@ -191,6 +191,51 @@ func (s *CompilerSession) ShortBase(p string) string {
 func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.CustomModal {
 	return workbench.CustomModal{
 		ID: "compat",
+		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
+			mw := minInt(82, maxInt(50, w-6))
+			mh := minInt(26, maxInt(16, h-4))
+			mx := maxInt(0, (w-mw)/2)
+			my := maxInt(0, (h-mh)/2)
+			if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+				if msg.Button == tea.MouseButtonWheelUp && s.CompatCursor > 0 {
+					s.CompatCursor--
+				} else if msg.Button == tea.MouseButtonWheelDown && s.CompatCursor < 3 {
+					s.CompatCursor++
+				}
+				return nil
+			}
+			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+				return nil
+			}
+			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+				host.CloseModal()
+				return nil
+			}
+			localY := msg.Y - my
+			localX := msg.X - mx
+			if localY == 0 && localX >= mw-9 {
+				host.CloseModal()
+				return nil
+			}
+			row := localY - 1
+			if row >= 0 && row <= 3 {
+				s.CompatCursor = row
+				switch row {
+				case 0:
+					s.CompatEdit = true
+					s.CompatBuf = s.CompatBundleDir
+				case 1:
+					s.CompatEdit = true
+					s.CompatBuf = s.CompatHWManifest
+				case 2:
+					s.IgnoreCompat = !s.IgnoreCompat
+					s.RunCompatAnalysis()
+				case 3:
+					s.RunCompatAnalysis()
+				}
+			}
+			return nil
+		},
 		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
 			key := msg.String()
 			if s.CompatEdit {
@@ -320,6 +365,12 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.CustomModal {
 	return workbench.CustomModal{
 		ID: "about",
+		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
+			if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+				host.CloseModal()
+			}
+			return nil
+		},
 		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
 			if msg.String() == "esc" || msg.String() == "enter" || msg.String() == "q" || msg.String() == " " {
 				host.CloseModal()

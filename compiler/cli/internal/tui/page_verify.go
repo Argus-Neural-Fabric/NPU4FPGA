@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -54,6 +55,7 @@ func (p *VerifyPlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 }
 func (p *VerifyPlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
 func (p *VerifyPlugin) HasBlockingInput() bool                  { return false }
+func (p *VerifyPlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *VerifyPlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *VerifyPlugin) Actions() []workbench.ActionSpec {
@@ -138,7 +140,23 @@ func (p *VerifyPlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 }
 
 func (p *VerifyPlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
-	if ev.PaneID == "verify_outputs" && ev.Msg.Action == tea.MouseActionPress && ev.Msg.Button == tea.MouseButtonLeft {
+	if ev.Msg.Action != tea.MouseActionPress || ev.Msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+	if ev.PaneID == "verify_summary" && ev.LocalY == 0 {
+		loc := p.host.Loc()
+		rx := ev.W - 3 - ev.LocalX
+		wRun := lipgloss.Width(loc.T("action.run")) + 3
+		wBundle := lipgloss.Width(loc.T("action.bundle")) + 3
+		if rx >= 0 && rx < wRun+1 {
+			return p.StartVerify()
+		}
+		if rx >= wRun+1 && rx < wRun+1+wBundle+2 {
+			p.pickBundle()
+		}
+		return nil
+	}
+	if ev.PaneID == "verify_outputs" {
 		idx := ev.LocalY - 3
 		if idx >= 0 {
 			p.cursor = idx

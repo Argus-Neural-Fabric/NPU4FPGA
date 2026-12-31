@@ -58,6 +58,7 @@ func (p *CompilePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 }
 func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
 func (p *CompilePlugin) HasBlockingInput() bool                  { return p.edit }
+func (p *CompilePlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *CompilePlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *CompilePlugin) Actions() []workbench.ActionSpec {
@@ -343,6 +344,19 @@ func (p *CompilePlugin) commitParamEdit() {
 func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	msg := ev.Msg
 	if ev.PaneID == "compile_bindings" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+		if ev.LocalY == 0 {
+			loc := p.host.Loc()
+			rx := ev.W - 3 - ev.LocalX
+			wReset := lipgloss.Width(loc.T("action.reset")) + 3
+			wRun := lipgloss.Width(loc.T("action.run")) + 3
+			if rx >= 0 && rx < wReset+1 {
+				p.s.ResetParamsFromSchema()
+				p.cursor = 0
+			} else if rx >= wReset+1 && rx < wReset+1+wRun+2 {
+				return p.StartCompile()
+			}
+			return nil
+		}
 		switch ev.LocalY - 1 {
 		case 1:
 			p.pickONNX()
@@ -490,7 +504,11 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 			ptr = "▸ "
 		}
 		lw := maxInt(14, minInt(26, innerW/2))
-		row := ptr + workbench.PadRight(workbench.Truncate(label, lw), lw) + " : " + val
+		dispLabel := workbench.PadRight(workbench.Truncate(label, lw), lw)
+		if i == p.cursor && lipgloss.Width(label) > lw {
+			dispLabel = workbench.Marquee(label, lw, p.host.UITick())
+		}
+		row := ptr + dispLabel + " : " + val
 		if i == p.cursor {
 			row = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(row, 0, innerW), innerW))
 		}

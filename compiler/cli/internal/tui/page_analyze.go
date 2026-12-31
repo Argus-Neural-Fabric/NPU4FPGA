@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -55,6 +56,7 @@ func (p *AnalyzePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 }
 func (p *AnalyzePlugin) ContextMenu() *workbench.ContextMenuSpec { return nil }
 func (p *AnalyzePlugin) HasBlockingInput() bool                  { return false }
+func (p *AnalyzePlugin) HandleModalMouse(_ tea.MouseMsg, _, _ int) tea.Cmd { return nil }
 func (p *AnalyzePlugin) RenderModal(_, _ int) string             { return "" }
 
 func (p *AnalyzePlugin) Actions() []workbench.ActionSpec {
@@ -131,8 +133,24 @@ func (p *AnalyzePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 }
 
 func (p *AnalyzePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
-	if ev.PaneID == "analyze_ops" && ev.Msg.Action == tea.MouseActionPress && ev.Msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+	if ev.Msg.Action != tea.MouseActionPress || ev.Msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+	if ev.PaneID == "analyze_ops" && ev.LocalY == 0 {
 		p.sortBy = (p.sortBy + 1) % 2
+		return nil
+	}
+	if ev.PaneID == "analyze_kpi" && ev.LocalY == 0 {
+		loc := p.host.Loc()
+		rx := ev.W - 3 - ev.LocalX
+		wRun := lipgloss.Width(loc.T("action.run")) + 3
+		wBundle := lipgloss.Width(loc.T("action.bundle")) + 3
+		if rx >= 0 && rx < wRun+1 {
+			return p.StartAnalyze()
+		}
+		if rx >= wRun+1 && rx < wRun+1+wBundle+2 {
+			p.pickBundle()
+		}
 	}
 	return nil
 }

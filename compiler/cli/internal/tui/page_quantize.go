@@ -150,11 +150,12 @@ type QuantizePlugin struct {
 	chartPanStart  int
 
 	// Per-layer override modal
-	ovrOpen   bool
-	ovrCursor int
-	ovrEdit   bool
-	ovrBuf    string
-	draft     layerOverrideDraft
+	ovrOpen      bool
+	ovrCursor    int
+	ovrEdit      bool
+	ovrBuf       string
+	draft        layerOverrideDraft
+	detailScroll int
 }
 
 func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
@@ -1008,8 +1009,85 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		return nil
 	}
 
-	// Chart zoom wheel & drag pan
+	// Wheel scroll on detail pane
+	if ev.PaneID == "quant_detail" {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelUp {
+			if p.detailScroll > 0 {
+				p.detailScroll--
+			}
+			return nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonWheelDown {
+			p.detailScroll++
+			return nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+			loc := p.host.Loc()
+			wBtn := lipgloss.Width("Enter "+loc.T("quant.detail.override")) + 4
+			if ev.LocalX >= ev.W-wBtn {
+				p.openOverrideForCursor(p.filteredLayers())
+			}
+			return nil
+		}
+	}
+
+	// Clickable top-border actions on quant_summary
+	if ev.PaneID == "quant_summary" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+		loc := p.host.Loc()
+		rx := ev.W - 3 - ev.LocalX
+		wBind := lipgloss.Width(loc.T("action.bind_compile")) + 3
+		wRep := lipgloss.Width(loc.T("action.export_report")) + 3
+		wDiff := lipgloss.Width(loc.T("action.diff")) + 3
+		wSetup := lipgloss.Width(loc.T("action.setup_view")) + 3
+		wRun := lipgloss.Width(loc.T("action.run")) + 3
+		cur := 0
+		switch {
+		case rx >= cur && rx < cur+wBind:
+			p.bindToCompile()
+		case rx >= cur+wBind && rx < cur+wBind+wRep+1:
+			p.exportReport()
+		case rx >= cur+wBind+wRep+1 && rx < cur+wBind+wRep+1+wDiff+1:
+			p.diffMode = !p.diffMode
+		case rx >= cur+wBind+wRep+1+wDiff+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1:
+			p.toggleConfigView()
+		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wRun+2:
+			return p.StartQuantize()
+		}
+		return nil
+	}
+
+	// Clickable sort / filter on quant_table top border
+	if ev.PaneID == "quant_table" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+		loc := p.host.Loc()
+		rx := ev.W - 3 - ev.LocalX
+		wCount := len(fmt.Sprintf("%d/%d", len(p.filteredLayers()), func() int {
+			if p.report == nil {
+				return 0
+			}
+			return len(p.report.Layers)
+		}())) + 1
+		wFlt := lipgloss.Width(loc.T("action.filter")) + 3 + lipgloss.Width(p.filterLabel()) + 2
+		wSort := lipgloss.Width(loc.T("action.sort")) + 3 + lipgloss.Width(p.sortLabel()) + 2
+		if rx >= wCount && rx < wCount+wFlt {
+			p.filterMode = (p.filterMode + 1) % 5
+			p.cursor = 0
+			return nil
+		}
+		if rx >= wCount+wFlt && rx < wCount+wFlt+wSort {
+			p.sortMode = (p.sortMode + 1) % 4
+			p.cursor = 0
+			return nil
+		}
+	}
+
+	// Chart zoom wheel, top-border click & drag pan
 	if ev.PaneID == "quant_sqnr" && p.report != nil {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
+			if ev.LocalX >= ev.W-20 {
+				p.zoomChart(1)
+			}
+			return nil
+		}
 		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
 			if msg.Button == tea.MouseButtonWheelUp {
 				p.zoomChart(1)
@@ -1057,6 +1135,58 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			}
 			return nil
 		}
+	}
+	return nil
+}
+
+	// HandleModalMouse handles mouse strictly inside the Per-Layer Override modal (zero bleed-through).
+func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
+	if !p.ovrOpen {
+		return nil
+	}
+	mw := minInt(66, maxInt(44, w-6))
+	mh := 14 // 12 lines + 2 border
+	mx := maxInt(0, (w-mw)/2)
+	my := maxInt(0, (h-mh)/2)
+
+	if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+		if msg.Button == tea.MouseButtonWheelUp && p.ovrCursor > 0 {
+			p.ovrCursor--
+		} else if msg.Button == tea.MouseButtonWheelDown && p.ovrCursor < 6 {
+			p.ovrCursor++
+		}
+		return nil
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return nil
+	}
+	// Click outside modal or top-right Esc closes
+	if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+		p.ovrOpen = false
+		p.ovrEdit = false
+		return nil
+	}
+	localY := msg.Y - my
+	localX := msg.X - mx
+	if localY == 0 && localX >= mw-9 {
+		p.ovrOpen = false
+		p.ovrEdit = false
+		return nil
+	}
+	// Row mapping inside modal box:
+	// 1=Target, 2=div, 3=row0, 4=row1, 5=row2, 6=row3, 7=row4, 8=div, 9=Save(row5), 10=Clear(row6)
+	mapped := -1
+	switch localY {
+	case 3, 4, 5, 6, 7:
+		mapped = localY - 3
+	case 9:
+		mapped = 5
+	case 10:
+		mapped = 6
+	}
+	if mapped >= 0 {
+		p.ovrCursor = mapped
+		p.handleOverrideKey(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	return nil
 }
@@ -1147,7 +1277,11 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 			val = p.cfgBuf + "█"
 		}
 		lw := minInt(26, maxInt(14, innerW/3))
-		txt := ptr + workbench.PadRight(workbench.Truncate(label, lw), lw) + " : " + val
+		dispLbl := workbench.PadRight(workbench.Truncate(label, lw), lw)
+		if p.cfgCursor == idx && lipgloss.Width(label) > lw {
+			dispLbl = workbench.Marquee(label, lw, p.host.UITick())
+		}
+		txt := ptr + dispLbl + " : " + val
 		if p.cfgCursor == idx {
 			return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW))
 		}
@@ -1197,6 +1331,9 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 	bar := workbench.GradientBar(math.Min(1.0, math.Max(0.0, s.OutputSQNRdB/40.0)), 8, true, th, ascii)
 	line := fmt.Sprintf("%s %d(%s) │ OUT %s %s Cos %.4f │ %s",
 		loc.T("quant.kpi.cal"), s.CalibSamples, s.ActMethod, sqnrTxt, bar, s.OutputCosineSim, riskTxt)
+	if p.profPath != "" && asStr(p.s.Params["quant_profile"]) == p.profPath {
+		line += " │ " + fg(th.Green, true).Render("✓ "+loc.T("status.profile_active"))
+	}
 	if p.diffMode && p.prevReport != nil {
 		d := s.OutputSQNRdB - p.prevReport.Summary.OutputSQNRdB
 		col := th.Green
@@ -1284,6 +1421,9 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 			ptr = "▸ "
 		}
 		dispName := workbench.Truncate(l.Name+tag, nameW)
+		if i == p.cursor && lipgloss.Width(l.Name+tag) > nameW {
+			dispName = workbench.Marquee(l.Name+tag, nameW, p.host.UITick())
+		}
 		var row string
 		if p.diffMode && diffMap != nil {
 			dl := diffMap[l.Name]
@@ -1346,7 +1486,11 @@ func (p *QuantizePlugin) renderDetailPane(w, h int, focused bool) string {
 	if l.SensitivitySQNRdB != nil {
 		lines = append(lines, fmt.Sprintf("%s %.2f dB · %s", loc.T("quant.detail.sens"), *l.SensitivitySQNRdB, workbench.Truncate(l.Suggestion, maxInt(8, innerW-22))))
 	}
-	return workbench.TitledBox(loc.T("quant.pane.detail"), "Enter "+loc.T("quant.detail.override"), strings.Join(lines, "\n"), w, h, focused, th, ascii)
+	availRows := maxInt(1, h-2)
+	maxDS := maxInt(0, len(lines)-availRows)
+	sc := minInt(p.detailScroll, maxDS)
+	body := strings.Join(lines[sc:], "\n")
+	return workbench.TitledBox(loc.T("quant.pane.detail"), "Enter "+loc.T("quant.detail.override"), body, w, h, focused, th, ascii)
 }
 
 func (p *QuantizePlugin) renderSQNRPane(w, h int, focused bool) string {

@@ -176,7 +176,7 @@ func TestTopMenusToggleSettingsAndContextMenu(t *testing.T) {
 	// Open Edit(E) fallback menu -> lists current page actions
 	m.Update(keyRune('E'))
 	ev := m.View()
-	if !strings.Contains(ev, "导出报告") || !strings.Contains(ev, "绑定编译") {
+	if !strings.Contains(ev, "导出报告") || !strings.Contains(ev, "用于编译") {
 		t.Fatalf("expected Edit(E) menu to aggregate Quantize actions:\n%s", ev)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -218,6 +218,30 @@ func TestTopMenusToggleSettingsAndContextMenu(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "返回诊断报告") {
 		t.Fatalf("expected 'Back to Report' row on setup after report exists")
+	}
+
+	// Modal mouse isolation: opening override modal blocks background table click/wheel
+	m.Update(keyRune('o')) // back to report
+	m.quantize.cursor = 2
+	m.quantize.openOverrideForCursor(m.quantize.filteredLayers())
+	if !m.quantize.ovrOpen {
+		t.Fatal("expected override modal open")
+	}
+	m.Update(tea.MouseMsg{X: 30, Y: 10, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	if m.quantize.cursor != 2 {
+		t.Fatalf("background table cursor leaked while override modal open: got %d", m.quantize.cursor)
+	}
+	if m.quantize.ovrCursor != 1 {
+		t.Fatalf("expected wheel inside override modal to advance ovrCursor to 1, got %d", m.quantize.ovrCursor)
+	}
+	// Clicking outside modal closes it cleanly
+	m.Update(tea.MouseMsg{X: 0, Y: 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if m.quantize.ovrOpen {
+		t.Fatalf("expected outside click to close override modal")
+	}
+	// Target label displays K26 SOM while retaining kv260 ID
+	if !strings.Contains(m.View(), "K26 SOM") {
+		t.Fatalf("expected K26 SOM label in top bar")
 	}
 }
 
