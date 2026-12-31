@@ -1113,6 +1113,7 @@ func (w *Workbench) handleMouse(msg tea.MouseMsg) tea.Cmd {
 
 // View implements tea.Model.
 func (w *Workbench) View() string {
+	SetRenderTick(w.uiTick)
 	if w.width <= 0 {
 		w.width = 120
 	}

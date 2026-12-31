@@ -366,3 +366,33 @@ func TestTailFitPickerClearAndTaskElapsedLog(t *testing.T) {
 		t.Fatalf("expected elapsed log on failure, got %v", wb.logs)
 	}
 }
+
+func TestGlobalTitledBoxAutoMarquee(t *testing.T) {
+	defer SetRenderTick(0)
+	longLine := "Core: /very/long/installation/path/to/toolchain/anf-cc"
+	SetRenderTick(0)
+	box0 := StripANSI(TitledBox("About", "", longLine, 28, 3, false, ThemeByID("slate_cyan"), false))
+	lines0 := strings.Split(box0, "\n")
+	if len(lines0) != 3 || lipgloss.Width(lines0[1]) != 28 {
+		t.Fatalf("unexpected box0 dimensions: %q", box0)
+	}
+	if !strings.Contains(lines0[1], "Core:") || !strings.Contains(lines0[1], "…") {
+		t.Fatalf("expected prefix + trailing ellipsis at tick 0, got %q", lines0[1])
+	}
+
+	// Advance tick past pauseTicks to scroll toward tail
+	SetRenderTick(40)
+	boxEnd := StripANSI(TitledBox("About", "", longLine, 28, 3, false, ThemeByID("slate_cyan"), false))
+	linesEnd := strings.Split(boxEnd, "\n")
+	if lipgloss.Width(linesEnd[1]) != 28 || !strings.Contains(linesEnd[1], "…") || !strings.Contains(linesEnd[1], "anf-cc") {
+		t.Fatalf("expected scrolled tail with leading ellipsis at tick 40, got %q", linesEnd[1])
+	}
+
+	// Active cursor lines containing █ stay static (no marquee scroll)
+	cursorLine := "Path: /very/long/path/being/edited/right_now█"
+	SetRenderTick(40)
+	boxCur := StripANSI(TitledBox("Edit", "", cursorLine, 28, 3, false, ThemeByID("slate_cyan"), false))
+	if !strings.Contains(boxCur, "Path:") {
+		t.Fatalf("expected active cursor line to stay un-scrolled, got %q", boxCur)
+	}
+}

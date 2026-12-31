@@ -162,6 +162,82 @@ func StripANSI(s string) string {
 	return out.String()
 }
 
+var globalRenderTick int
+
+// SetRenderTick updates the frame tick used by TitledBox auto-marquee.
+func SetRenderTick(t int) { globalRenderTick = t }
+
+// RenderTick returns the current frame tick.
+func RenderTick() int { return globalRenderTick }
+
+func isDividerOnly(s string) bool {
+	has := false
+	for _, r := range s {
+		if r == ' ' || r == '\t' {
+			continue
+		}
+		if r != '─' && r != '-' && r != '=' && r != '━' {
+			return false
+		}
+		has = true
+	}
+	return has
+}
+
+// MarqueeLine smoothly ping-pongs overflowing display lines while preserving ANSI colors
+// and showing edge ellipsis indicators. Active cursor lines ("█") and dividers stay static.
+func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
+	if maxW <= 0 {
+		return ""
+	}
+	totalW := lipgloss.Width(line)
+	if totalW <= maxW {
+		return line
+	}
+	if maxW <= 2 {
+		return SliceColumns(line, 0, maxW)
+	}
+	plain := StripANSI(line)
+	if strings.Contains(plain, "█") || isDividerOnly(plain) {
+		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+	}
+	overflow := totalW - maxW
+	const pauseTicks = 6
+	span := pauseTicks + overflow + pauseTicks + overflow
+	if span <= 0 {
+		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+	}
+	pos := tick % span
+	if pos < 0 {
+		pos += span
+	}
+	var offset int
+	switch {
+	case pos < pauseTicks:
+		offset = 0
+	case pos < pauseTicks+overflow:
+		offset = pos - pauseTicks
+	case pos < pauseTicks+overflow+pauseTicks:
+		offset = overflow
+	default:
+		offset = overflow - (pos - (pauseTicks + overflow + pauseTicks))
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > overflow {
+		offset = overflow
+	}
+	switch {
+	case offset == 0:
+		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
+	case offset == overflow:
+		return ellSty.Render("…") + SliceColumns(line, offset+1, offset+maxW)
+	default:
+		return ellSty.Render("…") + SliceColumns(line, offset+1, offset+maxW-1) + ellSty.Render("…")
+	}
+}
+
 // TitledBox renders a rounded frame with title and right-aligned metadata embedded directly
 // into the top border line, highlighting the border and title when focused.
 func TitledBox(title, rightMeta, body string, width, height int, focused bool, th Theme, ascii bool) string {
@@ -274,11 +350,7 @@ func TitledBoxCustom(title, rightMeta, body string, width, height int, borderCol
 			ln = rawLines[i]
 		}
 		if lipgloss.Width(ln) > contentW {
-			if contentW >= 2 {
-				ln = SliceColumns(ln, 0, contentW-1) + mSty.Render("…")
-			} else {
-				ln = SliceColumns(ln, 0, contentW)
-			}
+			ln = MarqueeLine(ln, contentW, RenderTick(), mSty)
 		}
 		padded := " " + PadRight(ln, contentW) + " "
 		if lipgloss.Width(padded) > innerW {
