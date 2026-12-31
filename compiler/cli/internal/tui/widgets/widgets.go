@@ -1,4 +1,4 @@
-package btop
+package widgets
 
 import (
 	"fmt"
@@ -8,23 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Palette defines cohesive btop-inspired dark terminal colors.
-var (
-	ColBg      = lipgloss.Color("#0b1120")
-	ColSurface = lipgloss.Color("#1e293b")
-	ColBorder  = lipgloss.Color("#334155")
-	ColAccent  = lipgloss.Color("#38bdf8")
-	ColCyan    = lipgloss.Color("#22d3ee")
-	ColGreen   = lipgloss.Color("#34d399")
-	ColAmber   = lipgloss.Color("#fbbf24")
-	ColRed     = lipgloss.Color("#f87171")
-	ColPurple  = lipgloss.Color("#a78bfa")
-	ColText    = lipgloss.Color("#e2e8f0")
-	ColMuted   = lipgloss.Color("#94a3b8")
-	ColDim     = lipgloss.Color("#64748b")
-)
-
-// PadRight pads s with spaces to reach exact terminal display width (CJK-safe).
+// PadRight pads s with ASCII spaces to reach exact terminal display width (CJK-safe).
 func PadRight(s string, target int) string {
 	w := lipgloss.Width(s)
 	if w >= target {
@@ -33,7 +17,7 @@ func PadRight(s string, target int) string {
 	return s + strings.Repeat(" ", target-w)
 }
 
-// Truncate trims s to fit within maxW terminal cells (CJK-safe).
+// Truncate trims s to fit within maxW terminal cells without splitting UTF-8 runes.
 func Truncate(s string, maxW int) string {
 	if maxW <= 0 {
 		return ""
@@ -60,9 +44,86 @@ func Truncate(s string, maxW int) string {
 	return out.String()
 }
 
-// TitledBox renders a btop-style rounded frame with title & right-aligned metadata
-// embedded directly into the top border line (zero wasted header rows).
-func TitledBox(title, rightMeta, body string, width, height int, borderCol, titleCol lipgloss.Color, ascii bool) string {
+// WrapDisplay wraps s into lines whose visual display width does not exceed maxWidth (CJK-safe).
+func WrapDisplay(s string, maxWidth int) []string {
+	if maxWidth <= 0 {
+		return []string{s}
+	}
+	var result []string
+	for _, hardLine := range strings.Split(s, "\n") {
+		if lipgloss.Width(hardLine) <= maxWidth {
+			result = append(result, hardLine)
+			continue
+		}
+		var cur strings.Builder
+		curW := 0
+		for _, r := range hardLine {
+			rw := lipgloss.Width(string(r))
+			if curW > 0 && curW+rw > maxWidth {
+				result = append(result, cur.String())
+				cur.Reset()
+				curW = 0
+			}
+			cur.WriteRune(r)
+			curW += rw
+		}
+		if cur.Len() > 0 {
+			result = append(result, cur.String())
+		}
+	}
+	if len(result) == 0 {
+		return []string{""}
+	}
+	return result
+}
+
+// Mnemonic highlights the exact (case-sensitive) hotkey rune inline without brackets.
+// If key does not appear verbatim in label (e.g., CJK labels), it appends "(key)" with
+// only the hotkey rune highlighted.
+func Mnemonic(label string, key rune, th Theme, active bool) string {
+	keySty := lipgloss.NewStyle().Foreground(th.Mnemonic).Bold(true).Underline(true)
+	txtSty := lipgloss.NewStyle().Foreground(th.Text)
+	if active {
+		txtSty = lipgloss.NewStyle().Foreground(th.Accent).Bold(true)
+	}
+	dimSty := lipgloss.NewStyle().Foreground(th.Dim)
+
+	runes := []rune(label)
+	idx := -1
+	for i, r := range runes {
+		if r == key {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		var sb strings.Builder
+		if idx > 0 {
+			sb.WriteString(txtSty.Render(string(runes[:idx])))
+		}
+		sb.WriteString(keySty.Render(string(runes[idx])))
+		if idx+1 < len(runes) {
+			sb.WriteString(txtSty.Render(string(runes[idx+1:])))
+		}
+		return sb.String()
+	}
+	return txtSty.Render(label) + dimSty.Render("(") + keySty.Render(string(key)) + dimSty.Render(")")
+}
+
+// TitledBox renders a rounded frame with title and right-aligned metadata embedded directly
+// into the top border line, highlighting the border and title when focused.
+func TitledBox(title, rightMeta, body string, width, height int, focused bool, th Theme, ascii bool) string {
+	borderCol := th.Border
+	titleCol := th.Text
+	if focused {
+		borderCol = th.BorderFocus
+		titleCol = th.Accent
+	}
+	return TitledBoxCustom(title, rightMeta, body, width, height, borderCol, titleCol, th.Muted, ascii)
+}
+
+// TitledBoxCustom renders a rounded frame with explicit border, title, and metadata colors.
+func TitledBoxCustom(title, rightMeta, body string, width, height int, borderCol, titleCol, metaCol lipgloss.Color, ascii bool) string {
 	if width < 10 {
 		width = 10
 	}
@@ -73,25 +134,37 @@ func TitledBox(title, rightMeta, body string, width, height int, borderCol, titl
 	}
 	bSty := lipgloss.NewStyle().Foreground(borderCol)
 	tSty := lipgloss.NewStyle().Foreground(titleCol).Bold(true)
-	mSty := lipgloss.NewStyle().Foreground(ColMuted)
+	mSty := lipgloss.NewStyle().Foreground(metaCol)
 
-	// Build top border: ╭─ title ──── rightMeta ─╮
+	renderTitle := func(s string) string {
+		if strings.Contains(s, "\x1b[") {
+			return s
+		}
+		return tSty.Render(s)
+	}
+	renderMeta := func(s string) string {
+		if strings.Contains(s, "\x1b[") {
+			return s
+		}
+		return mSty.Render(s)
+	}
+
 	leftSeg := ""
 	if title != "" {
-		leftSeg = hz + " " + tSty.Render(title) + " "
+		leftSeg = bSty.Render(hz) + " " + renderTitle(title) + " "
 	}
 	rightSeg := ""
 	if rightMeta != "" {
-		rightSeg = " " + mSty.Render(rightMeta) + " " + hz
+		rightSeg = " " + renderMeta(rightMeta) + " " + bSty.Render(hz)
 	}
 	lw := lipgloss.Width(leftSeg)
 	rw := lipgloss.Width(rightSeg)
 	if lw+rw > innerW {
-		// Trim rightMeta first, then title
 		if rightMeta != "" {
 			avail := innerW - lw - 4
 			if avail > 4 {
-				rightSeg = " " + mSty.Render(Truncate(rightMeta, avail)) + " " + hz
+				trimmed := SliceColumns(rightMeta, 0, avail)
+				rightSeg = " " + renderMeta(trimmed) + " " + bSty.Render(hz)
 			} else {
 				rightSeg = ""
 			}
@@ -102,7 +175,8 @@ func TitledBox(title, rightMeta, body string, width, height int, borderCol, titl
 			if avail < 1 {
 				avail = 1
 			}
-			leftSeg = hz + " " + tSty.Render(Truncate(title, avail)) + " "
+			trimmed := SliceColumns(title, 0, avail)
+			leftSeg = bSty.Render(hz) + " " + renderTitle(trimmed) + " "
 			lw = lipgloss.Width(leftSeg)
 		}
 	}
@@ -122,24 +196,23 @@ func TitledBox(title, rightMeta, body string, width, height int, borderCol, titl
 		innerH = 1
 	}
 
-	var rows []string
-	rows = append(rows, topLine)
-	contentW := innerW - 2 // 1-char horizontal inner padding
+	contentW := innerW - 2
 	if contentW < 1 {
 		contentW = 1
 	}
+	rows := make([]string, 0, innerH+2)
+	rows = append(rows, topLine)
 	for i := 0; i < innerH; i++ {
 		ln := ""
 		if i < len(rawLines) {
 			ln = rawLines[i]
 		}
-		// Ensure exact width without stripping ANSI styling when already <= contentW
 		if lipgloss.Width(ln) > contentW {
-			ln = lipgloss.NewStyle().MaxWidth(contentW).Render(ln)
+			ln = SliceColumns(ln, 0, contentW)
 		}
 		padded := " " + PadRight(ln, contentW) + " "
 		if lipgloss.Width(padded) > innerW {
-			padded = lipgloss.NewStyle().MaxWidth(innerW).Render(padded)
+			padded = SliceColumns(padded, 0, innerW)
 		}
 		rows = append(rows, bSty.Render(vt)+PadRight(padded, innerW)+bSty.Render(vt))
 	}
@@ -147,11 +220,11 @@ func TitledBox(title, rightMeta, body string, width, height int, borderCol, titl
 	return strings.Join(rows, "\n")
 }
 
-// GradientColor maps t in [0, 1] along a smooth btop emerald -> cyan -> amber -> red ramp.
+// GradientColor maps t in [0, 1] along an emerald -> cyan -> amber -> red ramp.
 // If higherIsBetter is true, 1.0 is green and 0.0 is red; otherwise 0.0 is green and 1.0 is red.
 func GradientColor(t float64, higherIsBetter bool) lipgloss.Color {
 	if math.IsNaN(t) || math.IsInf(t, 0) {
-		return ColMuted
+		return lipgloss.Color("#94a3b8")
 	}
 	if t < 0 {
 		t = 0
@@ -162,7 +235,6 @@ func GradientColor(t float64, higherIsBetter bool) lipgloss.Color {
 	if higherIsBetter {
 		t = 1.0 - t
 	}
-	// Stops: 0.0=#34d399 (green), 0.35=#38bdf8 (cyan), 0.70=#fbbf24 (amber), 1.0=#f87171 (red)
 	type rgb struct{ r, g, b float64 }
 	stops := []struct {
 		p float64
@@ -182,11 +254,11 @@ func GradientColor(t float64, higherIsBetter bool) lipgloss.Color {
 			return lipgloss.Color(fmt.Sprintf("#%02x%02x%02x", r, g, b))
 		}
 	}
-	return ColRed
+	return lipgloss.Color("#f87171")
 }
 
 // GradientBar renders a segmented semantic color-ramped progress/utilization bar.
-func GradientBar(ratio float64, width int, higherIsBetter bool, ascii bool) string {
+func GradientBar(ratio float64, width int, higherIsBetter bool, th Theme, ascii bool) string {
 	if width < 2 {
 		width = 2
 	}
@@ -211,14 +283,13 @@ func GradientBar(ratio float64, width int, higherIsBetter bool, ascii bool) stri
 		b.WriteString(lipgloss.NewStyle().Foreground(col).Render(fillCh))
 	}
 	if filled < width {
-		b.WriteString(lipgloss.NewStyle().Foreground(ColDim).Render(strings.Repeat(emptyCh, width-filled)))
+		b.WriteString(lipgloss.NewStyle().Foreground(th.Dim).Render(strings.Repeat(emptyCh, width-filled)))
 	}
 	return b.String()
 }
 
-// BrailleLineChart draws a btop-style 2x4 sub-pixel Unicode Braille chart (with ASCII fallback).
-// highlightIdx highlights the selected layer column with a vertical marker.
-func BrailleLineChart(values []float64, minV, maxV float64, width, height, highlightIdx int, ascii bool) string {
+// BrailleLineChart draws a 2x4 sub-pixel Unicode Braille line/area chart (with ASCII fallback).
+func BrailleLineChart(values []float64, minV, maxV float64, width, height, highlightIdx int, th Theme, ascii bool) string {
 	if width < 4 {
 		width = 4
 	}
@@ -226,14 +297,13 @@ func BrailleLineChart(values []float64, minV, maxV float64, width, height, highl
 		height = 2
 	}
 	if len(values) == 0 {
-		return lipgloss.NewStyle().Foreground(ColDim).Render("No data")
+		return lipgloss.NewStyle().Foreground(th.Dim).Render("No data")
 	}
 	if maxV <= minV {
 		maxV = minV + 1.0
 	}
-
 	if ascii {
-		return renderASCIILineChart(values, minV, maxV, width, height, highlightIdx)
+		return renderASCIILineChart(values, minV, maxV, width, height, highlightIdx, th)
 	}
 
 	pxW := width * 2
@@ -285,9 +355,6 @@ func BrailleLineChart(values []float64, minV, maxV float64, width, height, highl
 		}
 	}
 
-	// Braille dot bit mapping:
-	// left col (dx=0): rows 0..3 -> bits 0,1,2,6 (0x01,0x02,0x04,0x40)
-	// right col (dx=1): rows 0..3 -> bits 3,4,5,7 (0x08,0x10,0x20,0x80)
 	dotBits := [4][2]rune{
 		{0x01, 0x08},
 		{0x02, 0x10},
@@ -314,7 +381,7 @@ func BrailleLineChart(values []float64, minV, maxV float64, width, height, highl
 				if mask == 0 {
 					ch = '┆'
 				}
-				sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#ffffff")).Bold(true).Render(string(ch)))
+				sb.WriteString(lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render(string(ch)))
 			} else if mask == 0 {
 				sb.WriteString(" ")
 			} else {
@@ -326,7 +393,7 @@ func BrailleLineChart(values []float64, minV, maxV float64, width, height, highl
 	return strings.Join(rows, "\n")
 }
 
-func renderASCIILineChart(values []float64, minV, maxV float64, width, height, highlightIdx int) string {
+func renderASCIILineChart(values []float64, minV, maxV float64, width, height, highlightIdx int, th Theme) string {
 	hlCol := -1
 	if highlightIdx >= 0 && highlightIdx < len(values) && len(values) > 1 {
 		hlCol = int(math.Round(float64(highlightIdx) / float64(len(values)-1) * float64(width-1)))
@@ -343,9 +410,9 @@ func renderASCIILineChart(values []float64, minV, maxV float64, width, height, h
 			v := values[idx]
 			if c == hlCol {
 				if v >= rowThresh {
-					sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#ffffff")).Bold(true).Render("*"))
+					sb.WriteString(lipgloss.NewStyle().Foreground(th.Text).Bold(true).Render("*"))
 				} else {
-					sb.WriteString(lipgloss.NewStyle().Foreground(ColDim).Render("|"))
+					sb.WriteString(lipgloss.NewStyle().Foreground(th.Dim).Render("|"))
 				}
 			} else if v >= rowThresh {
 				col := GradientColor((v-minV)/(maxV-minV), true)
@@ -359,8 +426,8 @@ func renderASCIILineChart(values []float64, minV, maxV float64, width, height, h
 	return strings.Join(rows, "\n")
 }
 
-// DualHistogramChart renders overlaid FP32 (cyan) vs Dequantized INT8 (amber) density bars.
-func DualHistogramChart(fp32, int8Hist []float64, width, height int, ascii bool) string {
+// DualHistogramChart renders overlaid FP32 vs Dequantized INT8 density bars.
+func DualHistogramChart(fp32, int8Hist []float64, width, height int, th Theme, ascii bool) string {
 	if width < 8 {
 		width = 8
 	}
@@ -368,7 +435,7 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, ascii bool)
 		height = 2
 	}
 	if len(fp32) == 0 {
-		return lipgloss.NewStyle().Foreground(ColDim).Render("No histogram")
+		return lipgloss.NewStyle().Foreground(th.Dim).Render("No histogram")
 	}
 
 	maxV := 1e-9
@@ -408,9 +475,9 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, ascii bool)
 
 	fNorm := resample(fp32, width)
 	qNorm := resample(int8Hist, width)
-	fpSty := lipgloss.NewStyle().Foreground(ColAccent)
-	qSty := lipgloss.NewStyle().Foreground(ColAmber)
-	bothSty := lipgloss.NewStyle().Foreground(ColGreen)
+	fpSty := lipgloss.NewStyle().Foreground(th.Accent)
+	qSty := lipgloss.NewStyle().Foreground(th.Amber)
+	bothSty := lipgloss.NewStyle().Foreground(th.Green)
 
 	var rows []string
 	for r := 0; r < height; r++ {
@@ -445,9 +512,9 @@ func DualHistogramChart(fp32, int8Hist []float64, width, height int, ascii bool)
 			case qHi && !fLo:
 				sb.WriteString(qSty.Render("█"))
 			case fHi && qLo:
-				sb.WriteString(lipgloss.NewStyle().Foreground(ColAccent).Background(ColAmber).Render("▀"))
+				sb.WriteString(lipgloss.NewStyle().Foreground(th.Accent).Background(th.Amber).Render("▀"))
 			case qHi && fLo:
-				sb.WriteString(lipgloss.NewStyle().Foreground(ColAmber).Background(ColAccent).Render("▀"))
+				sb.WriteString(lipgloss.NewStyle().Foreground(th.Amber).Background(th.Accent).Render("▀"))
 			case fLo && qLo:
 				sb.WriteString(bothSty.Render("▄"))
 			case fLo:
@@ -474,4 +541,158 @@ func CenterOverlay(modal string, width, height int) string {
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, modal,
 		lipgloss.WithWhitespaceChars(" "),
 	)
+}
+
+// SliceColumns extracts visual columns [start, end) from an ANSI-styled line safely.
+// Wide CJK characters that straddle a boundary are replaced with spaces to preserve alignment.
+// Any open CSI SGR sequence is reset at the end of the slice.
+func SliceColumns(s string, start, end int) string {
+	if end <= start {
+		return ""
+	}
+	if start < 0 {
+		start = 0
+	}
+	var out strings.Builder
+	var activeSGR strings.Builder
+	col := 0
+	wroteAny := false
+	inTarget := false
+
+	i := 0
+	n := len(s)
+	for i < n {
+		if s[i] == '\x1b' && i+1 < n && s[i+1] == '[' {
+			j := i + 2
+			for j < n && !((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+				j++
+			}
+			if j < n {
+				seq := s[i : j+1]
+				if s[j] == 'm' {
+					if seq == "\x1b[0m" || seq == "\x1b[m" {
+						activeSGR.Reset()
+					} else {
+						activeSGR.WriteString(seq)
+					}
+					if inTarget {
+						out.WriteString(seq)
+					}
+				}
+				i = j + 1
+				continue
+			}
+		}
+
+		// Decode next UTF-8 rune
+		r, size := decodeRuneAt(s, i)
+		i += size
+		rw := lipgloss.Width(string(r))
+		if rw == 0 {
+			if inTarget && col < end {
+				out.WriteRune(r)
+			}
+			continue
+		}
+		runeEnd := col + rw
+		if runeEnd <= start {
+			col = runeEnd
+			continue
+		}
+		if col >= end {
+			break
+		}
+		if !inTarget {
+			inTarget = true
+			if activeSGR.Len() > 0 {
+				out.WriteString(activeSGR.String())
+			}
+		}
+		if col < start && runeEnd > start {
+			// Wide glyph starts before start: emit trailing spaces inside [start, runeEnd)
+			fill := runeEnd - start
+			if runeEnd > end {
+				fill = end - start
+			}
+			out.WriteString(strings.Repeat(" ", fill))
+			wroteAny = true
+		} else if runeEnd > end {
+			// Wide glyph overflows end: emit spaces up to end
+			out.WriteString(strings.Repeat(" ", end-col))
+			wroteAny = true
+		} else {
+			out.WriteRune(r)
+			wroteAny = true
+		}
+		col = runeEnd
+	}
+	if wroteAny && activeSGR.Len() > 0 {
+		out.WriteString("\x1b[0m")
+	}
+	return out.String()
+}
+
+func decodeRuneAt(s string, i int) (rune, int) {
+	b := s[i]
+	if b < 0x80 {
+		return rune(b), 1
+	}
+	for _, r := range s[i:] {
+		return r, len(string(r))
+	}
+	return 0, 1
+}
+
+// PlaceOverlay composites overlay on top of bg at column x, row y within bgW x bgH.
+func PlaceOverlay(bg, overlay string, x, y, bgW, bgH int) string {
+	bgLines := strings.Split(bg, "\n")
+	if bgH <= 0 {
+		bgH = len(bgLines)
+	}
+	for len(bgLines) < bgH {
+		bgLines = append(bgLines, "")
+	}
+	if len(bgLines) > bgH {
+		bgLines = bgLines[:bgH]
+	}
+
+	ovLines := strings.Split(overlay, "\n")
+	ovW := 0
+	for _, l := range ovLines {
+		if w := lipgloss.Width(l); w > ovW {
+			ovW = w
+		}
+	}
+	if x+ovW > bgW {
+		x = bgW - ovW
+	}
+	if x < 0 {
+		x = 0
+	}
+	if y+len(ovLines) > bgH {
+		y = bgH - len(ovLines)
+	}
+	if y < 0 {
+		y = 0
+	}
+
+	for r, ov := range ovLines {
+		row := y + r
+		if row < 0 || row >= bgH {
+			continue
+		}
+		base := bgLines[row]
+		left := SliceColumns(base, 0, x)
+		if lw := lipgloss.Width(left); lw < x {
+			left += strings.Repeat(" ", x-lw)
+		}
+		wOv := lipgloss.Width(ov)
+		rightStart := x + wOv
+		right := ""
+		if rightStart < bgW {
+			right = SliceColumns(base, rightStart, bgW)
+		}
+		bgLines[row] = left + "\x1b[0m" + ov + "\x1b[0m" + right
+	}
+	return strings.Join(bgLines, "\n")
 }
