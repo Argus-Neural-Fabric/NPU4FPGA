@@ -74,6 +74,10 @@ void TargetRegistry::register_backend(std::shared_ptr<TargetBackend> backend) {
 const TargetBackend* TargetRegistry::find(const std::string& id) const {
     for (const auto& b : backends_) {
         if (b->id() == id) return b.get();
+        if (b->id() == "kv260" &&
+            (id == "k26" || id == "k26_som" || id == "xck26" || id == "kr260")) {
+            return b.get();
+        }
     }
     return nullptr;
 }
@@ -105,7 +109,7 @@ namespace {
 class Kv260Backend : public TargetBackend {
 public:
     std::string id() const override { return "kv260"; }
-    std::string display_name() const override { return "AMD Kria KV260 (ANF-ISA v1, up to 300 MHz)"; }
+    std::string display_name() const override { return "AMD Kria K26 SOM (XCK26 · KV260/KR260, ANF-ISA v1)"; }
     std::string isa_name() const override { return version::kIsaName; }
     std::string min_hw_version() const override { return version::kHwAbiMin; }
     std::string arch_version() const override { return "1.1"; }
