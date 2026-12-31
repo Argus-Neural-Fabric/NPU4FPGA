@@ -32,8 +32,9 @@ func (f fakeLoc) TFallback(key, def string, vars ...map[string]any) string {
 	}
 	return text
 }
-func (f fakeLoc) Active() string      { return "en-US" }
-func (f fakeLoc) CycleLocale() string { return "en-US" }
+func (f fakeLoc) Active() string           { return "en-US" }
+func (f fakeLoc) SetLocale(_ string) bool  { return true }
+func (f fakeLoc) CycleLocale() string      { return "en-US" }
 
 type dummyPage struct {
 	id   string

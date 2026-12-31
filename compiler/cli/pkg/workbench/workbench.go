@@ -179,8 +179,98 @@ func (w *Workbench) Theme() Theme {
 	return themes[w.themeIdx]
 }
 
-func (w *Workbench) ASCIIMode() bool       { return w.asciiMode }
-func (w *Workbench) SetASCIIMode(a bool)   { w.asciiMode = a }
+func (w *Workbench) ASCIIMode() bool     { return w.asciiMode }
+func (w *Workbench) SetASCIIMode(a bool) { w.asciiMode = a }
+
+// ThemeID returns the ID of the currently active color theme.
+func (w *Workbench) ThemeID() string { return w.Theme().ID }
+
+// SetThemeByID activates the built-in theme with the matching ID. Returns false if unknown.
+func (w *Workbench) SetThemeByID(id string) bool {
+	for i, th := range Themes() {
+		if th.ID == id {
+			w.themeIdx = i
+			w.savedThemeIdx = i
+			w.themeCursor = i
+			return true
+		}
+	}
+	return false
+}
+
+// ShowNavigator reports whether the left Flow Navigator panel is visible.
+func (w *Workbench) ShowNavigator() bool { return w.showNavigator }
+
+// SetShowNavigator shows or hides the left Flow Navigator panel.
+func (w *Workbench) SetShowNavigator(v bool) {
+	w.showNavigator = v
+	w.focusMode = false
+}
+
+// ConsoleMode returns the current bottom log drawer mode.
+func (w *Workbench) ConsoleMode() ConsoleMode { return w.consoleMode }
+
+// SetConsoleMode sets the bottom log drawer mode.
+func (w *Workbench) SetConsoleMode(m ConsoleMode) {
+	if m < ConsoleHidden || m > ConsoleExpanded {
+		return
+	}
+	w.consoleMode = m
+	w.focusMode = false
+}
+
+// ConsoleModeName formats a ConsoleMode as its persistent config string.
+func ConsoleModeName(m ConsoleMode) string {
+	switch m {
+	case ConsoleHidden:
+		return "hidden"
+	case ConsoleDocked:
+		return "docked"
+	case ConsoleExpanded:
+		return "expanded"
+	default:
+		return "collapsed"
+	}
+}
+
+// ParseConsoleMode parses a persistent config string into a ConsoleMode.
+func ParseConsoleMode(s string) (ConsoleMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "hidden", "off":
+		return ConsoleHidden, true
+	case "collapsed", "1l":
+		return ConsoleCollapsed, true
+	case "docked", "7l":
+		return ConsoleDocked, true
+	case "expanded", "max":
+		return ConsoleExpanded, true
+	default:
+		return ConsoleCollapsed, false
+	}
+}
+
+// MouseEnabled reports whether mouse capture is currently enabled.
+func (w *Workbench) MouseEnabled() bool { return w.mouseEnabled }
+
+// SetMouseEnabled updates mouse capture state and returns the Bubble Tea command when changed.
+func (w *Workbench) SetMouseEnabled(v bool) tea.Cmd {
+	if w.mouseEnabled == v {
+		return nil
+	}
+	w.mouseEnabled = v
+	if w.mouseEnabled {
+		return tea.EnableMouseCellMotion
+	}
+	return tea.DisableMouse
+}
+
+// SetActiveLocale switches the active UI locale via the configured Translator.
+func (w *Workbench) SetActiveLocale(code string) bool {
+	if w.cfg.Loc == nil {
+		return false
+	}
+	return w.cfg.Loc.SetLocale(code)
+}
 func (w *Workbench) Loc() Translator       { return w.cfg.Loc }
 func (w *Workbench) Bus() *EventBus        { return w.bus }
 func (w *Workbench) Width() int            { return w.width }

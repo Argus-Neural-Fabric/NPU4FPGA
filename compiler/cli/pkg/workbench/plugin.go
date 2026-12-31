@@ -11,6 +11,7 @@ type Translator interface {
 	T(key string, vars ...map[string]any) string
 	TFallback(key, defaultLabel string, vars ...map[string]any) string
 	Active() string
+	SetLocale(code string) bool
 	CycleLocale() string
 }
 
