@@ -119,6 +119,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-param":                 true,
 		"--threads":              true,
 		"-threads":               true,
+		"--ooc-mem-mb":           true,
+		"-ooc-mem-mb":            true,
 	}
 
 	var flagArgs []string
@@ -239,6 +241,7 @@ func main() {
 	hwManifest := fs.String("hw-manifest", "", "Hardware fingerprint manifest (.hw_manifest.json)")
 	threadsFlag := fs.Int("threads", 0, "CPU worker threads for quantization (0=auto, 1..32)")
 	noOOCFlag := fs.Bool("no-ooc", false, "Disable OOC multi-core parallelism for sensitivity/multi-sample/solver stages")
+	oocMemMBFlag := fs.Int("ooc-mem-mb", 0, "OOC memory cap in MB (0=default 512, 64..8192)")
 	ignoreCompat := fs.Bool("ignore-compat", false, "Override compatibility gates with loud warnings")
 	asJSON := fs.Bool("json", false, "Print machine-readable JSON output")
 	showVerFlag := fs.Bool("version", false, "Print version information")
@@ -367,6 +370,13 @@ func main() {
 		client.OOCDisabled = *noOOCFlag
 	} else if cfgRes.Effective.Settings.OOCParallel != nil {
 		client.OOCDisabled = !*cfgRes.Effective.Settings.OOCParallel
+	}
+	if visited["ooc-mem-mb"] {
+		if *oocMemMBFlag == 0 || (*oocMemMBFlag >= 64 && *oocMemMBFlag <= 8192) {
+			client.OOCMemMB = *oocMemMBFlag
+		}
+	} else if cfgRes.Effective.Settings.OOCMemMB != nil {
+		client.OOCMemMB = *cfgRes.Effective.Settings.OOCMemMB
 	}
 
 	switch sub {
@@ -768,6 +778,10 @@ func main() {
 		if visited["no-ooc"] {
 			model.Session.OOCParallel = !*noOOCFlag
 			client.OOCDisabled = *noOOCFlag
+		}
+		if visited["ooc-mem-mb"] && (*oocMemMBFlag == 0 || (*oocMemMBFlag >= 64 && *oocMemMBFlag <= 8192)) {
+			model.Session.OOCMemMB = *oocMemMBFlag
+			client.OOCMemMB = *oocMemMBFlag
 		}
 		if *projectPath != "" {
 			_ = model.OpenProjectPath(*projectPath)

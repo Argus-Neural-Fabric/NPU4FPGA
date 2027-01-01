@@ -42,6 +42,7 @@ type SettingsConfig struct {
 	AutoSaveProject  *bool   `json:"auto_save_project"`
 	Threads          *int    `json:"threads"`
 	OOCParallel      *bool   `json:"ooc_parallel"`
+	OOCMemMB         *int    `json:"ooc_mem_mb"`
 }
 
 // ViewConfig corresponds to the top-bar View menu and Home banner contextual menu.
@@ -208,6 +209,7 @@ var knownSchemaMap = map[string]any{
 		"auto_save_project":  nil,
 		"threads":            nil,
 		"ooc_parallel":       nil,
+		"ooc_mem_mb":         nil,
 	},
 	"view": map[string]any{
 		"navigator_panel": nil,
@@ -321,6 +323,10 @@ func validateConfig(cfg *CompilerConfig, label, path string, warnings *[]string)
 		*warnings = append(*warnings, fmt.Sprintf("%s config invalid settings.threads=%d (%s); must be in [0, 32] (ignored)", label, *cfg.Settings.Threads, path))
 		cfg.Settings.Threads = nil
 	}
+	if cfg.Settings.OOCMemMB != nil && *cfg.Settings.OOCMemMB != 0 && (*cfg.Settings.OOCMemMB < 64 || *cfg.Settings.OOCMemMB > 8192) {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid settings.ooc_mem_mb=%d (%s); must be 0 or in [64, 8192] (ignored)", label, *cfg.Settings.OOCMemMB, path))
+		cfg.Settings.OOCMemMB = nil
+	}
 }
 
 func mergeStr(dst **string, src *string) {
@@ -359,6 +365,7 @@ func mergeConfig(dst *CompilerConfig, src *CompilerConfig) {
 	mergeBool(&dst.Settings.AutoSaveProject, src.Settings.AutoSaveProject)
 	mergeInt(&dst.Settings.Threads, src.Settings.Threads)
 	mergeBool(&dst.Settings.OOCParallel, src.Settings.OOCParallel)
+	mergeInt(&dst.Settings.OOCMemMB, src.Settings.OOCMemMB)
 
 	mergeBool(&dst.View.NavigatorPanel, src.View.NavigatorPanel)
 	mergeStr(&dst.View.LogDrawerMode, src.View.LogDrawerMode)
@@ -446,7 +453,8 @@ func RenderTemplate(cfg *CompilerConfig) []byte {
 	fmt.Fprintf(&b, "    \"ignore_compat_gate\": %s, // 忽略兼容门禁 (ignore compat gate): true | false\n", fmtBool(c.Settings.IgnoreCompatGate))
 	fmt.Fprintf(&b, "    \"auto_save_project\": %s,  // 自动保存工程 (auto-save project): true | false\n", fmtBool(c.Settings.AutoSaveProject))
 	fmt.Fprintf(&b, "    \"threads\": %s,            // CPU 并行线程数 (threads): 0=自动 | 1..32\n", fmtInt(c.Settings.Threads))
-	fmt.Fprintf(&b, "    \"ooc_parallel\": %s        // OOC 多核并行 (OOC parallel, 敏感度/多样本/求解器): true | false (默认 true)\n", fmtBool(c.Settings.OOCParallel))
+	fmt.Fprintf(&b, "    \"ooc_parallel\": %s,       // OOC 多核并行 (OOC parallel, 敏感度/多样本/求解器): true | false (默认 true)\n", fmtBool(c.Settings.OOCParallel))
+	fmt.Fprintf(&b, "    \"ooc_mem_mb\": %s          // OOC 内存上限 MB (OOC memory cap): 0=默认 512 | 64..8192\n", fmtInt(c.Settings.OOCMemMB))
 	b.WriteString("  },\n\n")
 
 	b.WriteString("  // 视图 (View) & 首页横幅 (Home Banner)\n")

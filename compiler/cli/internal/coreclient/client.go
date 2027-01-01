@@ -21,6 +21,7 @@ type Client struct {
 	CoreBin     string
 	Threads     int  // 0 = auto (hardware concurrency); 1..32 = explicit ANF_THREADS
 	OOCDisabled bool // false (default) = ANF_OOC=1; true = ANF_OOC=0
+	OOCMemMB    int  // 0 = default (512 MB); 64..8192 = explicit ANF_OOC_MEM_MB
 }
 
 func (c *Client) applyEnv(cmd *exec.Cmd) {
@@ -28,9 +29,9 @@ func (c *Client) applyEnv(cmd *exec.Cmd) {
 		return
 	}
 	base := os.Environ()
-	env := make([]string, 0, len(base)+2)
+	env := make([]string, 0, len(base)+3)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "ANF_THREADS=") || strings.HasPrefix(kv, "ANF_OOC=") {
+		if strings.HasPrefix(kv, "ANF_THREADS=") || strings.HasPrefix(kv, "ANF_OOC=") || strings.HasPrefix(kv, "ANF_OOC_MEM_MB=") {
 			continue
 		}
 		env = append(env, kv)
@@ -42,6 +43,9 @@ func (c *Client) applyEnv(cmd *exec.Cmd) {
 		env = append(env, "ANF_OOC=0")
 	} else {
 		env = append(env, "ANF_OOC=1")
+	}
+	if c.OOCMemMB >= 64 && c.OOCMemMB <= 8192 {
+		env = append(env, fmt.Sprintf("ANF_OOC_MEM_MB=%d", c.OOCMemMB))
 	}
 	cmd.Env = env
 }

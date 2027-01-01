@@ -1069,14 +1069,28 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 		if m.Session.Threads != 12 {
 			t.Fatalf("H=%d: expected custom input '12' to set Threads=12, got %d", h, m.Session.Threads)
 		}
-		// Click Done/Close row (relY == 10)
-		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 10, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		// Click OOC memory cap row (relY == 9), type "1024", Enter
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 9, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		for _, r := range "1024" {
+			m.Update(keyRune(r))
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if m.Session.OOCMemMB != 1024 || (m.Session.Client != nil && m.Session.Client.OOCMemMB != 1024) {
+			t.Fatalf("H=%d: expected OOCMemMB=1024 after typing '1024', got session=%d", h, m.Session.OOCMemMB)
+		}
+		// Click Done/Close row (relY == 11)
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 11, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 		if strings.Contains(workbench.StripANSI(m.View()), "CPU 并行与 OOC 设置") {
 			t.Fatalf("H=%d: expected clicking Done row to close modal", h)
 		}
 	}
-	// Restore auto (0) for subsequent checks
+	// Restore auto (0) and default OOC mem cap (0) for subsequent checks
 	m.Session.Threads = 0
+	m.Session.OOCMemMB = 0
+	if m.Session.Client != nil {
+		m.Session.Client.Threads = 0
+		m.Session.Client.OOCMemMB = 0
+	}
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
 
 	// 4c. Vivado prerequisite inspect gate & inspected_sha256 cache

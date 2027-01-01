@@ -78,6 +78,7 @@ type CompilerSession struct {
 	ProjectCompat       *project.CompatEval
 	Threads             int  // 0 = auto; 1..32 = explicit ANF_THREADS
 	OOCParallel         bool // true (default) = ANF_OOC=1; false = ANF_OOC=0
+	OOCMemMB            int  // 0 = default (512 MB); 64..8192 = explicit ANF_OOC_MEM_MB
 	InspectedSHA256     string
 	PendingAfterInspect func() tea.Cmd
 	CheckPrereqInspect  func(onContinue func() tea.Cmd) bool
@@ -91,6 +92,8 @@ type CompilerSession struct {
 	ThreadsCursor int
 	ThreadsEdit   bool
 	ThreadsBuf    string
+	OOCMemEdit    bool
+	OOCMemBuf     string
 }
 
 func (s *CompilerSession) CurrentTarget() *coreclient.TargetSchema {
@@ -497,23 +500,24 @@ func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.Cus
 }
 
 func threadsModalSize(w, h int) (mw, mh int) {
-	mw = minInt(68, maxInt(48, w-6))
-	mh = 14 // 12 body lines + 2 border rows
+	mw = minInt(70, maxInt(50, w-6))
+	mh = 15 // 13 body lines + 2 border rows
 	if mh > h-2 {
 		mh = maxInt(10, h-2)
 	}
 	return mw, mh
 }
 
-// ThreadsModal returns a floating selector modal for CPU worker threads and OOC parallelism.
+// ThreadsModal returns a floating selector modal for CPU worker threads, OOC mode, and OOC memory cap.
 func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.CustomModal {
 	presets := []int{0, 1, 2, 4, 8, 16}
-	const itemCount = 9 // 0..5 presets, 6 custom, 7 OOC toggle, 8 done
+	const itemCount = 10 // 0..5 presets, 6 custom threads, 7 OOC toggle, 8 OOC mem cap, 9 done
 
 	syncClient := func() {
 		if s.Client != nil {
 			s.Client.Threads = s.Threads
 			s.Client.OOCDisabled = !s.OOCParallel
+			s.Client.OOCMemMB = s.OOCMemMB
 		}
 	}
 	applyThreads := func(n int) {
@@ -531,6 +535,18 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 			host.Log("CPU threads set to " + strconv.Itoa(n))
 		}
 	}
+	applyOOCMem := func(mb int) {
+		if mb != 0 && (mb < 64 || mb > 8192) {
+			return
+		}
+		s.OOCMemMB = mb
+		syncClient()
+		if mb == 0 {
+			host.Log("OOC memory cap set to default (512 MB)")
+		} else {
+			host.Log("OOC memory cap set to " + strconv.Itoa(mb) + " MB")
+		}
+	}
 	toggleOOC := func() {
 		s.OOCParallel = !s.OOCParallel
 		syncClient()
@@ -545,14 +561,23 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 		switch {
 		case idx >= 0 && idx < len(presets):
 			s.ThreadsEdit = false
+			s.OOCMemEdit = false
 			applyThreads(presets[idx])
 		case idx == 6:
+			s.OOCMemEdit = false
 			s.ThreadsEdit = true
 			s.ThreadsBuf = ""
 		case idx == 7:
+			s.ThreadsEdit = false
+			s.OOCMemEdit = false
 			toggleOOC()
 		case idx == 8:
 			s.ThreadsEdit = false
+			s.OOCMemEdit = true
+			s.OOCMemBuf = ""
+		case idx == 9:
+			s.ThreadsEdit = false
+			s.OOCMemEdit = false
 			host.CloseModal()
 		}
 	}
@@ -562,12 +587,12 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
 			switch msg.Button {
 			case tea.MouseButtonWheelUp:
-				if !s.ThreadsEdit && s.ThreadsCursor > 0 {
+				if !s.ThreadsEdit && !s.OOCMemEdit && s.ThreadsCursor > 0 {
 					s.ThreadsCursor--
 				}
 				return nil
 			case tea.MouseButtonWheelDown:
-				if !s.ThreadsEdit && s.ThreadsCursor < itemCount-1 {
+				if !s.ThreadsEdit && !s.OOCMemEdit && s.ThreadsCursor < itemCount-1 {
 					s.ThreadsCursor++
 				}
 				return nil
@@ -580,12 +605,14 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 			// Click outside closes modal
 			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
 				s.ThreadsEdit = false
+				s.OOCMemEdit = false
 				host.CloseModal()
 				return nil
 			}
 			// Top-right Esc label on border row
 			if msg.Y == my && msg.X >= mx+mw-7 {
 				s.ThreadsEdit = false
+				s.OOCMemEdit = false
 				host.CloseModal()
 				return nil
 			}
@@ -597,8 +624,10 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 				activateItem(6)
 			case relY == 8:
 				activateItem(7)
-			case relY == 10:
+			case relY == 9:
 				activateItem(8)
+			case relY == 11:
+				activateItem(9)
 			}
 			return nil
 		},
@@ -626,6 +655,35 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 					for _, r := range msg.Runes {
 						if r >= '0' && r <= '9' && len(s.ThreadsBuf) < 2 {
 							s.ThreadsBuf += string(r)
+						}
+					}
+					return true, nil
+				}
+				return true, nil
+			}
+			if s.OOCMemEdit {
+				switch msg.Type {
+				case tea.KeyEsc:
+					s.OOCMemEdit = false
+					return true, nil
+				case tea.KeyEnter:
+					raw := strings.TrimSpace(s.OOCMemBuf)
+					if raw == "0" {
+						applyOOCMem(0)
+					} else if mb, err := strconv.Atoi(raw); err == nil && mb >= 64 && mb <= 8192 {
+						applyOOCMem(mb)
+					}
+					s.OOCMemEdit = false
+					return true, nil
+				case tea.KeyBackspace, tea.KeyDelete:
+					if len(s.OOCMemBuf) > 0 {
+						s.OOCMemBuf = s.OOCMemBuf[:len(s.OOCMemBuf)-1]
+					}
+					return true, nil
+				case tea.KeyRunes:
+					for _, r := range msg.Runes {
+						if r >= '0' && r <= '9' && len(s.OOCMemBuf) < 4 {
+							s.OOCMemBuf += string(r)
 						}
 					}
 					return true, nil
@@ -674,7 +732,7 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 				return fg(th.Text, false).Render(line)
 			}
 
-			lines := make([]string, 0, 12)
+			lines := make([]string, 0, 13)
 			for i, p := range presets {
 				isAct := (s.Threads == p) || (p == 0 && s.Threads <= 0)
 				label := s.Loc.T("cpu.cores", map[string]any{"n": p})
@@ -709,10 +767,20 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 			}
 			oocLine := fmt.Sprintf("%s : %s", s.Loc.T("cpu.ooc_label"), oocState)
 			lines = append(lines, styleRow(7, oocLine, s.OOCParallel))
+
+			memVal := s.Loc.T("cpu.ooc_mem_default")
+			if s.OOCMemEdit {
+				memVal = s.OOCMemBuf + "▏  (" + s.Loc.T("cpu.ooc_mem_hint") + ")"
+			} else if s.OOCMemMB >= 64 && s.OOCMemMB <= 8192 {
+				memVal = s.Loc.T("cpu.ooc_mem_mb", map[string]any{"n": s.OOCMemMB})
+			}
+			memLine := fmt.Sprintf("%s : %s", s.Loc.T("cpu.ooc_mem_label"), memVal)
+			lines = append(lines, styleRow(8, memLine, s.OOCMemMB >= 64))
+
 			lines = append(lines, fg(th.Dim, false).Render(workbench.Truncate("  "+s.Loc.T("cpu.ooc_desc"), innerW)))
 
 			doneText := "[✓ " + s.Loc.T("cpu.btn_done") + "]"
-			lines = append(lines, styleRow(8, doneText, false))
+			lines = append(lines, styleRow(9, doneText, false))
 			lines = append(lines, fg(th.Dim, false).Render(workbench.Truncate("  "+s.Loc.T("cpu.modal_hint"), innerW)))
 
 			box := workbench.TitledBox(s.Loc.T("cpu.modal_title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)

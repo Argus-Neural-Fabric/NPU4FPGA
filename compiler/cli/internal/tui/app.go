@@ -44,6 +44,12 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		Params:          make(map[string]any),
 		CompatBundleDir: initialOut,
 		OOCParallel:     client == nil || !client.OOCDisabled,
+		OOCMemMB: func() int {
+			if client != nil {
+				return client.OOCMemMB
+			}
+			return 0
+		}(),
 	}
 	if initialONNX != "" {
 		s.SetONNXPath(initialONNX)
@@ -245,6 +251,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					return thTxt + "·" + oocTxt
 				}(), Run: func() tea.Cmd {
 					s.ThreadsEdit = false
+					s.OOCMemEdit = false
 					m.WB.OpenCustomModal("threads")
 					return nil
 				}},
