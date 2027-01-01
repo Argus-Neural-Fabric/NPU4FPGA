@@ -133,6 +133,9 @@ func ExportPackage(projectDir string, m *Manifest, opts ExportOptions) (ExportSu
 	if exp.ProjectSchemaVersion == 0 {
 		exp.ProjectSchemaVersion = ProjectSchemaVersion
 	}
+	if strings.TrimSpace(exp.Tool) == "" {
+		exp.Tool = ToolName
+	}
 	exp.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
 	// Always bundle existing quantization snapshot files inside quant_out/.

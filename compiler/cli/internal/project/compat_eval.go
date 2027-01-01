@@ -101,6 +101,16 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 		return eval
 	}
 
+	if strings.TrimSpace(m.Tool) == "" {
+		eval.add(SeveritySevere, "TOOL_MISSING",
+			fmt.Sprintf("Project manifest is missing required 'tool' field (expected %q).", ToolName))
+		eval.RecommendRebuild = true
+	} else if m.Tool != ToolName {
+		eval.add(SeveritySevere, "TOOL_MISMATCH",
+			fmt.Sprintf("Project belongs to tool %q, not %q.", m.Tool, ToolName))
+		eval.RecommendRebuild = true
+	}
+
 	if m.ProjectSchemaVersion > ProjectSchemaVersion {
 		eval.add(SeveritySevere, "PROJECT_SCHEMA_NEWER",
 			fmt.Sprintf("Project schema v%d is newer than supported v%d; unknown behavior/data loss risk.",

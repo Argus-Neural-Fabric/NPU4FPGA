@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 )
 
 func TestSaveLoadBackupAndUnknownFieldPreservation(t *testing.T) {
@@ -22,6 +25,7 @@ func TestSaveLoadBackupAndUnknownFieldPreservation(t *testing.T) {
 
 	m := &Manifest{
 		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
 		Name:                 "demo_proj",
 		CreatedBy:            CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"},
 		Target:               "kv260",
@@ -34,6 +38,9 @@ func TestSaveLoadBackupAndUnknownFieldPreservation(t *testing.T) {
 	}
 	if err := SaveManifest(dir, m, false); err != nil {
 		t.Fatalf("SaveManifest failed: %v", err)
+	}
+	if ManifestFileName != "anf_compiler.proj.json" || ArchiveExt != ".anfc.zip" {
+		t.Fatalf("unexpected project constants: %q / %q", ManifestFileName, ArchiveExt)
 	}
 	if m.Model.Path != "model.onnx" {
 		t.Fatalf("expected relative model path, got %q", m.Model.Path)
@@ -54,20 +61,20 @@ func TestSaveLoadBackupAndUnknownFieldPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadManifest failed: %v", err)
 	}
-	if loadedDir != filepath.Clean(dir) {
-		t.Fatalf("unexpected project dir: %s", loadedDir)
+	if loadedDir != filepath.Clean(dir) || loaded.Tool != ToolName {
+		t.Fatalf("unexpected project dir/tool: %s / %q", loadedDir, loaded.Tool)
 	}
 	if len(unknown) != 1 || unknown[0] != "future_flag" {
 		t.Fatalf("expected unknown=[future_flag], got %v", unknown)
 	}
 
-	// Overwrite save with backup MUST create anf_project.json.bak and preserve future_flag.
+	// Overwrite save with backup MUST create anf_compiler.proj.json.bak and preserve future_flag.
 	loaded.Name = "demo_proj_v2"
 	if err := SaveManifest(dir, loaded, true); err != nil {
 		t.Fatalf("SaveManifest overwrite failed: %v", err)
 	}
 	if _, err := os.Stat(manPath + ".bak"); err != nil {
-		t.Fatalf("expected backup file anf_project.json.bak: %v", err)
+		t.Fatalf("expected backup file %s.bak: %v", ManifestFileName, err)
 	}
 	after, _ := os.ReadFile(manPath)
 	if !strings.Contains(string(after), `"future_flag"`) {
@@ -75,7 +82,7 @@ func TestSaveLoadBackupAndUnknownFieldPreservation(t *testing.T) {
 	}
 }
 
-func TestEvaluateCompatSeverities(t *testing.T) {
+func TestEvaluateCompatSeveritiesAndToolCheck(t *testing.T) {
 	dir := t.TempDir()
 	modelPath := filepath.Join(dir, "m.onnx")
 	_ = os.WriteFile(modelPath, []byte("onnx-v1"), 0o644)
@@ -84,6 +91,7 @@ func TestEvaluateCompatSeverities(t *testing.T) {
 	cur := CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"}
 	base := &Manifest{
 		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
 		CreatedBy:            cur,
 		Model:                ModelRef{Path: "m.onnx", SHA256: hash},
 	}
@@ -94,7 +102,15 @@ func TestEvaluateCompatSeverities(t *testing.T) {
 		t.Fatalf("expected SeverityOK, got %+v", evOK)
 	}
 
-	// 2. Minor version diff -> WARN + RecommendRebuild + EnableDiffBaseline
+	// 2. Wrong tool (e.g. anf-builder) -> SEVERE
+	mTool := *base
+	mTool.Tool = "anf-builder"
+	evTool := EvaluateCompat(dir, &mTool, nil, cur)
+	if evTool.Overall != SeveritySevere || !evTool.RecommendRebuild {
+		t.Fatalf("expected SeveritySevere for tool mismatch, got %+v", evTool)
+	}
+
+	// 3. Minor version diff -> WARN + RecommendRebuild + EnableDiffBaseline
 	mWarn := *base
 	mWarn.CreatedBy.CoreVersion = "1.2.0"
 	evWarn := EvaluateCompat(dir, &mWarn, nil, cur)
@@ -102,13 +118,13 @@ func TestEvaluateCompatSeverities(t *testing.T) {
 		t.Fatalf("expected SeverityWarn with rebuild+diff hints, got %+v", evWarn)
 	}
 
-	// 3. Unknown keys -> SEVERE
+	// 4. Unknown keys -> SEVERE
 	evUnk := EvaluateCompat(dir, base, []string{"quantize.new_algo"}, cur)
 	if evUnk.Overall != SeveritySevere || !evUnk.RecommendRebuild {
 		t.Fatalf("expected SeveritySevere for unknown keys, got %+v", evUnk)
 	}
 
-	// 4. Future schema -> SEVERE
+	// 5. Future schema -> SEVERE
 	mFut := *base
 	mFut.ProjectSchemaVersion = 99
 	evFut := EvaluateCompat(dir, &mFut, nil, cur)
@@ -116,7 +132,7 @@ func TestEvaluateCompatSeverities(t *testing.T) {
 		t.Fatalf("expected SeveritySevere for future schema, got %+v", evFut)
 	}
 
-	// 5. Major mismatch & ISA mismatch & SHA-256 mismatch -> SEVERE
+	// 6. Major mismatch & ISA mismatch & SHA-256 mismatch -> SEVERE
 	mMaj := *base
 	mMaj.CreatedBy.FrontendVersion = "2.0.0"
 	mMaj.CreatedBy.ISA = "ANF-ISA-v2"
@@ -124,6 +140,58 @@ func TestEvaluateCompatSeverities(t *testing.T) {
 	evMaj := EvaluateCompat(dir, &mMaj, nil, cur)
 	if evMaj.Overall != SeveritySevere || len(evMaj.Findings) < 3 {
 		t.Fatalf("expected SeveritySevere with >=3 findings, got %+v", evMaj)
+	}
+}
+
+func TestManagedWhitelistCleanAndRollingHistory(t *testing.T) {
+	dir := t.TempDir()
+	// Create managed entries + an unrelated user file
+	_ = os.MkdirAll(filepath.Join(dir, "quant_out"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, ".anf_quant_cache"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, ".history"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, ManifestFileName), []byte(`{}`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "keep_me.txt"), []byte("user data"), 0o644)
+
+	managed := ListManagedEntries(dir)
+	if len(managed) != 4 {
+		t.Fatalf("expected 4 managed entries, got %v", managed)
+	}
+	if err := CleanManagedEntries(dir); err != nil {
+		t.Fatalf("CleanManagedEntries failed: %v", err)
+	}
+	if len(ListManagedEntries(dir)) != 0 {
+		t.Fatalf("expected all managed entries removed, got %v", ListManagedEntries(dir))
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "keep_me.txt")); err != nil || string(got) != "user data" {
+		t.Fatalf("unrelated user file MUST be preserved on hard overwrite: %v %q", err, string(got))
+	}
+
+	// Rolling lightweight history cap (12 saves -> keeps latest 10, strips histograms)
+	for i := 0; i < 12; i++ {
+		rep := &quantreport.Report{
+			Summary: quantreport.Summary{ActMethod: "minmax", OutputSQNRdB: float64(20 + i), TotalLayers: 1},
+			Layers: []quantreport.LayerMetrics{
+				{OpIdx: 0, Name: "conv_0", SQNRdB: float64(20 + i), FP32Hist: []float64{1, 2, 3}, INT8Hist: []float64{1, 2, 3}},
+			},
+		}
+		if _, err := SaveLightweightHistory(dir, rep); err != nil {
+			t.Fatalf("SaveLightweightHistory #%d failed: %v", i, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	hist := ListHistory(dir)
+	if len(hist) != MaxHistoryEntries {
+		t.Fatalf("expected history capped at %d, got %d", MaxHistoryEntries, len(hist))
+	}
+	latest, err := quantreport.LoadReport(hist[0].FullPath)
+	if err != nil {
+		t.Fatalf("LoadReport history entry failed: %v", err)
+	}
+	if len(latest.Layers[0].FP32Hist) != 0 || len(latest.Layers[0].INT8Hist) != 0 {
+		t.Fatalf("expected heavy histograms stripped from lightweight history snapshot")
+	}
+	if hist[0].OutputSQNRdB != 31 {
+		t.Fatalf("expected newest history entry OutputSQNRdB=31, got %v", hist[0].OutputSQNRdB)
 	}
 }
 
@@ -141,6 +209,7 @@ func TestExportExtractLightweightAndFullPortableAndZipSlip(t *testing.T) {
 
 	m := &Manifest{
 		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
 		Name:                 "portable",
 		CreatedBy:            CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"},
 		Target:               "kv260",
@@ -166,7 +235,7 @@ func TestExportExtractLightweightAndFullPortableAndZipSlip(t *testing.T) {
 		t.Fatalf("lightweight archive must not include ONNX/calib: %+v", ls)
 	}
 	peek, err := PeekArchiveManifest(lightZip)
-	if err != nil || peek.Name != "portable" {
+	if err != nil || peek.Name != "portable" || peek.Tool != ToolName {
 		t.Fatalf("PeekArchiveManifest failed: %+v %v", peek, err)
 	}
 

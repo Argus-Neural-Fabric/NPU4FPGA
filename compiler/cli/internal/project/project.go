@@ -16,13 +16,59 @@ import (
 )
 
 const (
-	// ProjectSchemaVersion is the current anf_project.json schema version.
+	// ProjectSchemaVersion is the current anf_compiler.proj.json schema version.
 	ProjectSchemaVersion = 1
+	// ToolName uniquely identifies projects owned by ANF Compiler (vs future ANF Builder).
+	ToolName = "anf-compiler"
 	// ManifestFileName is the project manifest filename stored inside a project directory.
-	ManifestFileName = "anf_project.json"
+	ManifestFileName = "anf_compiler.proj.json"
 	// ArchiveExt is the portable project archive suffix.
-	ArchiveExt = ".anfproj.zip"
+	ArchiveExt = ".anfc.zip"
 )
+
+// ManagedSubpaths is the strict whitelist of files/directories owned by ANF Compiler inside a project dir.
+// Hard overwrite removes ONLY entries in this whitelist so unrelated user files are never touched.
+var ManagedSubpaths = []string{
+	ManifestFileName,
+	ManifestFileName + ".bak",
+	"quant_out",
+	"bundle_out",
+	".anf_quant_cache",
+	HistoryDirName,
+	"assets",
+}
+
+// ListManagedEntries returns the existing ANF-managed entries present inside projectDir.
+func ListManagedEntries(projectDir string) []string {
+	var found []string
+	if strings.TrimSpace(projectDir) == "" {
+		return found
+	}
+	for _, rel := range ManagedSubpaths {
+		if _, err := os.Stat(filepath.Join(projectDir, rel)); err == nil {
+			found = append(found, rel)
+		}
+	}
+	return found
+}
+
+// CleanManagedEntries removes ONLY whitelisted ANF-managed entries inside projectDir.
+// Unrelated user files in projectDir are strictly preserved.
+func CleanManagedEntries(projectDir string) error {
+	if strings.TrimSpace(projectDir) == "" {
+		return fmt.Errorf("project directory is empty")
+	}
+	for _, rel := range ManagedSubpaths {
+		target := filepath.Join(projectDir, rel)
+		if _, err := os.Stat(target); err != nil {
+			continue
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("remove managed entry %s: %w", rel, err)
+		}
+	}
+	return nil
+}
 
 // CompilerMeta records compiler toolchain identity and contract versions.
 type CompilerMeta struct {
@@ -100,9 +146,10 @@ type CompileSpec struct {
 	Params             map[string]any `json:"params,omitempty"`
 }
 
-// Manifest is the top-level anf_project.json representation.
+// Manifest is the top-level anf_compiler.proj.json representation.
 type Manifest struct {
 	ProjectSchemaVersion int                        `json:"project_schema_version"`
+	Tool                 string                     `json:"tool"`
 	Name                 string                     `json:"name"`
 	CreatedAt            string                     `json:"created_at"`
 	UpdatedAt            string                     `json:"updated_at"`
@@ -207,6 +254,9 @@ func SaveManifest(projectDir string, m *Manifest, createBackup bool) error {
 	if out.ProjectSchemaVersion == 0 {
 		out.ProjectSchemaVersion = ProjectSchemaVersion
 	}
+	if strings.TrimSpace(out.Tool) == "" {
+		out.Tool = ToolName
+	}
 	if out.CreatedAt == "" {
 		out.CreatedAt = now
 	}
@@ -235,6 +285,7 @@ func SaveManifest(projectDir string, m *Manifest, createBackup bool) error {
 
 var knownProjectKeys = map[string]any{
 	"project_schema_version": nil,
+	"tool":                   nil,
 	"name":                   nil,
 	"created_at":             nil,
 	"updated_at":             nil,
