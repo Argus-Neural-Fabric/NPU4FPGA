@@ -1214,6 +1214,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     qcfg.max_samples = opts.calib_max_samples;
     qcfg.bias_correction = opts.quant_bias_correction;
     qcfg.cle = opts.quant_cle;
+    qcfg.ooc_parallel = opts.ooc_parallel;
     for (const auto& spec : opts.layer_overrides) {
         qcfg.overrides.push_back(parse_layer_override_spec(spec));
     }

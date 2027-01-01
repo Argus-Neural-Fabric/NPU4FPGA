@@ -78,6 +78,7 @@ void print_usage() {
         "      --dump-outputs <out.npz>    Export dequantized & FP32 reference outputs\n"
         "      --cache-dir <dir>           Persistent incremental quantization cache dir\n"
         "      --no-cache                  Bypass cache reads and force full recompute\n"
+        "      --ooc | --no-ooc            Enable/disable OOC multi-core parallelism (default: on)\n"
         "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
         "      --target <id>               Default: kv260\n"
@@ -88,6 +89,7 @@ void print_usage() {
         "      --quant-percentile <p>      Default: 99.99\n"
         "      --quant-weight-method <wm>  per_channel_minmax|per_channel_mse\n"
         "      --calib-max-samples <n>     Cap calibration samples (0 = all)\n"
+        "      --ooc | --no-ooc            Enable/disable OOC multi-core parallelism (default: on)\n"
         "      --layer-override <spec>     Per-layer override pattern:k=v,... (repeatable)\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
@@ -239,6 +241,8 @@ int main(int argc, char** argv) {
                 else if (a == "--dump-outputs") qcfg.dump_outputs_path = require_val(argc, argv, i);
                 else if (a == "--cache-dir") qcfg.cache_dir = require_val(argc, argv, i);
                 else if (a == "--no-cache") qcfg.no_cache = true;
+                else if (a == "--ooc") qcfg.ooc_parallel = true;
+                else if (a == "--no-ooc") qcfg.ooc_parallel = false;
                 else if (a == "--json-events") json_events = true;
                 else if (a == "--json") {}
                 else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);
@@ -276,6 +280,8 @@ int main(int argc, char** argv) {
                 else if (a == "--calib-max-samples") opts.calib_max_samples = std::stoi(require_val(argc, argv, i));
                 else if (a == "--bias-correction") opts.quant_bias_correction = true;
                 else if (a == "--cle") opts.quant_cle = true;
+                else if (a == "--ooc") opts.ooc_parallel = true;
+                else if (a == "--no-ooc") opts.ooc_parallel = false;
                 else if (a == "--layer-override") opts.layer_overrides.push_back(require_val(argc, argv, i));
                 else if (a == "--dual-bank") opts.dual_bank = true;
                 else if (a == "--single-bank") opts.dual_bank = false;

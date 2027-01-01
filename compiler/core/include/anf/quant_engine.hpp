@@ -71,6 +71,7 @@ struct QuantConfig {
     std::string dump_outputs_path;  // optional .npz for dequantized & fp32 reference outputs
     std::string cache_dir;          // optional persistent incremental cache directory
     bool no_cache = false;          // force full recompute (bypass cache reads)
+    bool ooc_parallel = true;       // runtime out-of-context multi-core parallelism (not persisted in profile/cache)
     std::vector<LayerQuantOverride> overrides;
 
     JsonValue to_json() const;

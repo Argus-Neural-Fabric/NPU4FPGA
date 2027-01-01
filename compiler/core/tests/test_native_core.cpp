@@ -2835,6 +2835,199 @@ static void test_sha256_and_incremental_quant_cache() {
     std::cout << "[PASS] test_sha256_and_incremental_quant_cache (reused=" << r_late_inc.report.cache_reused_layers << "/" << kLayers << ", bc_reused=" << r_bc_inc.report.cache_reused_layers << "/" << kLayers << ")\n";
 }
 
+static void test_ooc_bit_exact_parity() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_ooc_parity";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "branch_net.onnx";
+    auto calib_path = tmp_dir / "calib4.npy";
+    auto cache_off = tmp_dir / "cache_off";
+    auto cache_on = tmp_dir / "cache_on";
+
+    constexpr int C = 32;
+    constexpr int H = 8;
+    constexpr int W = 8;
+    constexpr int N = 4;
+
+    // Build a multi-branch graph: x -> conv0 -> relu0 -> split(b0, b1);
+    // b0 -> conv_a -> relu_a; b1 -> conv_b -> relu_b; concat(a, b) -> conv_out -> relu_out
+    {
+        auto make_w = [&](int seed, int co, int ci, int kh, int kw) {
+            std::vector<float> w(static_cast<size_t>(co) * ci * kh * kw, 0.0f);
+            for (int oc = 0; oc < co; ++oc) {
+                for (int ic = 0; ic < ci; ++ic) {
+                    for (int y = 0; y < kh; ++y) {
+                        for (int x = 0; x < kw; ++x) {
+                            size_t idx = ((static_cast<size_t>(oc) * ci + ic) * kh + y) * kw + x;
+                            int h = seed * 97 + oc * 31 + ic * 13 + y * 7 + x * 3;
+                            w[idx] = ((h % 23) - 11) * 0.025f;
+                        }
+                    }
+                    if (oc < ci && kh == 1 && kw == 1) w[static_cast<size_t>(oc) * ci + oc] += 0.35f;
+                }
+            }
+            return w;
+        };
+        auto make_b = [&](int seed, int co) {
+            std::vector<float> b(static_cast<size_t>(co), 0.0f);
+            for (int oc = 0; oc < co; ++oc) b[static_cast<size_t>(oc)] = ((seed * 17 + oc * 5) % 9 - 4) * 0.01f;
+            return b;
+        };
+
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "ooc_branch_net");
+
+        auto make_attr_int = [](const std::string& name, int64_t v) {
+            std::vector<uint8_t> a;
+            pb_emit::write_str(a, 1, name);
+            pb_emit::write_int(a, 3, v);
+            pb_emit::write_int(a, 20, 2);  // INT
+            return a;
+        };
+        auto add_init_f = [&](const std::string& name, const std::vector<int64_t>& sh, const std::vector<float>& vals) {
+            auto t = pb_emit::make_float_tensor(name, sh, vals);
+            pb_emit::write_bytes(graph, 5, t.data(), t.size());
+        };
+        auto add_init_i = [&](const std::string& name, const std::vector<int64_t>& vals) {
+            std::vector<uint8_t> t;
+            pb_emit::write_int(t, 1, static_cast<int64_t>(vals.size()));
+            pb_emit::write_int(t, 2, 7);  // INT64
+            pb_emit::write_str(t, 8, name);
+            pb_emit::write_bytes(t, 9, vals.data(), vals.size() * sizeof(int64_t));
+            pb_emit::write_bytes(graph, 5, t.data(), t.size());
+        };
+
+        add_init_f("w0", {C, C, 1, 1}, make_w(1, C, C, 1, 1));
+        add_init_f("b0", {C}, make_b(1, C));
+        add_init_i("sp", {C / 2, C / 2});
+        add_init_f("wa", {C / 2, C / 2, 1, 1}, make_w(2, C / 2, C / 2, 1, 1));
+        add_init_f("ba", {C / 2}, make_b(2, C / 2));
+        add_init_f("wb", {C / 2, C / 2, 1, 1}, make_w(3, C / 2, C / 2, 1, 1));
+        add_init_f("bb", {C / 2}, make_b(3, C / 2));
+        add_init_f("wo", {C, C, 1, 1}, make_w(4, C, C, 1, 1));
+        add_init_f("bo", {C}, make_b(4, C));
+
+        auto push_node = [&](const std::vector<uint8_t>& n) {
+            pb_emit::write_bytes(graph, 1, n.data(), n.size());
+        };
+        push_node(pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"}));
+        push_node(pb_emit::make_node("Split", "split0", {"r0", "sp"}, {"s0", "s1"}, {
+            make_attr_int("axis", 1),
+        }));
+        push_node(pb_emit::make_node("Conv", "conv_a", {"s0", "wa", "ba"}, {"ca"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_a", {"ca"}, {"ra"}));
+        push_node(pb_emit::make_node("Conv", "conv_b", {"s1", "wb", "bb"}, {"cb"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_b", {"cb"}, {"rb"}));
+        push_node(pb_emit::make_node("Concat", "concat0", {"ra", "rb"}, {"cat"}, {
+            make_attr_int("axis", 1),
+        }));
+        push_node(pb_emit::make_node("Conv", "conv_out", {"cat", "wo", "bo"}, {"co"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_out", {"co"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    // Write 4-sample calibration .npy [4, C, H, W]
+    {
+        std::vector<float> xs(static_cast<size_t>(N) * C * H * W);
+        for (size_t k = 0; k < xs.size(); ++k) {
+            xs[k] = std::sin(static_cast<float>(k) * 0.17f) * 1.4f +
+                    std::cos(static_cast<float>(k) * 0.05f) * 0.4f;
+        }
+        write_npy(calib_path.string(), "<f4", {N, C, H, W}, xs.data(), xs.size() * sizeof(float));
+    }
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    QuantConfig cfg_off;
+    cfg_off.pipeline = "detection";
+    cfg_off.calib_path = calib_path.string();
+    cfg_off.act_method = ActCalibMethod::EntropyKL;
+    cfg_off.weight_method = WeightQuantMethod::PerChannelMSE;
+    cfg_off.bias_correction = true;
+    cfg_off.sensitivity_scan = true;
+    cfg_off.cache_dir = cache_off.string();
+    cfg_off.no_cache = true;
+    cfg_off.ooc_parallel = false;
+
+    QuantConfig cfg_on = cfg_off;
+    cfg_on.cache_dir = cache_on.string();
+    cfg_on.ooc_parallel = true;
+
+    auto r_off = run_quantization(model, shapes, cfg_off, onnx_path.string());
+    auto r_on = run_quantization(model, shapes, cfg_on, onnx_path.string());
+
+    ANF_CHECK(r_off.report.sensitivity_scanned);
+    ANF_CHECK(r_on.report.sensitivity_scanned);
+    ANF_CHECK_EQ(r_off.profile.layers.size(), r_on.profile.layers.size());
+    ANF_CHECK_EQ(r_off.report.layers.size(), r_on.report.layers.size());
+
+    // Exact 0.0 byte-for-byte profile parity (ooc_parallel is not serialized into profile)
+    {
+        auto p_off = r_off.profile;
+        auto p_on = r_on.profile;
+        p_off.config.cache_dir.clear();
+        p_on.config.cache_dir.clear();
+        ANF_CHECK_EQ(p_off.to_json().dump(2), p_on.to_json().dump(2));
+    }
+
+    for (size_t i = 0; i < r_off.report.layers.size(); ++i) {
+        const auto& la = r_off.profile.layers[i];
+        const auto& lb = r_on.profile.layers[i];
+        ANF_CHECK(la.out_scale == lb.out_scale);
+        ANF_CHECK_EQ(la.shift, lb.shift);
+        ANF_CHECK(la.scales_u8 == lb.scales_u8);
+        ANF_CHECK(la.bias_i32 == lb.bias_i32);
+
+        const auto& ma = r_off.report.layers[i];
+        const auto& mb = r_on.report.layers[i];
+        ANF_CHECK(ma.sqnr_db == mb.sqnr_db);
+        ANF_CHECK(ma.cosine_sim == mb.cosine_sim);
+        ANF_CHECK(ma.mse == mb.mse);
+        ANF_CHECK(ma.mae == mb.mae);
+        ANF_CHECK(ma.max_abs_err == mb.max_abs_err);
+        ANF_CHECK_EQ(ma.has_sensitivity, mb.has_sensitivity);
+        if (ma.has_sensitivity) {
+            ANF_CHECK(ma.sensitivity_sqnr_db == mb.sensitivity_sqnr_db);
+            ANF_CHECK(ma.sensitivity_cosine == mb.sensitivity_cosine);
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_ooc_bit_exact_parity (layers=" << r_on.report.layers.size() << ", 0.000E+000 exact)\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
@@ -2847,6 +3040,7 @@ int main() {
     test_m3_cle_bias_correction_and_sensitivity();
     test_m4_qdq_symmetric_import_and_asymmetric_reject();
     test_sha256_and_incremental_quant_cache();
+    test_ooc_bit_exact_parity();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();

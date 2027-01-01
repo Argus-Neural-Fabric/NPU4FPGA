@@ -25,6 +25,7 @@ struct CompileOptions {
     int calib_max_samples = 0;
     bool quant_bias_correction = false;
     bool quant_cle = false;
+    bool ooc_parallel = true;
     std::vector<std::string> layer_overrides;
     bool compact_heads = false;
     std::optional<double> nms_threshold;  // Shared confidence before NMS, not IoU
