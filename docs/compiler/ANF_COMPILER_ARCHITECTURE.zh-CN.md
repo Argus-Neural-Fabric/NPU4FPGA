@@ -47,8 +47,8 @@ compiler/core/ (anf-cc，零外部依赖 C++17)
 | `ANF_THREADS` | `1..32` 显式工作线程数；未设置或 `0` 表示 `min(16, hardware_concurrency)`。 |
 | `ANF_OOC` | `0`/`false`/`off`/`no` 关闭 OOC 多核并行；默认 `1`（开启）。 |
 | `ANF_OOC_MEM_MB` | `64..8192` 的 OOC 内存预算上限（MB），默认 `512`；CLI `--ooc-mem-mb` 优先级高于环境变量。 |
-| 配置与 CLI 优先级 | `内置默认值 < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < CLI 参数`。 |
-| 版本与 ABI 单一真源 | 根目录 `compat.json` 定义发布版本、ISA/硬件 ABI 范围与能力位；变更后必须运行 `python scripts/check_compat.py --strict-all`。 |
+| 配置 / 环境变量 / CLI 优先级 | `内置默认值 < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < 环境变量 < CLI 参数`（Go 前端对未显式覆盖的运行时环境变量原样透传给 `anf-cc`）。 |
+| 版本与 ABI 单一真源 | 根目录 `compat.json` 定义发布版本、ISA/硬件 ABI 范围与能力位；变更后必须运行 `python3 scripts/check_compat.py --strict-all`。 |
 
 运行时执行开关（`ooc_parallel`、`ooc_mem_mb`、`no_cache`）**不会**写入 `quant_profile.json`，也**不参与**增量缓存指纹计算；切换它们不会引发缓存失效，且输出逐字节一致。
 

@@ -27,9 +27,9 @@ Three pre-packaged standalone archives are supported (source repository itself r
 
 | Platform | Archive | Runtime Requirements |
 | --- | --- | --- |
-| Windows 10/11 `x86_64` | `anf-compiler-v1.0.0-windows-amd64.zip` | None (statically linked, zero external DLLs) |
-| Linux `x86_64` | `anf-compiler-v1.0.0-linux-amd64.tar.gz` | `glibc >= 2.17` (tested on CentOS 7.9, Ubuntu 16.04–24.04) |
-| Linux `aarch64` | `anf-compiler-v1.0.0-linux-arm64.tar.gz` | `glibc` `libm`/`libc` (runs natively on KV260 Ubuntu 22.04) |
+| Windows 10/11 `x86_64` | `anf-compiler-v1.1.0-windows-amd64.zip` | None (statically linked, zero external DLLs) |
+| Linux `x86_64` | `anf-compiler-v1.1.0-linux-amd64.tar.gz` | `glibc >= 2.17` (tested on CentOS 7.9, Ubuntu 16.04–24.04) |
+| Linux `aarch64` | `anf-compiler-v1.1.0-linux-arm64.tar.gz` | `glibc` `libm`/`libc` (runs natively on KV260 Ubuntu 22.04) |
 
 Verify integrity and extract:
 
@@ -38,23 +38,24 @@ Verify integrity and extract:
 sha256sum -c SHA256SUMS.txt
 
 # Linux
-tar -xzf anf-compiler-v1.0.0-linux-amd64.tar.gz
-cd anf-compiler-v1.0.0-linux-amd64
+tar -xzf anf-compiler-v1.1.0-linux-amd64.tar.gz
+cd anf-compiler-v1.1.0-linux-amd64
 ./anf targets
 ```
 
 ```powershell
 # Windows (PowerShell)
-Expand-Archive anf-compiler-v1.0.0-windows-amd64.zip -DestinationPath .
-cd anf-compiler-v1.0.0-windows-amd64
+Expand-Archive anf-compiler-v1.1.0-windows-amd64.zip -DestinationPath .
+cd anf-compiler-v1.1.0-windows-amd64
 .\anf.exe targets
 ```
 
-Package contents:
+Package contents (assembled by `scripts/package_compiler.py`):
 - `anf` / `anf.exe` — Unified CLI / TUI frontend
 - `anf-cc` / `anf-cc.exe` — Native C++17 compiler core (auto-discovered next to `anf`, via `--core-bin`, `ANF_CORE_BIN`, `../core/build/`, or `PATH`)
-- `locales/zh-CN.json`, `locales/en-US.json` — External JSON language catalogs (also embedded inside `anf`)
-- `ANF_COMPILER_MANUAL.md`, `ANF_COMPILER_MANUAL.zh-CN.md` — Offline bilingual manuals
+- `en-US.json`, `zh-CN.json` — External JSON language catalogs (also embedded inside `anf`)
+- `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES` — Apache-2.0 legal notices
+- `compat.json` — Single-source-of-truth compatibility contract manifest
 
 ### 2.2 Building from Source
 
@@ -103,12 +104,12 @@ powershell -File compiler/cli/scripts/build.ps1
    anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --sample input_nchw.npy --out ./models/yolov5s_crowdhuman --verify
    ```
 
-3. **Copy the generated bundle directory to KV260 and run on 250 MHz hardware:**
+3. **Copy the generated bundle directory to KV260 and run on 300 MHz hardware:**
 
    ```bash
    # On KV260
-   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman
-   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_250mhz.bit models/resnet18 models/yolov5s_crowdhuman --iters 30
+   ./runtime/run.sh --check --bit hw/anf_npu_dualhp_300mhz.bit models/resnet18 models/yolov5s_crowdhuman
+   sudo ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit models/resnet18 models/yolov5s_crowdhuman --iters 30
    ```
 
 ---
@@ -124,6 +125,8 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 | `--lang <code>` | Active locale code (`zh-CN`, `en-US`, or a custom `<lang>.json` code) |
 | `--locales-dir <dir>` | External directory of JSON locale files overriding/extending built-in catalogs |
 | `--core-bin <path>` | Explicit path to the `anf-cc` / `anf-cc.exe` executable |
+| `--project <path>` | Open a project directory, `anf_compiler.proj.json`, or `.anfc.zip` archive in `anf tui` |
+| `--ascii` | Use pure ASCII fallback for TUI borders and charts |
 | `-h`, `--help` | Print localized usage summary |
 
 ### 4.2 Frontend Subcommands (`anf`)
@@ -142,7 +145,7 @@ Global flags may be placed **either before or after** the subcommand (for exampl
 
 ### 4.3A `anf quantize` Flags & Two-Stage Quantization Engineering
 
-Decouple calibration and accuracy analysis from hardware scheduling by running `anf quantize` first, inspecting `quant_report.{json,md,html}` (or iterating inside `anf tui` Tab 6), and passing `--quant-profile` into `anf compile`:
+Decouple calibration and accuracy analysis from hardware scheduling by running `anf quantize` first, inspecting `quant_report.{json,md,html}` (or iterating inside `anf tui` Step 3 **Quantize**), and passing `--quant-profile` into `anf compile`:
 
 ```bash
 # 1. Calibrate YOLOv5s directly on real JPG/PNG validation images with Percentile + Bias Correction
@@ -167,7 +170,9 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--percentile <p>` | `99.99` | Percentile threshold in `(50, 100]` when `--method percentile` |
 | `--weight-method <wm>` | `per_channel_minmax` | Per-channel WP486 `[-127,+127]` weight solver: `per_channel_minmax` \| `per_channel_mse` |
 | `--max-samples <n>` | `0` | Cap loaded calibration samples (`0` = all) |
+| `--hist-bins <n>` | `2048` | Histogram bins for PTQ calibration solvers |
 | `--layer-override <spec>` | *(none)* | Repeatable per-layer override `pattern:key=val,...` (supports wildcards `*` and `op:Conv`/`op:Add`) |
+| `--profile <file>` | *(none)* | Optional frozen `quant_profile.json` input (alias: `--quant-profile`) |
 | `--bias-correction` | `false` | Compensate per-channel FP32 vs INT8 pre-activation mean drift into `INT32` bias |
 | `--cle` | `false` | Cross-Layer Equalization across consecutive scale-equivariant convolutions |
 | `--sensitivity` | `false` | Run per-layer isolation sensitivity scan and emit Top-K tuning suggestions |
@@ -178,8 +183,9 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--threads <n>` | `0` | CPU worker threads (`0` = auto hardware concurrency, `1..32` explicit; also via `ANF_THREADS`) |
 | `--no-ooc` | `false` | Disable OOC multi-core parallelism for sensitivity, multi-sample calib, and solvers (also via `ANF_OOC=0`) |
 | `--ooc-mem-mb <mb>` | `0` | OOC memory budget in MB (`0` = default `512` MB, `64..8192`; also via `ANF_OOC_MEM_MB`) |
-| `--project <path>` | *(none)* | Open a project directory, `anf_compiler.proj.json`, or `.anfc.zip` archive in `anf tui` |
+| `--html <file>` | *(auto)* | Explicit output path for offline HTML report (default `<out>/quant_report.html`) |
 | `--no-html` | `false` | Skip generating the single-file offline SVG `quant_report.html` (no web server) |
+| `--json` | `false` | Emit machine-readable JSON output |
 
 > **Symmetric QAT / QDQ ONNX Import:** Models exported from PyTorch QAT or ONNX Runtime with `QuantizeLinear`/`DequantizeLinear` are imported natively when `zero_point == 0` (symmetric INT8 required by `ANF-ISA v1`). Non-zero `zero_point` nodes are caught in preflight (`ANF_E_QDQ_ASYMMETRIC`) with actionable re-export hints.
 
@@ -193,7 +199,19 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--pipeline <mode>` | `auto` | `auto` \| `classification` \| `detection` |
 | `--compact-heads` | `false` | Filter supported detection heads during writeback |
 | `--nms-threshold <p>` | `0.10` | Shared pre-NMS confidence, 0 < p < 1. Requires `--compact-heads` |
-| `--sample <path>` | *(synthetic)* | Optional `float32` NCHW `.npy` calibration sample |
+| `--sample <path>` | *(synthetic)* | Optional `float32` NCHW `.npy`/`.npz`/dir/list or image directory calibration input (alias: `--calib`) |
+| `--quant-profile <file>` | *(none)* | Reuse frozen `quant_profile.json` from `anf quantize` (alias: `--profile`) |
+| `--preset <name>` | `auto` | Image preprocessing preset (`--calib-preset`) |
+| `--method <m>` | `minmax` | Activation calibration solver (`--quant-method`) |
+| `--percentile <p>` | `99.99` | Percentile threshold (`--quant-percentile`) |
+| `--weight-method <wm>` | `per_channel_minmax` | Weight solver (`--quant-weight-method`) |
+| `--max-samples <n>` | `0` | Cap calibration samples (`--calib-max-samples`) |
+| `--layer-override <spec>` | *(none)* | Repeatable per-layer quantization override |
+| `--bias-correction` | `false` | Enable per-channel bias correction |
+| `--cle` | `false` | Enable cross-layer equalization |
+| `--threads <n>` | `0` | CPU worker threads (`0` = auto, `1..32`; env `ANF_THREADS`) |
+| `--no-ooc` | `false` | Disable OOC multi-core parallelism (env `ANF_OOC=0`) |
+| `--ooc-mem-mb <mb>` | `0` | OOC memory budget in MB (`0` = `512`, `64..8192`; env `ANF_OOC_MEM_MB`) |
 | `--freq <MHz>` | `250.0` | Target PL clock frequency used for latency estimation |
 | `--single-bank` | `false` | Disable `ACT_BANK1` (restricts execution to single activation bank) |
 | `--no-strip-fuse` | `false` | Disable multi-layer Conv/ConvTranspose strip fusion |
@@ -269,7 +287,7 @@ On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman us
 
 | Key | Action |
 | --- | --- |
-| `F` / `V` / `T` / `H` | Open File / View / Target / Help menu (uppercase, case-sensitive) |
+| `F` / `E` / `V` / `T` / `S` / `H` / `X` | Open File / Edit / View / Target / Settings / Help / contextual Quantize menu (uppercase, case-sensitive) |
 | `1`–`6` | Switch Flow Navigator step (`Home` .. `Verify`) |
 | `L` | Cycle bottom Log drawer (`OFF` / `1L` / `7L` / `MAX`) |
 | `Tab` / `Shift+Tab` | Cycle focus panes within current page |
@@ -278,6 +296,11 @@ On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman us
 | `Esc` | Close active dropdown, modal, or inline edit |
 | `p` / `b` / `c` / `q` | Open Path Picker (ONNX / bundle / calib / quant profile) |
 | `r` / `o` / `s` / `f` / `/` / `g` / `d` / `e` | Page-local actions highlighted inline without brackets |
+| `t` | Open Risk Grading Thresholds modal (Quantize page) |
+| `n` | Open CPU Threads & OOC selector modal |
+| `z` | Zoom / unzoom the active pane |
+| `[` / `]` | Shrink / grow the active split divider |
+| `Ctrl+P` | Open Command Palette |
 | `?` | Open Keyboard Shortcuts help modal |
 | `Ctrl+S` | Quick-save active project (`anf_compiler.proj.json`) |
 | `u` | 1-step A↔B Undo/Redo of the most recent quantization strategy change |
@@ -288,7 +311,7 @@ On KV260, build the decoder with `bash runtime/build_postproc.sh`. CrowdHuman us
 ## 6. Web UI Removal Notice (`v1.1.0`)
 
 > [!IMPORTANT]
-> The embedded Web UI (`anf web`) was **removed in NPU4FPGA v1.1.0** (`BREAKING CHANGE`). The UI now focuses exclusively on the responsive SSH-friendly terminal workbench (`anf tui`), including the new **Software & Compat** tab (Tab 5) for inspecting frontend/core/schema/HW ABI versions and running manual compatibility diagnostics against bundles and `.hw_manifest.json` files. Running `anf web` prints a migration message and exits with status `2`.
+> The embedded Web UI (`anf web`) was **removed in NPU4FPGA v1.1.0** (`BREAKING CHANGE`). The UI now focuses exclusively on the responsive SSH-friendly terminal workbench (`anf tui`), which surfaces frontend/core/schema/HW ABI compatibility summary on **Home (1)** and manual bundle/manifest diagnostics via **Target (`T`) → `c`**. Running `anf web` prints a migration message and exits with status `2`.
 
 ---
 
@@ -316,6 +339,7 @@ Both `anf inspect` and `anf compile` scan **every node** in the ONNX graph **bef
 | `Flatten`, `Reshape`, `Gemm` | Yes | — | Classification head lowering |
 | `Resize` | — | Yes | Integer nearest-neighbor only (`mode='nearest'`, `asymmetric`, `floor`) |
 | `Split`, `Concat` | — | Yes | Channel axis, 16-channel aligned, matching H×W |
+| `QuantizeLinear`, `DequantizeLinear` | Yes | Yes | Symmetric QAT/QDQ import only (`zero_point == 0`) |
 | `Constant` | Yes | Yes | Read at compile time (not executed on PL) |
 
 ### 7.3 Common Incompatible Operators & Actionable Fixes
@@ -332,6 +356,7 @@ Both `anf inspect` and `anf compile` scan **every node** in the ONNX graph **bef
 | `Conv` / `ConvTranspose` with `group != 1` | No grouped/depthwise Conv | Replace with standard `group=1` convolution before export |
 | `Conv` / `ConvTranspose` with `dilations != [1,1]` | No dilated Conv | Replace with standard `dilations=[1,1]` convolution |
 | `Resize` with `mode != 'nearest'` | Non-nearest interpolation | Re-export `Resize` with `mode='nearest'` |
+| `ANF_E_QDQ_ASYMMETRIC` (`zero_point != 0`) | Asymmetric QDQ unsupported | Re-export symmetric QAT/QDQ with `zero_point == 0` |
 | Pipeline mismatch | Op belongs to the other pipeline | Switch `--pipeline` to `detection`, `classification`, or `auto` |
 
 ---

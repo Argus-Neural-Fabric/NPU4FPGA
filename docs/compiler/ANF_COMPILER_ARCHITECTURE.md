@@ -47,8 +47,8 @@ compiler/core/ (anf-cc, zero-dependency C++17)
 | `ANF_THREADS` | `1..32` explicit worker count; unset or `0` uses `min(16, hardware_concurrency)`. |
 | `ANF_OOC` | `0`/`false`/`off`/`no` disables OOC multi-core parallelism; default `1` (enabled). |
 | `ANF_OOC_MEM_MB` | `64..8192` memory budget override for OOC passes; default `512` MB. CLI `--ooc-mem-mb` overrides env when set. |
-| Config / CLI precedence | `Builtin Defaults < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < CLI Flags`. |
-| Contract single source | Root `compat.json` defines release version, ISA/HW ABI ranges, and capability bits. Run `python scripts/check_compat.py --strict-all` after any version/ABI change. |
+| Config / Env / CLI precedence | `Builtin Defaults < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < Environment Variables < CLI Flags` (Go frontend passes unset runtime env vars through to `anf-cc`). |
+| Contract single source | Root `compat.json` defines release version, ISA/HW ABI ranges, and capability bits. Run `python3 scripts/check_compat.py --strict-all` after any version/ABI change. |
 
 Runtime execution flags (`ooc_parallel`, `ooc_mem_mb`, `no_cache`) are **never** serialized into `quant_profile.json` and **never** enter incremental cache fingerprints. Toggling them preserves identical artifacts and reuses the same cache.
 

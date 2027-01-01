@@ -21,7 +21,7 @@ This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 | SSH & graphical usability | CLI only | Great (TUI + Web) | Great | **Great** (single `anf` binary delivers CLI and SSH TUI) |
 | Compile speed (synthetic ResNet-18) | ~3.8s (NumPy) | — | — | **~1.3s** (deterministic across platforms) |
 
-**Conclusion**: A **zero-CGO two-process architecture** (`anf-cc` C++17 core + `anf` Go frontend communicating over JSON/NDJSON) avoids cross-platform CGO/ABI pain while achieving bit-exact determinism across platforms and supporting both SSH-only terminals and graphical browser workflows.
+**Conclusion**: A **zero-CGO two-process architecture** (`anf-cc` C++17 core + `anf` Go frontend communicating over JSON/NDJSON) avoids cross-platform CGO/ABI pain while achieving bit-exact determinism across platforms and supporting both scriptable CLI pipelines and SSH-friendly interactive TUI workflows.
 
 ## 2. Build & Standalone Packaging
 

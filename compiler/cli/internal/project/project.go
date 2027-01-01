@@ -213,7 +213,7 @@ func ResolvePath(projectDir, p string) string {
 	return filepath.Clean(filepath.Join(projectDir, native))
 }
 
-// InspectExistingProject returns the existing manifest in dir if anf_project.json exists and parses.
+// InspectExistingProject returns the existing manifest in dir if anf_compiler.proj.json exists and parses.
 func InspectExistingProject(dir string) (*Manifest, bool) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, false
@@ -230,8 +230,8 @@ func InspectExistingProject(dir string) (*Manifest, bool) {
 	return &m, true
 }
 
-// SaveManifest atomically writes anf_project.json into projectDir.
-// When createBackup is true and an existing manifest is present, copies it to anf_project.json.bak first.
+// SaveManifest atomically writes anf_compiler.proj.json into projectDir.
+// When createBackup is true and an existing manifest is present, copies it to anf_compiler.proj.json.bak first.
 // Any preserved UnknownFields from newer versions are merged back at the top level.
 func SaveManifest(projectDir string, m *Manifest, createBackup bool) error {
 	if strings.TrimSpace(projectDir) == "" {
@@ -367,7 +367,7 @@ func collectUnknownProjectKeys(raw map[string]any, schema map[string]any, prefix
 	return out
 }
 
-// LoadManifest reads anf_project.json from a project directory or explicit manifest path.
+// LoadManifest reads anf_compiler.proj.json from a project directory or explicit manifest path.
 // It detects unknown keys recursively, preserves unknown top-level JSON fields for round-trip safety,
 // and applies memory-only migration hooks without altering the file on disk.
 func LoadManifest(projectDirOrFile string) (projectDir string, m *Manifest, unknownKeys []string, err error) {

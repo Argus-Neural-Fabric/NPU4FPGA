@@ -207,7 +207,7 @@ func (b *Bundle) Catalog(code string) map[string]string {
 	return cp
 }
 
-// AllCatalogs returns copies of all loaded catalogs (used by Web UI).
+// AllCatalogs returns copies of all loaded catalogs.
 func (b *Bundle) AllCatalogs() map[string]map[string]string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

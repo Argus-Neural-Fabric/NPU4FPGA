@@ -11,11 +11,11 @@
   - **两级增量缓存与多核 OOC 并行**：新增 `L1` FP32 统计/直方图缓存 + `L2` 累积前缀哈希与二进制断点；新增 `ConvThreadPool` 卷积行并行与可选关闭的 OOC 多核并行（`--no-ooc`、`--ooc-mem-mb`、`ANF_OOC`、`ANF_OOC_MEM_MB`，默认开启，默认 512 MB 预算并在敏感度扫描超限自动回退低内存串行、在评估阶段按 `1.25×` FP32+INT8 限流）。严格保证 **`0.000E+00` 逐比特一致**（`test_ooc_bit_exact_parity()` 与真实 YOLOv5s 双基准验证）。
   - **可复用 TUI 工作台（`pkg/workbench`）、持久配置与工程管理**：基于解耦的 `PagePlugin` / `ActionSpec` / `SplitTree` 重构 `anf tui`，提供 7 组顶栏/上下文菜单、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、`anf_compiler.proj.json`（`"tool": "anf-compiler"`）/ `.anfc.zip` / 软硬覆写保护 / `.history/` 滚动 Diff 快照、分层 JSONC 配置（`.anf/compiler_cfg.json`）、`inspected_sha256` 前置检查门禁、单步 A↔B 撤回/重做（`u`）、风险分级阈值、对数/差分/线性直方图、独立 **CPU 并行与 OOC** 选择器弹窗、内容感知内联 `Enter` 提示与表单内点击自动提交，以及反射反漂移测试护栏。
   - **本地实测验证（`feat/quant-engineering`，Windows x64）**：
-    - C++17 静态核心（`local/core_build_mt`，0 警告）：空 `PATH` 下 **29/29** 单测全绿（含 `test_ooc_bit_exact_parity`、`cap64=PASS`、`0.000E+000`）。
-    - Go 前端：**10/10** 包单测全绿（含 `TestConfigSchemaReflectNoDrift`、`TestProjectManifestReflectNoDrift`、`TestAntiDriftContractsAndNewFeatures`、`TestInlineEditHintsAndAutoCommitOnClick`），`go vet` 0 警告，`scripts/check_compat.py --strict-all` OK（`v1.1.0`）。
+    - C++17 静态核心（MinGW-w64 `-static`，0 警告）：空 `PATH` 下 **33/33** 单测全绿（含 `test_ooc_bit_exact_parity`、`cap64=PASS`、`0.000E+000`、`test_compact_store`、`test_detection_add_relu_vm` 及二进制/量化/Split 敏感度审阅回归测试）。
+    - Go 前端：**10/10** 包单测全绿（含 `TestConfigSchemaReflectNoDrift`、`TestProjectManifestReflectNoDrift`、`TestAntiDriftContractsAndNewFeatures`、`TestInlineEditHintsAndAutoCommitOnClick`、安全归档合并、环境变量透传、Schema 握手、任务代次隔离与词典重复键校验），`go vet` 0 警告，`scripts/check_compat.py --strict-all` OK（`v1.1.0`）。
     - 真实 85 层 YOLOv5s 640×640 OOC 基准（`--no-cache`，`quant_profile.json` SHA-256 100% 一致且最大误差 `0.000E+00`）：`--sensitivity`（`512` MB）`24.338s → 9.941s`（**`2.45×`**），`--sensitivity`（`64` MB 回退）`25.069s`（`0.97×`），8 图 `percentile + BC`（`512` MB）`30.771s → 17.071s`（**`1.80×`**）。
     - 真实 8 图 YOLOv5s 640×640 PTQ 消融（默认阈值、共享 `--cache-dir`）：`MinMax` `21.10 dB`（Cos `0.9961`，`1/11/73`），`Percentile 99.99` **`28.22 dB`**（Cos `0.9992`，Mean `17.70 dB`，Min `13.32 dB`，`11/61/13`，`fp32_hit` `6.06s`），`Entropy (KL)` `19.98 dB`，`MSE` `20.87 dB`，`Percentile 99.99 + BC` `21.50 dB`，`Percentile 99.99 + CLE + BC` `21.50 dB`。
-    - *待验证*：推送分支后的三平台 CI 交叉编译（Windows x64、Linux x86_64/arm64 `GLIBC <= 2.17`）与三平台 SHA-256 核对。
+    - 三平台 CI 交叉构建已在提交 `3d47a90`（Run `#53129953212`）取得 9/9 通过（Windows x64、Linux x86_64/arm64 `GLIBC <= 2.17`）；本次 PR #27 审阅修复提交推送后待重新触发验证。
 - **文档（`docs/`）**：
   - 新增双语开发者架构指南 [ANF_COMPILER_ARCHITECTURE.zh-CN.md](../compiler/ANF_COMPILER_ARCHITECTURE.zh-CN.md)（英文版 `ANF_COMPILER_ARCHITECTURE.md`），登记于双语根/模块 README，并同步更新 [ANF_COMPILER_MANUAL.zh-CN.md](../compiler/ANF_COMPILER_MANUAL.zh-CN.md) 与 [docs/compiler/README.zh-CN.md](../compiler/README.zh-CN.md) 中的新参数、TUI 工作流、OOC 基准与消融表。
 
