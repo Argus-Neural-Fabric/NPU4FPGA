@@ -8,13 +8,17 @@
 
 ## 1. 设计原则：发布版本与接口契约解耦
 
-NPU4FPGA 不将所有组件强行绑定到同一个仓库发布标签，而是将**产品发布版本**（如 `v1.1.0`）与**三条独立接口契约**解耦：
+NPU4FPGA 不将所有组件强行绑定到同一个仓库发布标签，而是将**产品发布版本**（如 `v1.1.0`）与**五条独立接口契约**解耦：
 
 | 契约 | 生产端 → 消费端 | 校验方式 |
 | --- | --- | --- |
-| **Core-CLI 协议（`core_schema`）** | `anf-cc` → `anf`（Go 前端） | 启动握手校验*（计划在 Phase 3 落地）* |
+| **Core-CLI 协议（`core_schema`）** | `anf-cc` → `anf`（Go 前端） | `anf` 启动握手校验（`compat.Analyze()`） |
+| **量化档案协议（`quant_profile_schema`）** | `anf-cc` → `anf` / `anf-cc` | `compat.Analyze()` 范围校验（拦截返回 `0` 的旧版 `v1.1.0` `anf-cc`） |
+| **量化报告协议（`quant_report_schema`）** | `anf-cc` → `anf`（`quantreport`） | `compat.Analyze()` 与 `quantreport.LoadReport()` 范围校验 |
 | **模型包规范与 ISA（`bundle_schema`、`isa`）** | `anf-cc` → `ANF-Runner` / 硬件 | 范围校验（`min_hw_version <= hw_ver <= max_hw_version`）+ ISA 主/次版本 + 必需能力位 |
 | **硬件 ABI（`hw_abi`）** | PL RTL CSR（`0x1C`、`0x24..0x34`）→ `ANF-Runner` | 范围校验（`HW_ABI_MIN <= csr_ver <= HW_ABI_MAX`）+ `hw_manifest.json` 交叉校验 |
+
+> **`next` 发版前兼容说明：** 在下一次正式发版标签前，`next` 分支暂保留版本号 `1.1.0`，由 `quant_profile_schema` 与 `quant_report_schema` 握手校验兜底拦截缺少量化引擎的旧版 `v1.1.0` `anf-cc`。
 
 仓库根目录的 [`compat.json`](../../compat.json) 是全部契约、能力位编号与组件版本的**单一真源（Single Source of Truth）**。
 
@@ -79,14 +83,14 @@ NPU4FPGA 不将所有组件强行绑定到同一个仓库发布标签，而是�
 2. **构建期自动注入**：`build_kv260.tcl` 在缺少 `compat.json` 时直接中止构建，并强制注入 CSR 参数与导出 `hw_manifest.json`。
 3. **自动化测试与 CI 门禁**：
    - UVM [`anf_smoke_test`](../../verif/uvm/anf_tests.svh) 断言全部 6 个只读 CSR（`0x1C`、`0x24..0x34`）严格等于 `anf_version_pkg.sv`；
-   - [`scripts/check_compat.py`](../../scripts/check_compat.py) 校验 `compat.json`、`anf_version_pkg.sv`、`rtl.tcl`、`build_kv260.tcl` 与 `runtime/anf_runtime.py` 的一致性（`--strict-all` 在 Phase 3 完成后同步锁死编译器文件）；
+   - [`scripts/check_compat.py`](../../scripts/check_compat.py) 校验 `compat.json`、`anf_version_pkg.sv`、`rtl.tcl`、`build_kv260.tcl`、`runtime/anf_runtime.py` 及编译器版本头文件的一致性（`--strict-all` 同步校验全部编译器与量化 Schema 文件）；
    - [`runtime/test_compat.py`](../../runtime/test_compat.py) 覆盖旧版 v1.0 回退、范围校验、跨 Major/Minor 拦截、能力位校验、`hw_manifest.json` 与 CSR 交叉校验及 `--ignore-compat`。
 4. **运行期与离线双核验**：`ANFGraphRunner` 与 `bench.py --check` 在执行推理前统一核对模型包、`hw_manifest.json` 与实板 CSR。
 
 ### 常用校验命令
 
 ```bash
-python3 scripts/check_compat.py
+python3 scripts/check_compat.py --strict-all
 python3 -m unittest -v runtime/test_compat.py
 ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit <model> --check
 ```

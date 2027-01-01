@@ -18,14 +18,59 @@ import (
 
 // Client invokes the standalone native compiler core (anf-cc) via JSON/NDJSON subprocess protocol (zero CGO).
 type Client struct {
-	CoreBin string
+	CoreBin     string
+	Threads     int  // 0 = auto / inherit env unless ThreadsSet; 1..32 = explicit ANF_THREADS
+	ThreadsSet  bool // true when Threads was explicitly configured (config or CLI/TUI)
+	OOCDisabled bool // true = explicit ANF_OOC=0
+	OOCSet      bool // true when OOCDisabled was explicitly configured (config or CLI/TUI); false preserves host ANF_OOC
+	OOCMemMB    int  // 0 = default (512 MB); 64..8192 = explicit ANF_OOC_MEM_MB
+	OOCMemSet   bool // true when OOCMemMB was explicitly configured
+}
+
+func (c *Client) applyEnv(cmd *exec.Cmd) {
+	if c == nil {
+		return
+	}
+	stripThreads := c.ThreadsSet || c.Threads > 0
+	stripOOC := c.OOCSet || c.OOCDisabled
+	stripOOCMem := c.OOCMemSet || (c.OOCMemMB >= 64 && c.OOCMemMB <= 8192)
+	base := os.Environ()
+	env := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		if stripThreads && strings.HasPrefix(kv, "ANF_THREADS=") {
+			continue
+		}
+		if stripOOC && strings.HasPrefix(kv, "ANF_OOC=") {
+			continue
+		}
+		if stripOOCMem && strings.HasPrefix(kv, "ANF_OOC_MEM_MB=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if stripThreads && c.Threads > 0 {
+		env = append(env, fmt.Sprintf("ANF_THREADS=%d", c.Threads))
+	}
+	if stripOOC {
+		if c.OOCDisabled {
+			env = append(env, "ANF_OOC=0")
+		} else {
+			env = append(env, "ANF_OOC=1")
+		}
+	}
+	if stripOOCMem && c.OOCMemMB >= 64 && c.OOCMemMB <= 8192 {
+		env = append(env, fmt.Sprintf("ANF_OOC_MEM_MB=%d", c.OOCMemMB))
+	}
+	cmd.Env = env
 }
 
 // SchemaDocument mirrors `anf-cc targets --json`.
 type SchemaDocument struct {
-	SchemaVersion       int            `json:"schema_version"`
-	BundleSchemaVersion int            `json:"bundle_schema_version,omitempty"`
-	CoreVersion         string         `json:"core_version"`
+	SchemaVersion             int            `json:"schema_version"`
+	BundleSchemaVersion       int            `json:"bundle_schema_version,omitempty"`
+	QuantProfileSchemaVersion int            `json:"quant_profile_schema_version,omitempty"`
+	QuantReportSchemaVersion  int            `json:"quant_report_schema_version,omitempty"`
+	CoreVersion               string         `json:"core_version"`
 	ISA                 string         `json:"isa,omitempty"`
 	ISAMajor            int            `json:"isa_major,omitempty"`
 	ISAMinor            int            `json:"isa_minor,omitempty"`
@@ -107,6 +152,28 @@ type CoreError struct {
 
 func (e *CoreError) Error() string {
 	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
+}
+
+// QuantizeRequest holds a quantization / calibration request for `anf-cc quantize`.
+type QuantizeRequest struct {
+	ONNXPath        string   `json:"onnx_path"`
+	OutDir          string   `json:"out_dir"`
+	Pipeline        string   `json:"pipeline,omitempty"`
+	CalibPath       string   `json:"calib_path,omitempty"`
+	Method          string   `json:"method,omitempty"`
+	Percentile      float64  `json:"percentile,omitempty"`
+	WeightMethod    string   `json:"weight_method,omitempty"`
+	MaxSamples      int      `json:"max_samples,omitempty"`
+	HistBins        int      `json:"hist_bins,omitempty"`
+	ProfilePath     string   `json:"profile_path,omitempty"`
+	BiasCorrection  bool     `json:"bias_correction,omitempty"`
+	CLE             bool     `json:"cle,omitempty"`
+	Sensitivity     bool     `json:"sensitivity,omitempty"`
+	SensitivityTopK int      `json:"sensitivity_top_k,omitempty"`
+	DumpOutputsPath string   `json:"dump_outputs_path,omitempty"`
+	CacheDir        string   `json:"cache_dir,omitempty"`
+	NoCache         bool     `json:"no_cache,omitempty"`
+	LayerOverrides  []string `json:"layer_overrides,omitempty"`
 }
 
 // CompileRequest holds a dynamic schema-driven compilation request.
@@ -222,6 +289,7 @@ func (c *Client) runJSON(ctx context.Context, args ...string) ([]byte, error) {
 		safeArgs[i] = sanitizeArg(a)
 	}
 	cmd := exec.CommandContext(ctx, c.CoreBin, safeArgs...)
+	c.applyEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -352,10 +420,18 @@ func BuildCompileArgs(req CompileRequest) []string {
 		}
 		var formatted string
 		switch x := v.(type) {
+		case []string:
+			for _, item := range x {
+				item = strings.TrimSpace(sanitizeArg(item))
+				if item != "" {
+					args = append(args, "--param", sanitizeArg(k)+"="+item)
+				}
+			}
+			continue
 		case bool:
 			formatted = strconv.FormatBool(x)
 		case string:
-			if k == "sample" {
+			if k == "sample" || k == "quant_profile" {
 				x = SanitizeInputPath(x)
 			} else {
 				x = strings.TrimSpace(sanitizeArg(x))
@@ -378,10 +454,80 @@ func BuildCompileArgs(req CompileRequest) []string {
 	return args
 }
 
+// BuildQuantizeArgs translates a QuantizeRequest into `anf-cc quantize` CLI args.
+func BuildQuantizeArgs(req QuantizeRequest) []string {
+	args := []string{
+		"quantize",
+		"--onnx", SanitizeInputPath(req.ONNXPath),
+		"--out", SanitizeInputPath(req.OutDir),
+		"--json-events",
+	}
+	if req.Pipeline != "" {
+		args = append(args, "--pipeline", sanitizeArg(req.Pipeline))
+	}
+	if req.CalibPath != "" {
+		args = append(args, "--calib", SanitizeInputPath(req.CalibPath))
+	}
+	if req.Method != "" {
+		args = append(args, "--method", sanitizeArg(req.Method))
+	}
+	if req.Percentile > 0 {
+		args = append(args, "--percentile", strconv.FormatFloat(req.Percentile, 'f', -1, 64))
+	}
+	if req.WeightMethod != "" {
+		args = append(args, "--weight-method", sanitizeArg(req.WeightMethod))
+	}
+	if req.MaxSamples > 0 {
+		args = append(args, "--max-samples", strconv.Itoa(req.MaxSamples))
+	}
+	if req.HistBins > 0 {
+		args = append(args, "--hist-bins", strconv.Itoa(req.HistBins))
+	}
+	if req.ProfilePath != "" {
+		args = append(args, "--profile", SanitizeInputPath(req.ProfilePath))
+	}
+	if req.BiasCorrection {
+		args = append(args, "--bias-correction")
+	}
+	if req.CLE {
+		args = append(args, "--cle")
+	}
+	if req.Sensitivity {
+		args = append(args, "--sensitivity")
+		if req.SensitivityTopK > 0 {
+			args = append(args, "--sensitivity-top-k", strconv.Itoa(req.SensitivityTopK))
+		}
+	}
+	if req.DumpOutputsPath != "" {
+		args = append(args, "--dump-outputs", SanitizeInputPath(req.DumpOutputsPath))
+	}
+	if req.CacheDir != "" {
+		args = append(args, "--cache-dir", SanitizeInputPath(req.CacheDir))
+	}
+	if req.NoCache {
+		args = append(args, "--no-cache")
+	}
+	for _, ov := range req.LayerOverrides {
+		if strings.TrimSpace(ov) != "" {
+			args = append(args, "--layer-override", sanitizeArg(ov))
+		}
+	}
+	return args
+}
+
+// QuantizeStream runs `anf-cc quantize --json-events` and streams NDJSON progress/result events.
+func (c *Client) QuantizeStream(ctx context.Context, req QuantizeRequest, onEvent func(CoreEvent)) (*CoreEvent, error) {
+	return c.runStream(ctx, BuildQuantizeArgs(req), onEvent)
+}
+
 // CompileStream runs `anf-cc compile --json-events` and invokes onEvent for each NDJSON event.
 func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent func(CoreEvent)) (*CoreEvent, error) {
-	args := BuildCompileArgs(req)
+	return c.runStream(ctx, BuildCompileArgs(req), onEvent)
+}
+
+func (c *Client) runStream(ctx context.Context, args []string, onEvent func(CoreEvent)) (*CoreEvent, error) {
 	cmd := exec.CommandContext(ctx, c.CoreBin, args...)
+	c.applyEnv(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -420,7 +566,12 @@ func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent 
 			errEvent = &cp
 		}
 	}
+	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
+	label := "command"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		label = args[0]
+	}
 	if errEvent != nil {
 		return nil, &CoreError{
 			Code:    errEvent.Code,
@@ -428,11 +579,14 @@ func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent 
 			Issues:  errEvent.Issues,
 		}
 	}
+	if scanErr != nil {
+		return nil, fmt.Errorf("anf-cc %s stdout read error: %w", label, scanErr)
+	}
 	if waitErr != nil {
-		return nil, fmt.Errorf("anf-cc compile failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("anf-cc %s failed: %w: %s", label, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if result == nil {
-		return nil, errors.New("anf-cc exited without result event")
+		return nil, fmt.Errorf("anf-cc %s exited without result event", label)
 	}
 	return result, nil
 }

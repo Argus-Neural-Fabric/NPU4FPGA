@@ -8,13 +8,17 @@ This document defines how **NPU4FPGA** tracks SemVer versions, enforces `min <= 
 
 ## 1. Design Principle: Decouple Release SemVer from Interface Contracts
 
-Instead of locking every component to the repository release tag, NPU4FPGA separates **product release version** (e.g., `v1.1.0`) from **three independent interface contracts**:
+Instead of locking every component to the repository release tag, NPU4FPGA separates **product release version** (e.g., `v1.1.0`) from **five independent interface contracts**:
 
 | Contract | Producer → Consumer | Enforcement |
 | --- | --- | --- |
-| **Core-CLI Schema (`core_schema`)** | `anf-cc` → `anf` (Go frontend) | Handshake check *(scheduled for Phase 3)* |
+| **Core-CLI Schema (`core_schema`)** | `anf-cc` → `anf` (Go frontend) | Handshake check in `anf` (`compat.Analyze()`) |
+| **Quant Profile Schema (`quant_profile_schema`)** | `anf-cc` → `anf` / `anf-cc` | Range check in `compat.Analyze()` (blocks pre-quant legacy `v1.1.0` `anf-cc` reporting `0`) |
+| **Quant Report Schema (`quant_report_schema`)** | `anf-cc` → `anf` (`quantreport`) | Range check in `compat.Analyze()` and `quantreport.LoadReport()` |
 | **Bundle Schema & ISA (`bundle_schema`, `isa`)** | `anf-cc` → `ANF-Runner` / HW | Range check (`min_hw_version <= hw_ver <= max_hw_version`) + ISA major/minor + required capability bits |
 | **Hardware ABI (`hw_abi`)** | PL RTL CSRs (`0x1C`, `0x24..0x34`) → `ANF-Runner` | Range check (`HW_ABI_MIN <= csr_ver <= HW_ABI_MAX`) + `hw_manifest.json` cross-verification |
+
+> **Pre-release `next` compatibility note:** While `next` remains at version `1.1.0` ahead of the next release tag, `anf` relies on `quant_profile_schema` and `quant_report_schema` handshake validation to reject older `v1.1.0` `anf-cc` binaries lacking the quantization engine.
 
 The repository root [`compat.json`](../../compat.json) is the **Single Source of Truth** for all contracts, capability bit positions, and component versions.
 
@@ -79,14 +83,14 @@ To ensure hardware fingerprints and version contracts are never forgotten during
 2. **Build-Time Automatic Injection**: `build_kv260.tcl` aborts if `compat.json` is missing and always injects CSR parameters and emits `hw_manifest.json`.
 3. **Automated Test & CI Gates**:
    - UVM [`anf_smoke_test`](../../verif/uvm/anf_tests.svh) asserts all 6 read-only CSRs (`0x1C`, `0x24..0x34`) against `anf_version_pkg.sv`.
-   - [`scripts/check_compat.py`](../../scripts/check_compat.py) verifies exact parity across `compat.json`, `anf_version_pkg.sv`, `rtl.tcl`, `build_kv260.tcl`, and `runtime/anf_runtime.py` (with `--strict-all` also checking compiler files once Phase 3 completes).
+   - [`scripts/check_compat.py`](../../scripts/check_compat.py) verifies exact parity across `compat.json`, `anf_version_pkg.sv`, `rtl.tcl`, `build_kv260.tcl`, `runtime/anf_runtime.py`, and compiler version headers (`--strict-all` enforces all compiler and quantization schema files).
    - [`runtime/test_compat.py`](../../runtime/test_compat.py) tests legacy v1.0 fallback, range gates, cross-major/minor rejections, capability checks, manifest-vs-CSR cross-checks, and `--ignore-compat`.
 4. **Runtime & Offline Cross-Check**: `ANFGraphRunner` and `bench.py --check` verify bundle, manifest, and live CSR agreement before executing workloads.
 
 ### Quick Verification Commands
 
 ```bash
-python3 scripts/check_compat.py
+python3 scripts/check_compat.py --strict-all
 python3 -m unittest -v runtime/test_compat.py
 ./runtime/run.sh --bit hw/anf_npu_dualhp_300mhz.bit <model> --check
 ```

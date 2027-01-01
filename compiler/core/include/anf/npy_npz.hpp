@@ -3,10 +3,13 @@
 
 #include "anf/diagnostics.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -19,7 +22,19 @@ struct NpyArray {
 
     int64_t numel() const {
         int64_t n = 1;
-        for (int64_t d : shape) n *= d;
+        for (int64_t d : shape) {
+            if (d < 0) {
+                throw CompilerError("ANF_E_NPY_HEADER", "Negative dimension in .npy shape");
+            }
+            if (d == 0) {
+                n = 0;
+                continue;
+            }
+            if (n > std::numeric_limits<int64_t>::max() / d) {
+                throw CompilerError("ANF_E_NPY_HEADER", "Shape element count overflow in .npy header");
+            }
+            n *= d;
+        }
         return n;
     }
 };
@@ -35,6 +50,17 @@ inline uint32_t crc32_ieee(const uint8_t* buf, size_t len) {
         }
     }
     return ~crc;
+}
+
+inline uint16_t read_u16_le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
 }
 
 inline void append_u16_le(std::vector<uint8_t>& out, uint16_t v) {
@@ -170,13 +196,28 @@ inline NpyArray read_npy_bytes(const uint8_t* buf, size_t len) {
         size_t j = i;
         while (j < st.size() && st[j] >= '0' && st[j] <= '9') ++j;
         if (j == i) throw CompilerError("ANF_E_NPY_HEADER", "Invalid shape token in .npy header");
-        out.shape.push_back(std::stoll(st.substr(i, j - i)));
+        int64_t dim = 0;
+        try {
+            dim = std::stoll(st.substr(i, j - i));
+        } catch (const std::invalid_argument&) {
+            throw CompilerError("ANF_E_NPY_HEADER", "Invalid shape integer in .npy header");
+        } catch (const std::out_of_range&) {
+            throw CompilerError("ANF_E_NPY_HEADER", "Shape integer out of range in .npy header");
+        }
+        if (dim < 0) throw CompilerError("ANF_E_NPY_HEADER", "Negative shape integer in .npy header");
+        out.shape.push_back(dim);
         i = j;
     }
 
     size_t payload_off = hdr_off + hlen;
-    size_t expected = static_cast<size_t>(out.numel()) * detail::dtype_itemsize(out.descr);
-    if (payload_off + expected > len) throw CompilerError("ANF_E_NPY_TRUNC", "Truncated .npy payload data");
+    if (payload_off > len) throw CompilerError("ANF_E_NPY_TRUNC", "Truncated .npy header");
+    int64_t nel = out.numel();
+    size_t isz = detail::dtype_itemsize(out.descr);
+    if (static_cast<uint64_t>(nel) > std::numeric_limits<size_t>::max() / isz) {
+        throw CompilerError("ANF_E_NPY_HEADER", "Payload byte size overflow in .npy header");
+    }
+    size_t expected = static_cast<size_t>(nel) * isz;
+    if (expected > len - payload_off) throw CompilerError("ANF_E_NPY_TRUNC", "Truncated .npy payload data");
     out.data.assign(buf + payload_off, buf + payload_off + expected);
     return out;
 }
@@ -184,10 +225,17 @@ inline NpyArray read_npy_bytes(const uint8_t* buf, size_t len) {
 inline NpyArray read_npy(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw CompilerError("ANF_E_IO_READ", "Failed to open .npy file: " + path);
-    auto sz = static_cast<size_t>(ifs.tellg());
+    auto end_pos = ifs.tellg();
+    if (end_pos < 0) throw CompilerError("ANF_E_IO_READ", "Failed to determine .npy file size: " + path);
+    auto sz = static_cast<size_t>(end_pos);
     ifs.seekg(0);
     std::vector<uint8_t> buf(sz);
-    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+        if (!ifs || static_cast<size_t>(ifs.gcount()) != sz) {
+            throw CompilerError("ANF_E_IO_READ", "Short read on .npy file: " + path);
+        }
+    }
     return read_npy_bytes(buf.data(), buf.size());
 }
 
@@ -205,13 +253,23 @@ inline void write_npz_stored(const std::string& path, const std::vector<NpzEntry
         uint32_t size;
         uint32_t offset;
     };
+    if (entries.size() > 65535u) {
+        throw CompilerError("ANF_E_NPZ_FORMAT", "Too many entries for ZIP32 .npz archive (>65535)");
+    }
     std::vector<uint8_t> zip;
     std::vector<LocalRec> recs;
     recs.reserve(entries.size());
 
     for (const auto& e : entries) {
         std::string fname = e.name + ".npy";
+        if (fname.size() > 65535u) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Entry filename too long for ZIP32 .npz archive: " + e.name);
+        }
         auto blob = detail::build_npy_bytes(e.descr, e.shape, e.raw.data(), e.raw.size());
+        if (blob.size() > 0xFFFFFFFFULL || zip.size() > 0xFFFFFFFFULL ||
+            blob.size() + 30u + fname.size() > 0xFFFFFFFFULL - zip.size()) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Archive exceeds 4 GiB ZIP32 limit");
+        }
         uint32_t crc = detail::crc32_ieee(blob.data(), blob.size());
         uint32_t off = static_cast<uint32_t>(zip.size());
 
@@ -232,6 +290,9 @@ inline void write_npz_stored(const std::string& path, const std::vector<NpzEntry
         recs.push_back({fname, crc, static_cast<uint32_t>(blob.size()), off});
     }
 
+    if (zip.size() > 0xFFFFFFFFULL) {
+        throw CompilerError("ANF_E_NPZ_FORMAT", "Archive central directory offset exceeds 4 GiB ZIP32 limit");
+    }
     uint32_t cd_off = static_cast<uint32_t>(zip.size());
     for (const auto& r : recs) {
         detail::append_u32_le(zip, 0x02014B50u);
@@ -269,6 +330,116 @@ inline void write_npz_stored(const std::string& path, const std::vector<NpzEntry
     if (!ofs) throw CompilerError("ANF_E_IO_WRITE", "Failed to open .npz file: " + path);
     ofs.write(reinterpret_cast<const char*>(zip.data()), static_cast<std::streamsize>(zip.size()));
     if (!ofs) throw CompilerError("ANF_E_IO_WRITE", "Failed to write .npz file: " + path);
+}
+
+struct NpzReadEntry {
+    std::string name;  // entry name with trailing .npy stripped
+    NpyArray array;
+};
+
+inline std::vector<NpzReadEntry> read_npz_bytes(const uint8_t* buf, size_t len) {
+    if (len < 22) {
+        throw CompilerError("ANF_E_NPZ_FORMAT", "Invalid or truncated .npz archive");
+    }
+    // Locate End of Central Directory record (0x06054B50) scanning backward up to 65557 bytes
+    size_t min_pos = (len > 65557) ? (len - 65557) : 0;
+    size_t eocd = std::string::npos;
+    for (size_t pos = len - 22;; --pos) {
+        if (detail::read_u32_le(buf + pos) == 0x06054B50u) {
+            uint16_t comment_len = detail::read_u16_le(buf + pos + 20);
+            if (pos + 22 + comment_len == len) {
+                eocd = pos;
+                break;
+            }
+        }
+        if (pos == min_pos) break;
+    }
+    if (eocd == std::string::npos) {
+        throw CompilerError("ANF_E_NPZ_FORMAT", "Could not locate ZIP central directory in .npz archive");
+    }
+
+    uint16_t total_entries = detail::read_u16_le(buf + eocd + 10);
+    uint32_t cd_size = detail::read_u32_le(buf + eocd + 12);
+    uint32_t cd_off = detail::read_u32_le(buf + eocd + 16);
+    if (static_cast<size_t>(cd_off) + static_cast<size_t>(cd_size) > len) {
+        throw CompilerError("ANF_E_NPZ_FORMAT", "Truncated ZIP central directory in .npz archive");
+    }
+
+    std::vector<NpzReadEntry> entries;
+    entries.reserve(total_entries);
+    size_t cur = cd_off;
+    for (uint16_t idx = 0; idx < total_entries; ++idx) {
+        if (cur + 46 > len || detail::read_u32_le(buf + cur) != 0x02014B50u) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Corrupt central directory entry in .npz archive");
+        }
+        uint16_t method = detail::read_u16_le(buf + cur + 10);
+        uint32_t cd_crc = detail::read_u32_le(buf + cur + 16);
+        uint32_t comp_sz = detail::read_u32_le(buf + cur + 20);
+        uint32_t uncomp_sz = detail::read_u32_le(buf + cur + 24);
+        uint16_t name_len = detail::read_u16_le(buf + cur + 28);
+        uint16_t extra_len = detail::read_u16_le(buf + cur + 30);
+        uint16_t comment_len = detail::read_u16_le(buf + cur + 32);
+        uint32_t local_off = detail::read_u32_le(buf + cur + 42);
+        if (cur + 46 + name_len + extra_len + comment_len > len) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Truncated central directory metadata in .npz archive");
+        }
+        std::string fname(reinterpret_cast<const char*>(buf + cur + 46), name_len);
+        cur += 46 + name_len + extra_len + comment_len;
+
+        if (fname.size() < 4 || fname.substr(fname.size() - 4) != ".npy") {
+            continue;
+        }
+        if (method != 0) {
+            throw CompilerError(
+                "ANF_E_NPZ_COMPRESSED",
+                "Compressed .npz entry '" + fname + "' (ZIP method=" + std::to_string(method) +
+                    ") is not supported by zero-dependency anf-cc; save with np.savez (uncompressed) or pass through `anf quantize`");
+        }
+        if (comp_sz != uncomp_sz) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Mismatched ZIP stored sizes in .npz archive: " + fname);
+        }
+        if (static_cast<size_t>(local_off) > len || 30u > len - static_cast<size_t>(local_off) ||
+            detail::read_u32_le(buf + local_off) != 0x04034B50u) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Invalid local file header in .npz archive");
+        }
+        uint16_t l_name = detail::read_u16_le(buf + local_off + 26);
+        uint16_t l_extra = detail::read_u16_le(buf + local_off + 28);
+        size_t hdr_span = 30u + static_cast<size_t>(l_name) + static_cast<size_t>(l_extra);
+        if (hdr_span > len - static_cast<size_t>(local_off)) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Truncated local file header in .npz archive: " + fname);
+        }
+        size_t data_off = static_cast<size_t>(local_off) + hdr_span;
+        size_t data_sz = comp_sz;
+        if (data_sz > len - data_off) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "Truncated .npy payload in .npz archive: " + fname);
+        }
+        if (cd_crc != 0 && detail::crc32_ieee(buf + data_off, data_sz) != cd_crc) {
+            throw CompilerError("ANF_E_NPZ_FORMAT", "CRC-32 mismatch in .npz entry: " + fname);
+        }
+        std::string stem = fname.substr(0, fname.size() - 4);
+        entries.push_back({std::move(stem), read_npy_bytes(buf + data_off, data_sz)});
+    }
+
+    std::sort(entries.begin(), entries.end(),
+              [](const NpzReadEntry& a, const NpzReadEntry& b) { return a.name < b.name; });
+    return entries;
+}
+
+inline std::vector<NpzReadEntry> read_npz(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) throw CompilerError("ANF_E_IO_READ", "Failed to open .npz file: " + path);
+    auto end_pos = ifs.tellg();
+    if (end_pos < 0) throw CompilerError("ANF_E_IO_READ", "Failed to determine .npz file size: " + path);
+    auto sz = static_cast<size_t>(end_pos);
+    ifs.seekg(0);
+    std::vector<uint8_t> buf(sz);
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+        if (!ifs || static_cast<size_t>(ifs.gcount()) != sz) {
+            throw CompilerError("ANF_E_IO_READ", "Short read on .npz file: " + path);
+        }
+    }
+    return read_npz_bytes(buf.data(), buf.size());
 }
 
 }  // namespace anf

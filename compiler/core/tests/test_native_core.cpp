@@ -1,5 +1,6 @@
 #include "anf/analyzer.hpp"
 #include "anf/anf_isa.hpp"
+#include "anf/calib_loader.hpp"
 #include "anf/command_ir.hpp"
 #include "anf/compiler.hpp"
 #include "anf/compact.hpp"
@@ -11,6 +12,7 @@
 #include "anf/math_quant.hpp"
 #include "anf/npy_npz.hpp"
 #include "anf/program_builder.hpp"
+#include "anf/quant_engine.hpp"
 #include "anf/quant_fusion.hpp"
 #include "anf/schedule_verifier.hpp"
 #include "anf/target_registry.hpp"
@@ -2189,6 +2191,1184 @@ static void test_compact_store() {
     pixel[16]=42;
     compact::pack(d,2,3,pixel.data(),check);
     ANF_CHECK_EQ(count,1);
+    std::cout << "[PASS] test_compact_store\n";
+}
+
+static void test_npz_and_calib_loader() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_calib_loader";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir / "samples");
+
+    const std::vector<int64_t> sh1 = {1, 2, 2, 2};
+    std::vector<float> s0 = {0.1f, 0.2f, 0.3f, 0.4f, -0.1f, -0.2f, -0.3f, -0.4f};
+    std::vector<float> s1 = {1.0f, 1.1f, 1.2f, 1.3f, -1.0f, -1.1f, -1.2f, -1.3f};
+    std::vector<float> s2 = {2.0f, 2.1f, 2.2f, 2.3f, -2.0f, -2.1f, -2.2f, -2.3f};
+
+    auto f0 = tmp_dir / "samples" / "00_a.npy";
+    auto f1 = tmp_dir / "samples" / "01_b.npy";
+    auto f2 = tmp_dir / "samples" / "02_c.npy";
+    write_npy(f0.string(), "<f4", sh1, s0.data(), s0.size() * sizeof(float));
+    write_npy(f1.string(), "<f4", sh1, s1.data(), s1.size() * sizeof(float));
+    write_npy(f2.string(), "<f4", sh1, s2.data(), s2.size() * sizeof(float));
+
+    // 1. Directory loading + deterministic sort + max_samples cap
+    auto ds_dir = load_calibration_dataset((tmp_dir / "samples").string(), sh1, 2);
+    ANF_CHECK(ds_dir.mode == "npy_directory");
+    ANF_CHECK_EQ(ds_dir.samples.size(), 2u);
+    ANF_CHECK(ds_dir.samples[0].name == "00_a.npy");
+    ANF_CHECK(ds_dir.samples[1].name == "01_b.npy");
+    ANF_CHECK(ds_dir.samples[0].nchw == s0);
+    ANF_CHECK(ds_dir.samples[1].nchw == s1);
+
+    // 2. NPZ roundtrip + loading
+    auto to_raw = [](const std::vector<float>& v) {
+        std::vector<uint8_t> r(v.size() * sizeof(float));
+        std::memcpy(r.data(), v.data(), r.size());
+        return r;
+    };
+    auto npz_path = tmp_dir / "calib.npz";
+    write_npz_stored(npz_path.string(), {
+        {"s_b", "<f4", sh1, to_raw(s1)},
+        {"s_a", "<f4", sh1, to_raw(s0)},
+    });
+    auto ds_npz = load_calibration_dataset(npz_path.string(), sh1);
+    ANF_CHECK(ds_npz.mode == "npz_archive");
+    ANF_CHECK_EQ(ds_npz.samples.size(), 2u);
+    ANF_CHECK(ds_npz.samples[0].name == "s_a");
+    ANF_CHECK(ds_npz.samples[0].nchw == s0);
+    ANF_CHECK(ds_npz.samples[1].name == "s_b");
+    ANF_CHECK(ds_npz.samples[1].nchw == s1);
+
+    // 3. Batched .npy [3, 2, 2, 2]
+    std::vector<float> batch;
+    batch.insert(batch.end(), s0.begin(), s0.end());
+    batch.insert(batch.end(), s1.begin(), s1.end());
+    batch.insert(batch.end(), s2.begin(), s2.end());
+    auto batch_path = tmp_dir / "batch.npy";
+    write_npy(batch_path.string(), "<f4", {3, 2, 2, 2}, batch.data(), batch.size() * sizeof(float));
+    auto ds_batch = load_calibration_dataset(batch_path.string(), sh1);
+    ANF_CHECK(ds_batch.mode == "npy_batch");
+    ANF_CHECK_EQ(ds_batch.samples.size(), 3u);
+    ANF_CHECK(ds_batch.samples[2].nchw == s2);
+
+    // 4. Text manifest list
+    auto txt_path = tmp_dir / "list.txt";
+    {
+        std::ofstream ofs(txt_path);
+        ofs << "# comment line\n\nsamples/02_c.npy\nsamples/00_a.npy\n";
+    }
+    auto ds_list = load_calibration_dataset(txt_path.string(), sh1);
+    ANF_CHECK(ds_list.mode == "manifest_list");
+    ANF_CHECK_EQ(ds_list.samples.size(), 2u);
+    ANF_CHECK(ds_list.samples[0].nchw == s2);
+    ANF_CHECK(ds_list.samples[1].nchw == s0);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_npz_and_calib_loader\n";
+}
+
+static void test_quant_methods_and_overrides() {
+    // Non-uniform realistic distribution with 99.98% mass in [0, ~5.0] and 0.02% extreme outlier at 50.0
+    const int bins = 2048;
+    const double absmax = 50.0;
+    std::vector<uint64_t> hist(bins, 0ULL);
+    for (int i = 1; i < 200; ++i) {
+        hist[i] = static_cast<uint64_t>(std::max(1.0, 4000.0 * std::exp(-static_cast<double>(i) / 35.0)));
+    }
+    hist[bins - 1] = 10ULL;                          // extreme outliers near 50.0
+
+    double s_mm = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::MinMax);
+    double s_p99 = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::Percentile, 99.9);
+    double s_kl = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::EntropyKL);
+    double s_mse = solve_activation_scale_from_hist(hist, absmax, ActCalibMethod::MSE);
+
+    ANF_CHECK(s_mm > 0.35);
+    ANF_CHECK(s_p99 < s_mm * 0.25);
+    ANF_CHECK(s_kl < s_mm * 0.50);
+    ANF_CHECK(s_mse < s_mm);
+
+    auto ov = parse_layer_override_spec("*head*:method=percentile,percentile=99.9,weight=per_channel_mse");
+    ANF_CHECK(ov.pattern == "*head*");
+    ANF_CHECK(ov.act_method.has_value() && *ov.act_method == ActCalibMethod::Percentile);
+    ANF_CHECK(ov.percentile.has_value() && std::fabs(*ov.percentile - 99.9) < 1e-6);
+    ANF_CHECK(ov.weight_method.has_value() && *ov.weight_method == WeightQuantMethod::PerChannelMSE);
+    ANF_CHECK(matches_layer_pattern(ov.pattern, "det_head_0", "out0", "Conv"));
+    ANF_CHECK(matches_layer_pattern("op:Add", "add_3", "t3", "Add"));
+    ANF_CHECK(!matches_layer_pattern("op:Add", "conv_3", "t3", "Conv"));
+    std::cout << "[PASS] test_quant_methods_and_overrides\n";
+}
+
+static void test_unified_classification_bn_add_vm() {
+    // Build a synthetic classification ONNX with Conv + BN + Relu -> Conv + Add (mismatched scales!) + Relu -> GAP -> Flatten -> Gemm
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_unified_cls";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "synth_cls_bn_add.onnx";
+    auto quant_dir = tmp_dir / "quant_out";
+    auto bundle_dir = tmp_dir / "bundle_out";
+    auto dump_npz = tmp_dir / "dequant_out.npz";
+
+    std::vector<uint8_t> graph;
+    pb_emit::write_str(graph, 2, "synth_cls_bn_add");
+
+    const int C = 16, H = 8, W = 8, NUM_CLS = 16;
+    auto vi_in = pb_emit::make_value_info("input", {1, C, H, W});
+    pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+    // Conv1: 3x3, C->C + BN + Relu
+    std::vector<float> w1(static_cast<size_t>(C) * C * 9, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        for (int i = 0; i < C; ++i) {
+            for (int k = 0; k < 9; ++k) {
+                w1[(static_cast<size_t>(o) * C + i) * 9 + k] =
+                    ((o == i && k == 4) ? 0.6f : 0.0f) + ((o * 5 + i * 3 + k) % 7 - 3) * 0.02f;
+            }
+        }
+    }
+    std::vector<float> b1(C, 0.1f);
+    std::vector<float> bn_g(C, 1.2f), bn_b(C, 0.05f), bn_m(C, 0.02f), bn_v(C, 0.8f);
+    // Conv2: 1x1, C->C with 6x larger scale to force Add scale mismatch!
+    std::vector<float> w2(static_cast<size_t>(C) * C, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        for (int i = 0; i < C; ++i) {
+            w2[static_cast<size_t>(o) * C + i] = ((o == i) ? 3.2f : ((o + i) % 5 - 2) * 0.12f);
+        }
+    }
+    std::vector<float> b2(C, -0.2f);
+    // Gemm: [NUM_CLS, C]
+    std::vector<float> w3(static_cast<size_t>(NUM_CLS) * C, 0.0f);
+    for (int o = 0; o < NUM_CLS; ++o) {
+        for (int i = 0; i < C; ++i) {
+            w3[static_cast<size_t>(o) * C + i] = ((o == i) ? 0.8f : ((o * 3 + i) % 5 - 2) * 0.05f);
+        }
+    }
+    std::vector<float> b3(NUM_CLS, 0.05f);
+
+    auto add_init = [&](const std::string& name, const std::vector<int64_t>& dims, const std::vector<float>& vals) {
+        auto t = pb_emit::make_float_tensor(name, dims, vals);
+        pb_emit::write_bytes(graph, 5, t.data(), t.size());
+    };
+    add_init("w1", {C, C, 3, 3}, w1);
+    add_init("b1", {C}, b1);
+    add_init("bn_g", {C}, bn_g);
+    add_init("bn_b", {C}, bn_b);
+    add_init("bn_m", {C}, bn_m);
+    add_init("bn_v", {C}, bn_v);
+    add_init("w2", {C, C, 1, 1}, w2);
+    add_init("b2", {C}, b2);
+    add_init("w3", {NUM_CLS, C}, w3);
+    add_init("b3", {NUM_CLS}, b3);
+
+    auto add_node = [&](const std::vector<uint8_t>& n) { pb_emit::write_bytes(graph, 1, n.data(), n.size()); };
+    add_node(pb_emit::make_node("Conv", "conv1", {"input", "w1", "b1"}, {"c1"}, {
+        pb_emit::make_attr_ints("kernel_shape", {3, 3}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {1, 1, 1, 1}),
+    }));
+    add_node(pb_emit::make_node("BatchNormalization", "bn1", {"c1", "bn_g", "bn_b", "bn_m", "bn_v"}, {"b1_out"}));
+    add_node(pb_emit::make_node("Relu", "relu1", {"b1_out"}, {"r1"}));
+    add_node(pb_emit::make_node("Conv", "conv2", {"r1", "w2", "b2"}, {"c2"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    }));
+    add_node(pb_emit::make_node("Add", "add1", {"r1", "c2"}, {"a1"}));
+    add_node(pb_emit::make_node("Relu", "relu2", {"a1"}, {"r2"}));
+    add_node(pb_emit::make_node("GlobalAveragePool", "gap1", {"r2"}, {"g1"}));
+    add_node(pb_emit::make_node("Flatten", "flat1", {"g1"}, {"f1"}));
+    {
+        std::vector<uint8_t> attr_tb;
+        pb_emit::write_str(attr_tb, 1, "transB");
+        pb_emit::write_int(attr_tb, 3, 1);
+        pb_emit::write_int(attr_tb, 20, 2);  // INT
+        add_node(pb_emit::make_node("Gemm", "fc1", {"f1", "w3", "b3"}, {"logits"}, {attr_tb}));
+    }
+
+    auto vi_out = pb_emit::make_value_info("logits", {1, NUM_CLS});
+    pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+    std::vector<uint8_t> model_bytes;
+    pb_emit::write_int(model_bytes, 1, 8);
+    pb_emit::write_bytes(model_bytes, 7, graph.data(), graph.size());
+    {
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(model_bytes, 8, oi.data(), oi.size());
+    }
+    {
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(model_bytes.data()), static_cast<std::streamsize>(model_bytes.size()));
+    }
+
+    // Create 3-sample calibration batch .npy
+    std::vector<float> batch(static_cast<size_t>(3) * C * H * W);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i] = static_cast<float>(std::sin(static_cast<double>(i) * 0.13) * 1.5);
+    }
+    auto calib_path = tmp_dir / "calib_3.npy";
+    write_npy(calib_path.string(), "<f4", {3, C, H, W}, batch.data(), batch.size() * sizeof(float));
+
+    // Stage 1: anf quantize (MSE + per_channel_mse + dump outputs)
+    QuantConfig qcfg;
+    qcfg.pipeline = "auto";
+    qcfg.calib_path = calib_path.string();
+    qcfg.act_method = ActCalibMethod::MSE;
+    qcfg.weight_method = WeightQuantMethod::PerChannelMSE;
+    qcfg.dump_outputs_path = dump_npz.string();
+    auto qout = quantize_onnx_model(onnx_path.string(), quant_dir.string(), qcfg);
+    ANF_CHECK(qout.at("ok").as_bool());
+    ANF_CHECK(qout.at("summary").at("pipeline").as_string() == "classification");
+    ANF_CHECK_EQ(qout.at("summary").at("calib_samples").as_int(), 3);
+    ANF_CHECK(qout.at("summary").at("output_sqnr_db").as_double() > 25.0);
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_profile.json"));
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_report.json"));
+    ANF_CHECK(std::filesystem::exists(quant_dir / "quant_report.md"));
+    ANF_CHECK(std::filesystem::exists(dump_npz));
+    auto dumped = read_npz(dump_npz.string());
+    ANF_CHECK_EQ(dumped.size(), 6u);  // 3 samples * (dequant + fp32)
+
+    // Stage 2: compile using frozen quant_profile.json and verify bit-exact on AnfVm!
+    CompileOptions copts;
+    copts.onnx_path = onnx_path.string();
+    copts.out_dir = bundle_dir.string();
+    copts.sample_path = calib_path.string();
+    copts.quant_profile_path = (quant_dir / "quant_profile.json").string();
+    auto manifest = compile_kv260(copts);
+    ANF_CHECK(manifest.contains("quant_summary"));
+    auto vm = verify_bundle_vm(bundle_dir.string());
+    ANF_CHECK(vm.at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_unified_classification_bn_add_vm (output SQNR="
+              << qout.at("summary").at("output_sqnr_db").as_double() << " dB, VM=PASS)\n";
+}
+
+static void test_m3_cle_bias_correction_and_sensitivity() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_m3_cle_bc_sens";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "imbalanced_2conv.onnx";
+    auto q_base_dir = tmp_dir / "q_base";
+    auto q_m3_dir = tmp_dir / "q_m3";
+    auto bundle_dir = tmp_dir / "bundle";
+
+    std::vector<uint8_t> graph;
+    pb_emit::write_str(graph, 2, "imbalanced_2conv");
+    const int C = 16, H = 8, W = 8;
+    auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+    pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+    // Conv1 has 40x channel imbalance (ch 0 = 8.0, ch 1..15 = 0.2), Conv2 inverts it (ch 0 = 0.05, ch 1..15 = 2.0)
+    std::vector<float> w1(static_cast<size_t>(C) * C, 0.0f);
+    std::vector<float> b1(C, 0.0f);
+    std::vector<float> w2(static_cast<size_t>(C) * C, 0.0f);
+    std::vector<float> b2(C, 0.0f);
+    for (int o = 0; o < C; ++o) {
+        float g1 = (o == 0) ? 8.0f : 0.2f;
+        b1[o] = 0.1f * g1;
+        for (int i = 0; i < C; ++i) {
+            w1[static_cast<size_t>(o) * C + i] = ((o == i) ? 1.0f : 0.05f) * g1;
+            float g2 = (i == 0) ? 0.05f : 2.0f;
+            w2[static_cast<size_t>(o) * C + i] = ((o == i) ? 1.0f : ((o + i) % 3 - 1) * 0.1f) * g2;
+        }
+        b2[o] = 0.05f * static_cast<float>(o - 7);
+    }
+    auto add_init = [&](const std::string& n, const std::vector<int64_t>& d, const std::vector<float>& v) {
+        auto t = pb_emit::make_float_tensor(n, d, v);
+        pb_emit::write_bytes(graph, 5, t.data(), t.size());
+    };
+    add_init("w1", {C, C, 1, 1}, w1);
+    add_init("b1", {C}, b1);
+    add_init("w2", {C, C, 1, 1}, w2);
+    add_init("b2", {C}, b2);
+
+    auto c1 = pb_emit::make_node("Conv", "conv1", {"x", "w1", "b1"}, {"c1"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    });
+    auto r1 = pb_emit::make_node("Relu", "relu1", {"c1"}, {"r1"});
+    auto c2 = pb_emit::make_node("Conv", "conv2", {"r1", "w2", "b2"}, {"y"}, {
+        pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+        pb_emit::make_attr_ints("strides", {1, 1}),
+        pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+    });
+    pb_emit::write_bytes(graph, 1, c1.data(), c1.size());
+    pb_emit::write_bytes(graph, 1, r1.data(), r1.size());
+    pb_emit::write_bytes(graph, 1, c2.data(), c2.size());
+
+    auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+    pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+    std::vector<uint8_t> model_bytes;
+    pb_emit::write_int(model_bytes, 1, 8);
+    pb_emit::write_bytes(model_bytes, 7, graph.data(), graph.size());
+    {
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(model_bytes, 8, oi.data(), oi.size());
+    }
+    {
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(model_bytes.data()), static_cast<std::streamsize>(model_bytes.size()));
+    }
+
+    // 4-sample calibration batch
+    std::vector<float> batch(static_cast<size_t>(4) * C * H * W);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        batch[i] = static_cast<float>(std::cos(static_cast<double>(i) * 0.17) + 0.5);
+    }
+    auto calib_path = tmp_dir / "calib4.npy";
+    write_npy(calib_path.string(), "<f4", {4, C, H, W}, batch.data(), batch.size() * sizeof(float));
+
+    QuantConfig base_cfg;
+    base_cfg.pipeline = "detection";
+    base_cfg.calib_path = calib_path.string();
+    base_cfg.act_method = ActCalibMethod::MinMax;
+    auto base_res = quantize_onnx_model(onnx_path.string(), q_base_dir.string(), base_cfg);
+
+    QuantConfig m3_cfg = base_cfg;
+    m3_cfg.cle = true;
+    m3_cfg.bias_correction = true;
+    m3_cfg.sensitivity_scan = true;
+    auto m3_res = quantize_onnx_model(onnx_path.string(), q_m3_dir.string(), m3_cfg);
+
+    double sqnr_base = base_res.at("summary").at("output_sqnr_db").as_double();
+    double sqnr_m3 = m3_res.at("summary").at("output_sqnr_db").as_double();
+    ANF_CHECK(sqnr_m3 > sqnr_base + 5.0);  // CLE + BC dramatically improves imbalanced channels!
+    ANF_CHECK(m3_res.at("summary").at("sensitivity_scanned").as_bool());
+    const auto& larr = m3_res.at("report").at("layers").as_array();
+    ANF_CHECK(larr[0].contains("sensitivity_sqnr_db"));
+    ANF_CHECK(larr[0].contains("suggestion"));
+
+    // Compile with frozen CLE+BC quant_profile and verify bit-exact on AnfVm!
+    CompileOptions copts;
+    copts.onnx_path = onnx_path.string();
+    copts.out_dir = bundle_dir.string();
+    copts.pipeline = "detection";
+    copts.sample_path = calib_path.string();
+    copts.quant_profile_path = (q_m3_dir / "quant_profile.json").string();
+    (void)compile_kv260(copts);
+    ANF_CHECK(verify_bundle_vm(bundle_dir.string()).at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_m3_cle_bias_correction_and_sensitivity (base=" << sqnr_base
+              << " dB -> CLE+BC=" << sqnr_m3 << " dB, VM=PASS)\n";
+}
+
+static void test_m4_qdq_symmetric_import_and_asymmetric_reject() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_m4_qdq";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_sym = tmp_dir / "qdq_sym.onnx";
+    auto onnx_asym = tmp_dir / "qdq_asym.onnx";
+    auto q_dir = tmp_dir / "q_out";
+    auto b_dir = tmp_dir / "b_out";
+
+    auto make_int8_tensor = [](const std::string& name, const std::vector<int64_t>& dims, const std::vector<int8_t>& vals) {
+        std::vector<uint8_t> t;
+        for (int64_t d : dims) pb_emit::write_int(t, 1, d);
+        pb_emit::write_int(t, 2, 3);  // INT8
+        pb_emit::write_str(t, 8, name);
+        pb_emit::write_bytes(t, 9, vals.data(), vals.size());
+        return t;
+    };
+
+    auto build_qdq_onnx = [&](const std::filesystem::path& out_p, int8_t zp_val) {
+        std::vector<uint8_t> graph;
+        pb_emit::write_str(graph, 2, "qdq_net");
+        const int C = 16, H = 8, W = 8;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+        std::vector<int8_t> wq(static_cast<size_t>(C) * C, 0);
+        std::vector<float> w_sc(C, 0.01f);
+        for (int o = 0; o < C; ++o) {
+            w_sc[o] = 0.008f + 0.001f * static_cast<float>(o % 4);
+            for (int i = 0; i < C; ++i) {
+                wq[static_cast<size_t>(o) * C + i] = static_cast<int8_t>((o == i) ? 80 : ((o + i) % 5 - 2) * 5);
+            }
+        }
+        std::vector<float> b(C, 0.05f);
+
+        auto add_t = [&](const std::vector<uint8_t>& td) { pb_emit::write_bytes(graph, 5, td.data(), td.size()); };
+        add_t(pb_emit::make_float_tensor("s_in", {1}, {0.02f}));
+        add_t(make_int8_tensor("z_in", {1}, {zp_val}));
+        add_t(make_int8_tensor("w_i8", {C, C, 1, 1}, wq));
+        add_t(pb_emit::make_float_tensor("w_sc", {C}, w_sc));
+        add_t(make_int8_tensor("w_zp", {C}, std::vector<int8_t>(C, 0)));
+        add_t(pb_emit::make_float_tensor("b_fp", {C}, b));
+        add_t(pb_emit::make_float_tensor("s_out", {1}, {0.03f}));
+        add_t(make_int8_tensor("z_out", {1}, {0}));
+
+        auto add_n = [&](const std::vector<uint8_t>& nd) { pb_emit::write_bytes(graph, 1, nd.data(), nd.size()); };
+        add_n(pb_emit::make_node("QuantizeLinear", "q_in", {"x", "s_in", "z_in"}, {"x_q"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_in", {"x_q", "s_in", "z_in"}, {"x_dq"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_w", {"w_i8", "w_sc", "w_zp"}, {"w_dq"}));
+        add_n(pb_emit::make_node("Conv", "conv0", {"x_dq", "w_dq", "b_fp"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        add_n(pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"}));
+        add_n(pb_emit::make_node("QuantizeLinear", "q_out", {"r0", "s_out", "z_out"}, {"y_q"}));
+        add_n(pb_emit::make_node("DequantizeLinear", "dq_out", {"y_q", "s_out", "z_out"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        {
+            std::vector<uint8_t> oi;
+            pb_emit::write_int(oi, 2, 13);
+            pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        }
+        std::ofstream ofs(out_p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    };
+
+    build_qdq_onnx(onnx_sym, 0);
+    build_qdq_onnx(onnx_asym, 12);
+
+    // 1. Asymmetric QDQ must be caught by both preflight and quantizer
+    auto m_asym = onnx::load_onnx(onnx_asym.string());
+    auto chk_asym = check_compatibility(m_asym, "detection");
+    ANF_CHECK(!chk_asym.at("compatible").as_bool());
+    ANF_CHECK(chk_asym.at("issues").as_array()[0].at("reason_key").as_string() == "compat.reason.qdq_asymmetric");
+
+    // 2. Symmetric QDQ imports cleanly, preserves QAT scales, and passes AnfVm bit-exact!
+    QuantConfig qcfg;
+    qcfg.pipeline = "detection";
+    auto qres = quantize_onnx_model(onnx_sym.string(), q_dir.string(), qcfg);
+    ANF_CHECK(qres.at("ok").as_bool());
+    const auto& l0 = qres.at("report").at("layers").as_array()[0];
+    ANF_CHECK(l0.at("method_used").as_string() == "qdq_import");
+    ANF_CHECK(std::fabs(l0.at("out_scale").as_double() - 0.03) < 1e-6);
+
+    CompileOptions copts;
+    copts.onnx_path = onnx_sym.string();
+    copts.out_dir = b_dir.string();
+    copts.pipeline = "detection";
+    copts.quant_profile_path = (q_dir / "quant_profile.json").string();
+    (void)compile_kv260(copts);
+    ANF_CHECK(verify_bundle_vm(b_dir.string()).at("passed").as_bool());
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_m4_qdq_symmetric_import_and_asymmetric_reject (QDQ scale=0.03, VM=PASS)\n";
+}
+
+#include "anf/quant_cache.hpp"
+
+static void test_sha256_and_incremental_quant_cache() {
+    // 1. NIST SHA-256 test vectors
+    ANF_CHECK(sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    ANF_CHECK(sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_quant_cache";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "chain12.onnx";
+    auto cache_dir = tmp_dir / "cache";
+    auto calib_path = tmp_dir / "calib.npy";
+
+    // Build a 12-layer Conv+Relu chain (C=16, H=8, W=8) so strided checkpoints are created
+    constexpr int kLayers = 12;
+    constexpr int C = 16, H = 8, W = 8;
+    {
+        std::vector<uint8_t> graph;
+        pb_emit::write_str(graph, 2, "chain12");
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+
+        std::string cur = "x";
+        for (int i = 0; i < kLayers; ++i) {
+            std::vector<float> w(C * C, 0.0f);
+            for (int oc = 0; oc < C; ++oc) {
+                for (int ic = 0; ic < C; ++ic) {
+                    int idx = (i + 1) * 131 + oc * 17 + ic * 7;
+                    w[oc * C + ic] = ((idx % 19) - 9) * 0.03f;
+                }
+                w[oc * C + oc] += 0.4f;
+            }
+            std::vector<float> b(C, 0.01f * static_cast<float>(i % 3));
+            std::string wn = "w" + std::to_string(i);
+            std::string bn = "b" + std::to_string(i);
+            auto tw = pb_emit::make_float_tensor(wn, {C, C, 1, 1}, w);
+            auto tb = pb_emit::make_float_tensor(bn, {C}, b);
+            pb_emit::write_bytes(graph, 5, tw.data(), tw.size());
+            pb_emit::write_bytes(graph, 5, tb.data(), tb.size());
+
+            std::string co = "c" + std::to_string(i);
+            std::string ro = (i + 1 == kLayers) ? "y" : ("r" + std::to_string(i));
+            auto nc = pb_emit::make_node("Conv", "conv_" + std::to_string(i), {cur, wn, bn}, {co}, {
+                pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+                pb_emit::make_attr_ints("strides", {1, 1}),
+                pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+            });
+            auto nr = pb_emit::make_node("Relu", "relu_" + std::to_string(i), {co}, {ro});
+            pb_emit::write_bytes(graph, 1, nc.data(), nc.size());
+            pb_emit::write_bytes(graph, 1, nr.data(), nr.size());
+            cur = ro;
+        }
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    // Write 2-sample calibration .npy [2, C, H, W]
+    {
+        std::vector<float> xs(2 * C * H * W);
+        for (size_t k = 0; k < xs.size(); ++k) {
+            xs[k] = std::sin(static_cast<float>(k) * 0.13f) * 1.2f;
+        }
+        write_npy(calib_path.string(), "<f4", {2, C, H, W}, xs.data(), xs.size() * sizeof(float));
+    }
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    auto assert_bit_exact = [](const QuantExecutionResult& a, const QuantExecutionResult& b) {
+        ANF_CHECK_EQ(a.profile.layers.size(), b.profile.layers.size());
+        ANF_CHECK_EQ(a.report.layers.size(), b.report.layers.size());
+        for (size_t i = 0; i < a.profile.layers.size(); ++i) {
+            const auto& la = a.profile.layers[i];
+            const auto& lb = b.profile.layers[i];
+            ANF_CHECK(std::fabs(la.out_scale - lb.out_scale) == 0.0);
+            ANF_CHECK_EQ(la.shift, lb.shift);
+            ANF_CHECK(la.scales_u8 == lb.scales_u8);
+            ANF_CHECK(la.bias_i32 == lb.bias_i32);
+            const auto& ma = a.report.layers[i];
+            const auto& mb = b.report.layers[i];
+            ANF_CHECK(std::fabs(ma.sqnr_db - mb.sqnr_db) < 1e-12);
+            ANF_CHECK(std::fabs(ma.cosine_sim - mb.cosine_sim) < 1e-12);
+        }
+    };
+
+    // 2. Cold run -> miss
+    QuantConfig cfg_base;
+    cfg_base.pipeline = "detection";
+    cfg_base.calib_path = calib_path.string();
+    cfg_base.act_method = ActCalibMethod::MinMax;
+    cfg_base.cache_dir = cache_dir.string();
+    auto r_cold = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_cold.report.cache_status == "miss");
+    ANF_CHECK(!r_cold.report.cache_fp32_hit);
+    ANF_CHECK_EQ(r_cold.report.cache_reused_layers, 0);
+
+    // 3. Identical re-run -> full_hit (bit-exact)
+    auto r_full = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_full.report.cache_status == "full_hit");
+    ANF_CHECK(r_full.report.cache_fp32_hit);
+    ANF_CHECK_EQ(r_full.report.cache_reused_layers, kLayers);
+    assert_bit_exact(r_cold, r_full);
+
+    // 4. Global method switch minmax -> percentile -> fp32_hit (bit-exact vs --no-cache)
+    QuantConfig cfg_pct = cfg_base;
+    cfg_pct.act_method = ActCalibMethod::Percentile;
+    cfg_pct.percentile = 99.5;
+    auto r_pct_inc = run_quantization(model, shapes, cfg_pct, onnx_path.string());
+    ANF_CHECK(r_pct_inc.report.cache_status == "fp32_hit");
+    ANF_CHECK(r_pct_inc.report.cache_fp32_hit);
+    QuantConfig cfg_pct_fresh = cfg_pct;
+    cfg_pct_fresh.no_cache = true;
+    cfg_pct_fresh.cache_dir.clear();
+    auto r_pct_ref = run_quantization(model, shapes, cfg_pct_fresh, onnx_path.string());
+    assert_bit_exact(r_pct_inc, r_pct_ref);
+
+    // 5. Late single-layer override WITHOUT bias_correction -> partial_hit (bit-exact vs fresh)
+    // First warm cache with cfg_base
+    (void)run_quantization(model, shapes, cfg_base, onnx_path.string());
+    QuantConfig cfg_late = cfg_base;
+    cfg_late.overrides.push_back(parse_layer_override_spec("conv_10:method=percentile,percentile=99.0"));
+    auto r_late_inc = run_quantization(model, shapes, cfg_late, onnx_path.string());
+    ANF_CHECK(r_late_inc.report.cache_status == "partial_hit");
+    ANF_CHECK(r_late_inc.report.cache_reused_layers > 0);
+    ANF_CHECK(r_late_inc.report.cache_reused_layers <= 10);
+    QuantConfig cfg_late_fresh = cfg_late;
+    cfg_late_fresh.no_cache = true;
+    cfg_late_fresh.cache_dir.clear();
+    auto r_late_ref = run_quantization(model, shapes, cfg_late_fresh, onnx_path.string());
+    assert_bit_exact(r_late_inc, r_late_ref);
+
+    // 6. Late single-layer override WITH bias_correction=true -> partial_hit (bit-exact vs fresh)
+    QuantConfig cfg_bc = cfg_base;
+    cfg_bc.bias_correction = true;
+    auto r_bc_warm = run_quantization(model, shapes, cfg_bc, onnx_path.string());
+    (void)r_bc_warm;
+    QuantConfig cfg_bc_late = cfg_bc;
+    cfg_bc_late.overrides.push_back(parse_layer_override_spec("conv_9:method=percentile,percentile=98.5"));
+    auto r_bc_inc = run_quantization(model, shapes, cfg_bc_late, onnx_path.string());
+    ANF_CHECK(r_bc_inc.report.cache_status == "partial_hit");
+    ANF_CHECK(r_bc_inc.report.cache_reused_layers > 0);
+    QuantConfig cfg_bc_fresh = cfg_bc_late;
+    cfg_bc_fresh.no_cache = true;
+    cfg_bc_fresh.cache_dir.clear();
+    auto r_bc_ref = run_quantization(model, shapes, cfg_bc_fresh, onnx_path.string());
+    assert_bit_exact(r_bc_inc, r_bc_ref);
+
+    // 7. --no-cache bypasses reads -> miss
+    QuantConfig cfg_nc = cfg_base;
+    cfg_nc.no_cache = true;
+    auto r_nc = run_quantization(model, shapes, cfg_nc, onnx_path.string());
+    ANF_CHECK(r_nc.report.cache_status == "miss");
+    ANF_CHECK(!r_nc.report.cache_fp32_hit);
+
+    // 8. Corrupt every cache file -> graceful recovery with zero crash
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir)) {
+        std::ofstream ofs(entry.path(), std::ios::binary | std::ios::trunc);
+        ofs << "CORRUPTED!";
+    }
+    auto r_rec = run_quantization(model, shapes, cfg_base, onnx_path.string());
+    ANF_CHECK(r_rec.report.cache_status == "miss");
+    assert_bit_exact(r_cold, r_rec);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_sha256_and_incremental_quant_cache (reused=" << r_late_inc.report.cache_reused_layers << "/" << kLayers << ", bc_reused=" << r_bc_inc.report.cache_reused_layers << "/" << kLayers << ")\n";
+}
+
+static void test_ooc_bit_exact_parity() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_ooc_parity";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "branch_net.onnx";
+    auto calib_path = tmp_dir / "calib4.npy";
+    auto cache_off = tmp_dir / "cache_off";
+    auto cache_on = tmp_dir / "cache_on";
+
+    constexpr int C = 32;
+    constexpr int H = 8;
+    constexpr int W = 8;
+    constexpr int N = 4;
+
+    // Build a multi-branch graph: x -> conv0 -> relu0 -> split(b0, b1);
+    // b0 -> conv_a -> relu_a; b1 -> conv_b -> relu_b; concat(a, b) -> conv_out -> relu_out
+    {
+        auto make_w = [&](int seed, int co, int ci, int kh, int kw) {
+            std::vector<float> w(static_cast<size_t>(co) * ci * kh * kw, 0.0f);
+            for (int oc = 0; oc < co; ++oc) {
+                for (int ic = 0; ic < ci; ++ic) {
+                    for (int y = 0; y < kh; ++y) {
+                        for (int x = 0; x < kw; ++x) {
+                            size_t idx = ((static_cast<size_t>(oc) * ci + ic) * kh + y) * kw + x;
+                            int h = seed * 97 + oc * 31 + ic * 13 + y * 7 + x * 3;
+                            w[idx] = ((h % 23) - 11) * 0.025f;
+                        }
+                    }
+                    if (oc < ci && kh == 1 && kw == 1) w[static_cast<size_t>(oc) * ci + oc] += 0.35f;
+                }
+            }
+            return w;
+        };
+        auto make_b = [&](int seed, int co) {
+            std::vector<float> b(static_cast<size_t>(co), 0.0f);
+            for (int oc = 0; oc < co; ++oc) b[static_cast<size_t>(oc)] = ((seed * 17 + oc * 5) % 9 - 4) * 0.01f;
+            return b;
+        };
+
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "ooc_branch_net");
+
+        auto make_attr_int = [](const std::string& name, int64_t v) {
+            std::vector<uint8_t> a;
+            pb_emit::write_str(a, 1, name);
+            pb_emit::write_int(a, 3, v);
+            pb_emit::write_int(a, 20, 2);  // INT
+            return a;
+        };
+        auto add_init_f = [&](const std::string& name, const std::vector<int64_t>& sh, const std::vector<float>& vals) {
+            auto t = pb_emit::make_float_tensor(name, sh, vals);
+            pb_emit::write_bytes(graph, 5, t.data(), t.size());
+        };
+        auto add_init_i = [&](const std::string& name, const std::vector<int64_t>& vals) {
+            std::vector<uint8_t> t;
+            pb_emit::write_int(t, 1, static_cast<int64_t>(vals.size()));
+            pb_emit::write_int(t, 2, 7);  // INT64
+            pb_emit::write_str(t, 8, name);
+            pb_emit::write_bytes(t, 9, vals.data(), vals.size() * sizeof(int64_t));
+            pb_emit::write_bytes(graph, 5, t.data(), t.size());
+        };
+
+        add_init_f("w0", {C, C, 1, 1}, make_w(1, C, C, 1, 1));
+        add_init_f("b0", {C}, make_b(1, C));
+        add_init_i("sp", {C / 2, C / 2});
+        add_init_f("wa", {C / 2, C / 2, 1, 1}, make_w(2, C / 2, C / 2, 1, 1));
+        add_init_f("ba", {C / 2}, make_b(2, C / 2));
+        add_init_f("wb", {C / 2, C / 2, 1, 1}, make_w(3, C / 2, C / 2, 1, 1));
+        add_init_f("bb", {C / 2}, make_b(3, C / 2));
+        add_init_f("wo", {C, C, 1, 1}, make_w(4, C, C, 1, 1));
+        add_init_f("bo", {C}, make_b(4, C));
+
+        auto push_node = [&](const std::vector<uint8_t>& n) {
+            pb_emit::write_bytes(graph, 1, n.data(), n.size());
+        };
+        push_node(pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"}));
+        push_node(pb_emit::make_node("Split", "split0", {"r0", "sp"}, {"s0", "s1"}, {
+            make_attr_int("axis", 1),
+        }));
+        push_node(pb_emit::make_node("Conv", "conv_a", {"s0", "wa", "ba"}, {"ca"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_a", {"ca"}, {"ra"}));
+        push_node(pb_emit::make_node("Conv", "conv_b", {"s1", "wb", "bb"}, {"cb"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_b", {"cb"}, {"rb"}));
+        push_node(pb_emit::make_node("Concat", "concat0", {"ra", "rb"}, {"cat"}, {
+            make_attr_int("axis", 1),
+        }));
+        push_node(pb_emit::make_node("Conv", "conv_out", {"cat", "wo", "bo"}, {"co"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Relu", "relu_out", {"co"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    // Write 4-sample calibration .npy [4, C, H, W]
+    {
+        std::vector<float> xs(static_cast<size_t>(N) * C * H * W);
+        for (size_t k = 0; k < xs.size(); ++k) {
+            xs[k] = std::sin(static_cast<float>(k) * 0.17f) * 1.4f +
+                    std::cos(static_cast<float>(k) * 0.05f) * 0.4f;
+        }
+        write_npy(calib_path.string(), "<f4", {N, C, H, W}, xs.data(), xs.size() * sizeof(float));
+    }
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    QuantConfig cfg_off;
+    cfg_off.pipeline = "detection";
+    cfg_off.calib_path = calib_path.string();
+    cfg_off.act_method = ActCalibMethod::EntropyKL;
+    cfg_off.weight_method = WeightQuantMethod::PerChannelMSE;
+    cfg_off.bias_correction = true;
+    cfg_off.sensitivity_scan = true;
+    cfg_off.cache_dir = cache_off.string();
+    cfg_off.no_cache = true;
+    cfg_off.ooc_parallel = false;
+
+    QuantConfig cfg_on = cfg_off;
+    cfg_on.cache_dir = cache_on.string();
+    cfg_on.ooc_parallel = true;
+
+    QuantConfig cfg_cap = cfg_off;
+    cfg_cap.cache_dir = (tmp_dir / "cache_cap").string();
+    cfg_cap.ooc_parallel = true;
+    cfg_cap.ooc_mem_mb = 64;
+
+    auto r_off = run_quantization(model, shapes, cfg_off, onnx_path.string());
+    auto r_on = run_quantization(model, shapes, cfg_on, onnx_path.string());
+    auto r_cap = run_quantization(model, shapes, cfg_cap, onnx_path.string());
+
+    auto check_pair = [&](const QuantExecutionResult& a, const QuantExecutionResult& b) {
+        ANF_CHECK(a.report.sensitivity_scanned);
+        ANF_CHECK(b.report.sensitivity_scanned);
+        ANF_CHECK_EQ(a.profile.layers.size(), b.profile.layers.size());
+        ANF_CHECK_EQ(a.report.layers.size(), b.report.layers.size());
+
+        // Exact 0.0 byte-for-byte profile parity (ooc_parallel/ooc_mem_mb are not serialized into profile)
+        {
+            auto p_a = a.profile;
+            auto p_b = b.profile;
+            p_a.config.cache_dir.clear();
+            p_b.config.cache_dir.clear();
+            ANF_CHECK_EQ(p_a.to_json().dump(2), p_b.to_json().dump(2));
+        }
+
+        for (size_t i = 0; i < a.report.layers.size(); ++i) {
+            const auto& la = a.profile.layers[i];
+            const auto& lb = b.profile.layers[i];
+            ANF_CHECK(la.out_scale == lb.out_scale);
+            ANF_CHECK_EQ(la.shift, lb.shift);
+            ANF_CHECK(la.scales_u8 == lb.scales_u8);
+            ANF_CHECK(la.bias_i32 == lb.bias_i32);
+
+            const auto& ma = a.report.layers[i];
+            const auto& mb = b.report.layers[i];
+            ANF_CHECK(ma.sqnr_db == mb.sqnr_db);
+            ANF_CHECK(ma.cosine_sim == mb.cosine_sim);
+            ANF_CHECK(ma.mse == mb.mse);
+            ANF_CHECK(ma.mae == mb.mae);
+            ANF_CHECK(ma.max_abs_err == mb.max_abs_err);
+            ANF_CHECK_EQ(ma.has_sensitivity, mb.has_sensitivity);
+            if (ma.has_sensitivity) {
+                ANF_CHECK(ma.sensitivity_sqnr_db == mb.sensitivity_sqnr_db);
+                ANF_CHECK(ma.sensitivity_cosine == mb.sensitivity_cosine);
+            }
+        }
+    };
+    check_pair(r_off, r_on);
+    check_pair(r_off, r_cap);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_ooc_bit_exact_parity (layers=" << r_on.report.layers.size() << ", cap64=PASS, 0.000E+000 exact)\n";
+}
+
+static void test_detection_add_relu_vm() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_det_add_relu";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "det_add_relu.onnx";
+    auto out_dir = tmp_dir / "bundle";
+    const int C = 16, H = 8, W = 8;
+
+    {
+        auto make_w = [&](int seed) {
+            std::vector<float> w(static_cast<size_t>(C) * C, 0.0f);
+            for (int oc = 0; oc < C; ++oc) {
+                for (int ic = 0; ic < C; ++ic) {
+                    int h = seed * 73 + oc * 29 + ic * 11;
+                    w[static_cast<size_t>(oc) * C + ic] = ((h % 19) - 9) * 0.03f;
+                }
+                w[static_cast<size_t>(oc) * C + oc] += (oc % 2 == 0) ? -0.45f : 0.35f;
+            }
+            return w;
+        };
+        std::vector<float> b0(C, -0.2f), b1(C, -0.1f);
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "det_add_relu_net");
+        auto t_w0 = pb_emit::make_float_tensor("w0", {C, C, 1, 1}, make_w(1));
+        auto t_b0 = pb_emit::make_float_tensor("b0", {C}, b0);
+        auto t_w1 = pb_emit::make_float_tensor("w1", {C, C, 1, 1}, make_w(2));
+        auto t_b1 = pb_emit::make_float_tensor("b1", {C}, b1);
+        pb_emit::write_bytes(graph, 5, t_w0.data(), t_w0.size());
+        pb_emit::write_bytes(graph, 5, t_b0.data(), t_b0.size());
+        pb_emit::write_bytes(graph, 5, t_w1.data(), t_w1.size());
+        pb_emit::write_bytes(graph, 5, t_b1.data(), t_b1.size());
+
+        auto push_node = [&](const std::vector<uint8_t>& n) {
+            pb_emit::write_bytes(graph, 1, n.data(), n.size());
+        };
+        // Branch 1: Conv -> TailAdd -> Relu
+        push_node(pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Add", "tail_add", {"c0", "x"}, {"ta_raw"}));
+        push_node(pb_emit::make_node("Relu", "tail_relu", {"ta_raw"}, {"ta_out"}));
+        // Branch 2: Conv -> MaxPool -> standalone Add -> Relu
+        push_node(pb_emit::make_node("Conv", "conv1", {"ta_out", "w1", "b1"}, {"c1"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("MaxPool", "mp1", {"c1"}, {"mp_out"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Add", "standalone_add", {"mp_out", "x"}, {"sa_raw"}));
+        push_node(pb_emit::make_node("Relu", "standalone_relu", {"sa_raw"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    CompileOptions opts;
+    opts.onnx_path = onnx_path.string();
+    opts.out_dir = out_dir.string();
+    opts.pipeline = "detection";
+    opts.target = "kv260";
+    register_builtin_targets();
+    const auto* backend = TargetRegistry::instance().find("kv260");
+    ANF_CHECK(backend != nullptr);
+    (void)backend->compile(opts, nullptr);
+
+    auto vres = verify_bundle_vm(out_dir.string());
+    ANF_CHECK(vres.at("passed").as_bool());
+
+    // Confirm golden output has no negative values (ReLU applied!)
+    {
+        std::ifstream ifs(out_dir / "golden.bin", std::ios::binary);
+        std::vector<int8_t> gold((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ANF_CHECK(!gold.empty());
+        for (int8_t v : gold) {
+            ANF_CHECK(v >= 0);
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_detection_add_relu_vm (TailAdd + standalone Add ReLU exact VM parity)\n";
+}
+
+static void test_audit_binary_and_quant_safety() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_audit_safety";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    // 1. Overflow shape .npy header
+    {
+        std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (10000000000, 10000000000), }";
+        while ((10 + hdr.size() + 1) % 64 != 0) hdr.push_back(' ');
+        hdr.push_back('\n');
+        std::vector<uint8_t> buf{0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                                 static_cast<uint8_t>(hdr.size() & 0xFF),
+                                 static_cast<uint8_t>((hdr.size() >> 8) & 0xFF)};
+        buf.insert(buf.end(), hdr.begin(), hdr.end());
+        bool threw = false;
+        try { (void)read_npy_bytes(buf.data(), buf.size()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_NPY_HEADER"); }
+        ANF_CHECK(threw);
+    }
+
+    // 2. Huge digit string shape .npy header (std::stoll out_of_range -> CompilerError)
+    {
+        std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (99999999999999999999999999999,), }";
+        while ((10 + hdr.size() + 1) % 64 != 0) hdr.push_back(' ');
+        hdr.push_back('\n');
+        std::vector<uint8_t> buf{0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                                 static_cast<uint8_t>(hdr.size() & 0xFF),
+                                 static_cast<uint8_t>((hdr.size() >> 8) & 0xFF)};
+        buf.insert(buf.end(), hdr.begin(), hdr.end());
+        bool threw = false;
+        try { (void)read_npy_bytes(buf.data(), buf.size()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_NPY_HEADER"); }
+        ANF_CHECK(threw);
+    }
+
+    // 3. Corrupt checkpoint h*w*c overflow / oversized ne -> clean false return (no bad_alloc)
+    {
+        auto cp = tmp_dir / "bad.ckpt";
+        std::string fp(64, 'a'), ph(64, 'b');
+        {
+            std::ofstream ofs(cp, std::ios::binary);
+            const char magic[8] = {'A', 'N', 'F', 'Q', 'C', 'K', 'P', 'T'};
+            const char emagic[8] = {'A', 'N', 'F', 'Q', 'E', 'N', 'D', '!'};
+            uint32_t ver = kQuantCacheVersion;
+            int32_t cut = 1;
+            uint64_t ns = 1;
+            ofs.write(magic, 8);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&cut), 4);
+            ofs.write(reinterpret_cast<const char*>(&ns), 8);
+            ofs.write(fp.data(), 64);
+            ofs.write(ph.data(), 64);
+            uint32_t n_fp = 1;
+            uint32_t name_len = 1;
+            int32_t h = 1000000, w = 1000000, c = 1000000;
+            uint64_t ne = static_cast<uint64_t>(h) * static_cast<uint64_t>(w) * static_cast<uint64_t>(c);
+            ofs.write(reinterpret_cast<const char*>(&n_fp), 4);
+            ofs.write(reinterpret_cast<const char*>(&name_len), 4);
+            ofs.write("t", 1);
+            ofs.write(reinterpret_cast<const char*>(&h), 4);
+            ofs.write(reinterpret_cast<const char*>(&w), 4);
+            ofs.write(reinterpret_cast<const char*>(&c), 4);
+            ofs.write(reinterpret_cast<const char*>(&ne), 8);
+            ofs.write(emagic, 8);
+            ofs.write(reinterpret_cast<const char*>(&ns), 8);
+        }
+        BoundaryCheckpointReader rdr;
+        ANF_CHECK(rdr.open(cp.string(), 1, 1, fp, ph));
+        std::map<std::string, TensorF32> fp_live;
+        std::map<std::string, TensorI8> q_live;
+        ANF_CHECK(!rdr.read_next_sample(fp_live, q_live));
+    }
+
+    // 4. Invalid quant_profile.json (shift > 40 and mismatched weight_scales)
+    {
+        QuantProfile base;
+        QuantLayerProfile lp;
+        lp.op_idx = 0;
+        lp.name = "c0";
+        lp.op_type = "Conv";
+        lp.out_name = "y0";
+        lp.has_conv_params = true;
+        lp.shift = 41;
+        lp.scales_u8 = {1};
+        lp.bias_i32 = {0};
+        lp.weight_scales = {0.1};
+        base.layers.push_back(lp);
+        bool threw = false;
+        try { (void)QuantProfile::from_json(base.to_json()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_PROFILE"); }
+        ANF_CHECK(threw);
+
+        base.layers[0].shift = 8;
+        base.layers[0].weight_scales = {0.1, 0.2};
+        threw = false;
+        try { (void)QuantProfile::from_json(base.to_json()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_PROFILE"); }
+        ANF_CHECK(threw);
+    }
+
+    // 5. NaN calibration sample rejected
+    {
+        auto nan_npy = tmp_dir / "nan.npy";
+        std::vector<float> vals(1 * 3 * 4 * 4, 0.5f);
+        vals[7] = std::numeric_limits<float>::quiet_NaN();
+        write_npy(nan_npy.string(), "<f4", {1, 3, 4, 4}, vals.data(), vals.size() * sizeof(float));
+        bool threw = false;
+        try { (void)load_calibration_dataset(nan_npy.string(), {1, 3, 4, 4}, 0, 1, 1.0); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_NONFINITE"); }
+        ANF_CHECK(threw);
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_audit_binary_and_quant_safety\n";
+}
+
+static void test_audit_split_sens_hist_and_profile() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_audit_split_hist";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "split_out.onnx";
+    auto calib_path = tmp_dir / "calib.npy";
+    const int C = 32, H = 4, W = 4, N = 2;
+
+    {
+        std::vector<float> w0(static_cast<size_t>(C) * C, 0.0f);
+        for (int oc = 0; oc < C; ++oc) {
+            for (int ic = 0; ic < C; ++ic) {
+                w0[static_cast<size_t>(oc) * C + ic] = (((oc * 17 + ic * 9) % 15) - 7) * 0.02f;
+            }
+            w0[static_cast<size_t>(oc) * C + oc] += 0.35f;
+        }
+        std::vector<float> b0(C, 0.0f);
+        std::vector<int64_t> sp = {C / 2, C / 2};
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "split_out_net");
+        auto make_attr_int = [](const std::string& name, int64_t v) {
+            std::vector<uint8_t> a;
+            pb_emit::write_str(a, 1, name);
+            pb_emit::write_int(a, 3, v);
+            pb_emit::write_int(a, 20, 2);
+            return a;
+        };
+        auto t_w0 = pb_emit::make_float_tensor("w0", {C, C, 1, 1}, w0);
+        auto t_b0 = pb_emit::make_float_tensor("b0", {C}, b0);
+        pb_emit::write_bytes(graph, 5, t_w0.data(), t_w0.size());
+        pb_emit::write_bytes(graph, 5, t_b0.data(), t_b0.size());
+        std::vector<uint8_t> t_sp;
+        pb_emit::write_int(t_sp, 1, 2);
+        pb_emit::write_int(t_sp, 2, 7);
+        pb_emit::write_str(t_sp, 8, "sp");
+        pb_emit::write_bytes(t_sp, 9, sp.data(), sp.size() * sizeof(int64_t));
+        pb_emit::write_bytes(graph, 5, t_sp.data(), t_sp.size());
+
+        auto cnode = pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        });
+        auto rnode = pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"});
+        auto snode = pb_emit::make_node("Split", "split0", {"r0", "sp"}, {"s0", "s1"}, {
+            make_attr_int("axis", 1),
+        });
+        pb_emit::write_bytes(graph, 1, cnode.data(), cnode.size());
+        pb_emit::write_bytes(graph, 1, rnode.data(), rnode.size());
+        pb_emit::write_bytes(graph, 1, snode.data(), snode.size());
+        // Expose NON-first Split output s1 as graph output!
+        auto vo1 = pb_emit::make_value_info("s1", {1, C / 2, H, W});
+        auto vo0 = pb_emit::make_value_info("s0", {1, C / 2, H, W});
+        pb_emit::write_bytes(graph, 12, vo0.data(), vo0.size());
+        pb_emit::write_bytes(graph, 12, vo1.data(), vo1.size());
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    std::vector<float> xs(static_cast<size_t>(N) * C * H * W);
+    for (size_t k = 0; k < xs.size(); ++k) xs[k] = std::sin(static_cast<float>(k) * 0.21f);
+    write_npy(calib_path.string(), "<f4", {N, C, H, W}, xs.data(), xs.size() * sizeof(float));
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    QuantConfig cfg_off;
+    cfg_off.pipeline = "detection";
+    cfg_off.calib_path = calib_path.string();
+    cfg_off.act_method = ActCalibMethod::EntropyKL;
+    cfg_off.histogram_bins = 1000;  // non-256 multiple
+    cfg_off.sensitivity_scan = true;
+    cfg_off.sensitivity_top_k = 1;
+    cfg_off.ooc_parallel = false;
+    cfg_off.cache_dir = (tmp_dir / "cache").string();
+
+    QuantConfig cfg_on = cfg_off;
+    cfg_on.ooc_parallel = true;
+
+    auto r_off = run_quantization(model, shapes, cfg_off, onnx_path.string());
+    auto r_on = run_quantization(model, shapes, cfg_on, onnx_path.string());
+    ANF_CHECK(r_off.report.layers[0].has_sensitivity);
+    ANF_CHECK(r_on.report.layers[0].has_sensitivity);
+    ANF_CHECK(r_off.report.layers[0].sensitivity_sqnr_db == r_on.report.layers[0].sensitivity_sqnr_db);
+    ANF_CHECK(r_off.report.layers[0].sensitivity_cosine == r_on.report.layers[0].sensitivity_cosine);
+
+    // Check sensitivity_top_k == 1 is respected in markdown
+    std::string md = r_on.report.to_markdown();
+    ANF_CHECK(md.find("## Top-K Sensitive Layers") != std::string::npos);
+
+    // Check frozen_profile + --cle conflict is rejected
+    QuantConfig cfg_cle = cfg_off;
+    cfg_cle.cle = true;
+    bool threw = false;
+    try { (void)run_quantization(model, shapes, cfg_cle, onnx_path.string(), &r_off.profile); }
+    catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_CONFLICT"); }
+    ANF_CHECK(threw);
+
+    // Check non-256 multiple EntropyKL solver handles sparse tail without crash/NaN
+    std::vector<uint64_t> sparse_h(1000, 0);
+    sparse_h[10] = 300;
+    sparse_h[999] = 10;
+    double kl_sc = solve_activation_scale_from_hist(sparse_h, 4.0, ActCalibMethod::EntropyKL, 99.99);
+    ANF_CHECK(std::isfinite(kl_sc) && kl_sc > 0.0);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_audit_split_sens_hist_and_profile\n";
 }
 
 int main() {
@@ -2197,6 +3377,16 @@ int main() {
     test_isa_roundtrip_and_deps();
     test_wp486_reject();
     test_npy_roundtrip();
+    test_npz_and_calib_loader();
+    test_quant_methods_and_overrides();
+    test_unified_classification_bn_add_vm();
+    test_m3_cle_bias_correction_and_sensitivity();
+    test_m4_qdq_symmetric_import_and_asymmetric_reject();
+    test_sha256_and_incremental_quant_cache();
+    test_ooc_bit_exact_parity();
+    test_detection_add_relu_vm();
+    test_audit_binary_and_quant_safety();
+    test_audit_split_sens_hist_and_profile();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();

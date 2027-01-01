@@ -11,6 +11,9 @@ option(ANF_BUILD_TESTS "Build native core unit tests" ON)
 set(ANF_CORE_SOURCES
     src/anf_isa.cpp
     src/math_quant.cpp
+    src/calib_loader.cpp
+    src/quant_cache.cpp
+    src/quant_engine.cpp
     src/onnx_ir.cpp
     src/cost_model.cpp
     src/dma_planner.cpp
@@ -26,8 +29,11 @@ set(ANF_CORE_SOURCES
     src/target_kv260.cpp
 )
 
+find_package(Threads REQUIRED)
+
 add_library(anf_core STATIC ${ANF_CORE_SOURCES})
 target_include_directories(anf_core PUBLIC include)
+target_link_libraries(anf_core PUBLIC Threads::Threads)
 if(MSVC)
     target_compile_options(anf_core PRIVATE /W4 /O2 /utf-8)
 else()

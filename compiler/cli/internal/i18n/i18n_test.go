@@ -1,6 +1,8 @@
 package i18n
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,5 +72,53 @@ func TestExternalOverrideAndCycle(t *testing.T) {
 	// Dynamic unknown schema key falls back to defaultLabel
 	if got := b.TFallback("param.future.xyz", "Future Knob"); got != "Future Knob" {
 		t.Fatalf("expected default label fallback, got %q", got)
+	}
+}
+
+func TestNoDuplicateKeysInLocaleJSONFiles(t *testing.T) {
+	localesDir := filepath.Join("..", "..", "locales")
+	entries, err := os.ReadDir(localesDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s) failed: %v", localesDir, err)
+	}
+	checked := 0
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		path := filepath.Join(localesDir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) failed: %v", path, err)
+		}
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		dec := json.NewDecoder(bytes.NewReader(data))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('{') {
+			t.Fatalf("%s: expected top-level JSON object, got %v (err=%v)", entry.Name(), tok, err)
+		}
+		seen := make(map[string]bool)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				t.Fatalf("%s: failed reading key token: %v", entry.Name(), err)
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				t.Fatalf("%s: expected string key, got %T", entry.Name(), kTok)
+			}
+			if seen[key] {
+				t.Errorf("%s: duplicate JSON key %q", entry.Name(), key)
+			}
+			seen[key] = true
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				t.Fatalf("%s: failed reading value for %q: %v", entry.Name(), key, err)
+			}
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Fatalf("no locale JSON files checked in %s", localesDir)
 	}
 }

@@ -2,12 +2,16 @@
 #include "anf/anf_isa.hpp"
 #include "anf/diagnostics.hpp"
 #include "anf/json.hpp"
+#include "anf/quant_engine.hpp"
 #include "anf/target_registry.hpp"
 #include "anf/compiler.hpp"
 #include "anf/version.hpp"
 #include "anf/vm_interpreter.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -61,10 +65,40 @@ void print_usage() {
         "  anf-cc version [--json]\n"
         "  anf-cc targets [--json]\n"
         "  anf-cc inspect --onnx <model.onnx> [--json]\n"
+        "  anf-cc quantize --onnx <model.onnx> --out <quant_dir> [options]\n"
+        "      --pipeline auto|classification|detection\n"
+        "      --calib <path>              Calibration .npy, .npz, dir, or manifest list\n"
+        "      --method minmax|percentile|entropy|mse  Default: minmax\n"
+        "      --percentile <float>        Percentile threshold in (50, 100], default 99.99\n"
+        "      --weight-method per_channel_minmax|per_channel_mse\n"
+        "      --max-samples <int>         Cap calibration samples (0 = all)\n"
+        "      --hist-bins <int>           Histogram bins for PTQ solvers (default 2048)\n"
+        "      --layer-override <spec>     Per-layer override pattern:k=v,... (repeatable)\n"
+        "      --profile <profile.json>    Replay/evaluate an existing quant_profile.json\n"
+        "      --bias-correction           Apply channel bias correction\n"
+        "      --cle                       Apply cross-layer equalization\n"
+        "      --sensitivity               Run per-layer isolation sensitivity scan\n"
+        "      --sensitivity-top-k <int>   Top-K sensitive layers shown in report (default 10)\n"
+        "      --dump-outputs <out.npz>    Export dequantized & FP32 reference outputs\n"
+        "      --cache-dir <dir>           Persistent incremental quantization cache dir\n"
+        "      --no-cache                  Bypass cache reads and force full recompute\n"
+        "      --ooc | --no-ooc            Enable/disable OOC multi-core parallelism (default: on)\n"
+        "      --ooc-mem-mb <int>          OOC memory budget in MB (0=default 512, 64..8192)\n"
+        "      --json-events               Stream NDJSON progress/result events\n"
         "  anf-cc compile --onnx <model.onnx> --out <bundle_dir> [options]\n"
         "      --target <id>               Default: kv260\n"
         "      --pipeline auto|classification|detection\n"
-        "      --sample <input.npy>        Optional float32 NCHW sample\n"
+        "      --sample <path>             Optional calibration .npy/.npz/dir/manifest\n"
+        "      --quant-profile <file>      Optional frozen quant_profile.json\n"
+        "      --quant-method <m>          minmax|percentile|entropy|mse\n"
+        "      --quant-percentile <p>      Default: 99.99\n"
+        "      --quant-weight-method <wm>  per_channel_minmax|per_channel_mse\n"
+        "      --calib-max-samples <n>     Cap calibration samples (0 = all)\n"
+        "      --bias-correction           Apply channel bias correction\n"
+        "      --cle                       Apply cross-layer equalization\n"
+        "      --ooc | --no-ooc            Enable/disable OOC multi-core parallelism (default: on)\n"
+        "      --ooc-mem-mb <int>          OOC memory budget in MB (0=default 512, 64..8192)\n"
+        "      --layer-override <spec>     Per-layer override pattern:k=v,... (repeatable)\n"
         "      --dual-bank | --single-bank Default: --dual-bank\n"
         "      --no-clear-tail | --no-concat-fuse | --no-strip-fuse | --no-wgt-cache\n"
         "      --no-quant-fusion | --no-onchip-chain | --compact-heads\n"
@@ -85,14 +119,39 @@ bool parse_bool_str(const std::string& val) {
     return val == "1" || val == "true" || val == "TRUE" || val == "True" || val == "yes" || val == "on";
 }
 
-double parse_nms_threshold(const std::string& val) {
-    try {
-        size_t end = 0;
-        double p = std::stod(val, &end);
-        if (end == val.size() && p > 0 && p < 1) return p;
-    } catch (const std::invalid_argument&) {
-    } catch (const std::out_of_range&) {
+int parse_strict_int(const std::string& val, const std::string& flag, int lo, int hi) {
+    char* end = nullptr;
+    errno = 0;
+    long v = std::strtol(val.c_str(), &end, 10);
+    if (errno == ERANGE || end == val.c_str() || *end != '\0' || v < lo || v > hi) {
+        throw CompilerError("ANF_E_CLI_ARG",
+                            "Invalid value for " + flag + ": '" + val +
+                                "' (expected integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
     }
+    return static_cast<int>(v);
+}
+
+double parse_strict_double(const std::string& val, const std::string& flag) {
+    char* end = nullptr;
+    errno = 0;
+    double v = std::strtod(val.c_str(), &end);
+    if (errno == ERANGE || end == val.c_str() || *end != '\0' || !std::isfinite(v)) {
+        throw CompilerError("ANF_E_CLI_ARG", "Invalid floating-point value for " + flag + ": '" + val + "'");
+    }
+    return v;
+}
+
+double parse_percentile_arg(const std::string& val, const std::string& flag) {
+    double p = parse_strict_double(val, flag);
+    if (!(p > 50.0 && p <= 100.0)) {
+        throw CompilerError("ANF_E_CLI_ARG", "Expected 50 < " + flag + " <= 100, got: " + val);
+    }
+    return p;
+}
+
+double parse_nms_threshold(const std::string& val) {
+    double p = parse_strict_double(val, "--nms-threshold");
+    if (p > 0 && p < 1) return p;
     throw CompilerError("ANF_E_CLI_ARG", "Expected 0 < --nms-threshold < 1");
 }
 
@@ -105,6 +164,14 @@ void apply_generic_param(CompileOptions& opts, const std::string& kv) {
     std::string val = kv.substr(eq + 1);
     if (key == "pipeline") opts.pipeline = val;
     else if (key == "sample") opts.sample_path = val;
+    else if (key == "quant_profile") opts.quant_profile_path = val;
+    else if (key == "quant_method") opts.quant_method = val;
+    else if (key == "quant_percentile") opts.quant_percentile = parse_percentile_arg(val, "quant_percentile");
+    else if (key == "quant_weight_method") opts.quant_weight_method = val;
+    else if (key == "calib_max_samples") opts.calib_max_samples = parse_strict_int(val, "calib_max_samples", 0, 1000000);
+    else if (key == "quant_bias_correction") opts.quant_bias_correction = parse_bool_str(val);
+    else if (key == "quant_cle") opts.quant_cle = parse_bool_str(val);
+    else if (key == "layer_override") opts.layer_overrides.push_back(val);
     else if (key == "nms_threshold") opts.nms_threshold = parse_nms_threshold(val);
     else if (key == "compact_heads") opts.compact_heads = parse_bool_str(val);
     else if (key == "dual_bank") opts.dual_bank = parse_bool_str(val);
@@ -149,6 +216,8 @@ int main(int argc, char** argv) {
                 v.set("core_version", version::kCoreVersion);
                 v.set("schema_version", version::kCoreSchemaVersion);
                 v.set("bundle_schema_version", version::kBundleSchemaVersion);
+                v.set("quant_profile_schema_version", version::kQuantProfileSchemaVersion);
+                v.set("quant_report_schema_version", version::kQuantReportSchemaVersion);
                 v.set("isa", version::kIsaName);
                 v.set("isa_major", version::kIsaMajor);
                 v.set("isa_minor", version::kIsaMinor);
@@ -180,6 +249,61 @@ int main(int argc, char** argv) {
             std::cout << inspect_onnx_json(onnx_path).dump(2) << '\n';
             return 0;
         }
+        if (cmd == "quantize") {
+            std::string onnx_path;
+            std::string out_dir;
+            std::string input_profile;
+            QuantConfig qcfg;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--onnx") onnx_path = require_val(argc, argv, i);
+                else if (a == "--out") out_dir = require_val(argc, argv, i);
+                else if (a == "--pipeline") qcfg.pipeline = require_val(argc, argv, i);
+                else if (a == "--calib" || a == "--sample") qcfg.calib_path = require_val(argc, argv, i);
+                else if (a == "--method") qcfg.act_method = parse_act_calib_method(require_val(argc, argv, i));
+                else if (a == "--percentile") qcfg.percentile = parse_percentile_arg(require_val(argc, argv, i), "--percentile");
+                else if (a == "--weight-method") qcfg.weight_method = parse_weight_quant_method(require_val(argc, argv, i));
+                else if (a == "--max-samples") qcfg.max_samples = parse_strict_int(require_val(argc, argv, i), "--max-samples", 0, 1000000);
+                else if (a == "--hist-bins") qcfg.histogram_bins = parse_strict_int(require_val(argc, argv, i), "--hist-bins", 256, 65536);
+                else if (a == "--layer-override") qcfg.overrides.push_back(parse_layer_override_spec(require_val(argc, argv, i)));
+                else if (a == "--profile") input_profile = require_val(argc, argv, i);
+                else if (a == "--bias-correction") qcfg.bias_correction = true;
+                else if (a == "--cle") qcfg.cle = true;
+                else if (a == "--sensitivity") qcfg.sensitivity_scan = true;
+                else if (a == "--sensitivity-top-k") qcfg.sensitivity_top_k = parse_strict_int(require_val(argc, argv, i), "--sensitivity-top-k", 1, 10000);
+                else if (a == "--dump-outputs") qcfg.dump_outputs_path = require_val(argc, argv, i);
+                else if (a == "--cache-dir") qcfg.cache_dir = require_val(argc, argv, i);
+                else if (a == "--no-cache") qcfg.no_cache = true;
+                else if (a == "--ooc") qcfg.ooc_parallel = true;
+                else if (a == "--no-ooc") qcfg.ooc_parallel = false;
+                else if (a == "--ooc-mem-mb") {
+                    int mb = parse_strict_int(require_val(argc, argv, i), "--ooc-mem-mb", 0, 8192);
+                    if (mb != 0 && mb < 64) {
+                        throw CompilerError("ANF_E_CLI_ARG", "--ooc-mem-mb must be 0 or in [64, 8192]");
+                    }
+                    qcfg.ooc_mem_mb = mb;
+                }
+                else if (a == "--json-events") json_events = true;
+                else if (a == "--json") {}
+                else throw CompilerError("ANF_E_CLI_ARG", "Unknown arg: " + a);
+            }
+            if (onnx_path.empty() || out_dir.empty()) {
+                throw CompilerError("ANF_E_CLI_ARG", "--onnx and --out are required for quantize");
+            }
+            EventCallback cb = nullptr;
+            if (json_events) {
+                cb = [](const std::string& type, const JsonValue& payload) {
+                    emit_ndjson_event(type, payload, std::cout);
+                };
+            }
+            auto res = quantize_onnx_model(onnx_path, out_dir, qcfg, input_profile, cb);
+            if (json_events) {
+                emit_ndjson_event("result", res, std::cout);
+            } else {
+                std::cout << res.dump(2) << '\n';
+            }
+            return 0;
+        }
         if (cmd == "compile") {
             CompileOptions opts;
             for (int i = 2; i < argc; ++i) {
@@ -188,7 +312,24 @@ int main(int argc, char** argv) {
                 else if (a == "--out") opts.out_dir = require_val(argc, argv, i);
                 else if (a == "--target") opts.target = require_val(argc, argv, i);
                 else if (a == "--pipeline") opts.pipeline = require_val(argc, argv, i);
-                else if (a == "--sample") opts.sample_path = require_val(argc, argv, i);
+                else if (a == "--sample" || a == "--calib") opts.sample_path = require_val(argc, argv, i);
+                else if (a == "--quant-profile") opts.quant_profile_path = require_val(argc, argv, i);
+                else if (a == "--quant-method") opts.quant_method = require_val(argc, argv, i);
+                else if (a == "--quant-percentile") opts.quant_percentile = parse_percentile_arg(require_val(argc, argv, i), "--quant-percentile");
+                else if (a == "--quant-weight-method") opts.quant_weight_method = require_val(argc, argv, i);
+                else if (a == "--calib-max-samples") opts.calib_max_samples = parse_strict_int(require_val(argc, argv, i), "--calib-max-samples", 0, 1000000);
+                else if (a == "--bias-correction") opts.quant_bias_correction = true;
+                else if (a == "--cle") opts.quant_cle = true;
+                else if (a == "--ooc") opts.ooc_parallel = true;
+                else if (a == "--no-ooc") opts.ooc_parallel = false;
+                else if (a == "--ooc-mem-mb") {
+                    int mb = parse_strict_int(require_val(argc, argv, i), "--ooc-mem-mb", 0, 8192);
+                    if (mb != 0 && mb < 64) {
+                        throw CompilerError("ANF_E_CLI_ARG", "--ooc-mem-mb must be 0 or in [64, 8192]");
+                    }
+                    opts.ooc_mem_mb = mb;
+                }
+                else if (a == "--layer-override") opts.layer_overrides.push_back(require_val(argc, argv, i));
                 else if (a == "--dual-bank") opts.dual_bank = true;
                 else if (a == "--single-bank") opts.dual_bank = false;
                 else if (a == "--no-clear-tail") opts.opt_clear_tail = false;
@@ -304,10 +445,17 @@ int main(int argc, char** argv) {
             if (prog_path.empty()) throw CompilerError("ANF_E_CLI_ARG", "--program is required");
             std::ifstream ifs(prog_path, std::ios::binary | std::ios::ate);
             if (!ifs) throw CompilerError("ANF_E_IO_READ", "Failed to open program: " + prog_path);
-            auto sz = static_cast<size_t>(ifs.tellg());
+            auto end_pos = ifs.tellg();
+            if (end_pos < 0) throw CompilerError("ANF_E_IO_READ", "Failed to determine program size: " + prog_path);
+            auto sz = static_cast<size_t>(end_pos);
             ifs.seekg(0);
             std::vector<uint8_t> buf(sz);
-            ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+            if (sz > 0) {
+                ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+                if (!ifs || static_cast<size_t>(ifs.gcount()) != sz) {
+                    throw CompilerError("ANF_E_IO_READ", "Short read on program: " + prog_path);
+                }
+            }
             if (buf.empty() || buf.size() % 32 != 0) {
                 throw CompilerError("ANF_E_ISA", "Invalid program binary length");
             }

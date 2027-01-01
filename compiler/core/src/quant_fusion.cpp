@@ -229,6 +229,7 @@ QuantFusionPlan plan_quant_fusion(
         sp.emitted_scale_b = sp.orig_scale_b;
         sp.compute_scale = n.orig_scale;  // Frozen max(orig_scale_a, orig_scale_b)
         sp.output_scale = sp.compute_scale;
+        sp.has_relu = n.add_relu;
         sp.in0_aligned_upstream = (sp.orig_scale_a == sp.compute_scale);
         sp.in1_aligned_upstream = (sp.orig_scale_b == sp.compute_scale);
         plan.add_specs[static_cast<int>(i)] = sp;
@@ -323,7 +324,8 @@ QuantFusionPlan plan_quant_fusion(
                     sp.use_post_lut = !id;
                     sp.post_lut = tbl;
                     plan.emitted_scale[n.out_name] = req.target_scale;
-                    int8_t new_pad = tbl[static_cast<uint8_t>(n.orig_pad_value)];
+                    int8_t relu_pad = sp.has_relu ? std::max<int8_t>(0, n.orig_pad_value) : n.orig_pad_value;
+                    int8_t new_pad = tbl[static_cast<uint8_t>(relu_pad)];
                     plan.emitted_pad_value[n.out_name] = new_pad;
 
                     if (req.via_resize_op_idx >= 0) {

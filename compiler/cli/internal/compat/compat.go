@@ -23,17 +23,21 @@ var (
 // Compatibility contract constants mirroring repository root `compat.json`.
 // Verified by `scripts/check_compat.py`.
 const (
-	CoreSchemaMin   = 1
-	CoreSchemaMax   = 1
-	CoreVerMin      = "1.0.0"
-	CoreVerMax      = "1.1.999"
-	BundleSchemaMin = 1
-	BundleSchemaMax = 1
-	HWAbiMin        = "1.0.0"
-	HWAbiMax        = "1.1.999"
-	ISAMajor        = 1
-	ISAMinorMin     = 0
-	ISAMinorMax     = 0
+	CoreSchemaMin         = 1
+	CoreSchemaMax         = 1
+	CoreVerMin            = "1.0.0"
+	CoreVerMax            = "1.1.999"
+	BundleSchemaMin       = 1
+	BundleSchemaMax       = 1
+	QuantProfileSchemaMin = 1
+	QuantProfileSchemaMax = 1
+	QuantReportSchemaMin  = 1
+	QuantReportSchemaMax  = 1
+	HWAbiMin              = "1.0.0"
+	HWAbiMax              = "1.1.999"
+	ISAMajor              = 1
+	ISAMinorMin           = 0
+	ISAMinorMax           = 0
 )
 
 // Status represents a single compatibility check outcome.
@@ -265,6 +269,33 @@ func Analyze(in AnalyzeInput) Report {
 				SuggestionKey: sug,
 			})
 		}
+
+		// Quantization profile & report schema handshake (catches pre-quant legacy v1.1.0 anf-cc).
+		checkQuantSchema := func(id, titleKey string, got, lo, hi int) {
+			if got < lo || got > hi {
+				rep.add(CheckItem{
+					ID:            id,
+					Status:        StatusFail,
+					TitleKey:      titleKey,
+					Actual:        fmt.Sprintf("v%d", got),
+					Expected:      fmt.Sprintf("v%d..v%d", lo, hi),
+					Detail:        "core quantization schema version missing or outside frontend range",
+					SuggestionKey: "compat.suggest.align_core_cli",
+				})
+			} else {
+				rep.add(CheckItem{
+					ID:       id,
+					Status:   StatusPass,
+					TitleKey: titleKey,
+					Actual:   fmt.Sprintf("v%d", got),
+					Expected: fmt.Sprintf("v%d..v%d", lo, hi),
+				})
+			}
+		}
+		checkQuantSchema("quant_profile_schema", "compat.check.quant_profile_schema",
+			in.Schema.QuantProfileSchemaVersion, QuantProfileSchemaMin, QuantProfileSchemaMax)
+		checkQuantSchema("quant_report_schema", "compat.check.quant_report_schema",
+			in.Schema.QuantReportSchemaVersion, QuantReportSchemaMin, QuantReportSchemaMax)
 	}
 
 	// 2. Optional bundle manifest analysis

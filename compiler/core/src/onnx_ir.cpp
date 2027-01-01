@@ -156,6 +156,15 @@ TensorData parse_tensor(const uint8_t* data, size_t len) {
         else if (t.data_type == DataType::DOUBLE && !double_raw.empty()) t.raw_bytes = std::move(double_raw);
         else if (t.data_type == DataType::INT32 && !int32_raw.empty()) t.raw_bytes = std::move(int32_raw);
         else if (t.data_type == DataType::INT64 && !int64_raw.empty()) t.raw_bytes = std::move(int64_raw);
+        else if ((t.data_type == DataType::INT8 || t.data_type == DataType::UINT8) && !int32_raw.empty()) {
+            size_t cnt = int32_raw.size() / 4;
+            t.raw_bytes.resize(cnt);
+            for (size_t i = 0; i < cnt; ++i) {
+                int32_t v = 0;
+                std::memcpy(&v, int32_raw.data() + i * 4, 4);
+                t.raw_bytes[i] = static_cast<uint8_t>(v & 0xFF);
+            }
+        }
     }
     return t;
 }
@@ -384,6 +393,16 @@ std::vector<double> TensorData::to_double() const {
             std::memcpy(&v, raw_bytes.data() + i * 4, 4);
             out[i] = static_cast<double>(v);
         }
+    } else if (data_type == DataType::INT8) {
+        if (raw_bytes.size() < n) throw CompilerError("ANF_E_ONNX_DATA", "Truncated INT8 tensor: " + name);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<double>(static_cast<int8_t>(raw_bytes[i]));
+        }
+    } else if (data_type == DataType::UINT8) {
+        if (raw_bytes.size() < n) throw CompilerError("ANF_E_ONNX_DATA", "Truncated UINT8 tensor: " + name);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<double>(raw_bytes[i]);
+        }
     } else {
         throw CompilerError("ANF_E_ONNX_DTYPE", "Unsupported tensor data_type for double conversion: " + name);
     }
@@ -465,10 +484,17 @@ Model parse_onnx_bytes(const uint8_t* data, size_t size) {
 Model load_onnx(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw CompilerError("ANF_E_IO_READ", "Failed to open ONNX file: " + path);
-    auto sz = static_cast<size_t>(ifs.tellg());
+    auto end_pos = ifs.tellg();
+    if (end_pos < 0) throw CompilerError("ANF_E_IO_READ", "Failed to determine ONNX file size: " + path);
+    auto sz = static_cast<size_t>(end_pos);
     ifs.seekg(0);
     std::vector<uint8_t> buf(sz);
-    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+        if (!ifs || static_cast<size_t>(ifs.gcount()) != sz) {
+            throw CompilerError("ANF_E_IO_READ", "Short read on ONNX file: " + path);
+        }
+    }
     return parse_onnx_bytes(buf.data(), buf.size());
 }
 
@@ -527,8 +553,11 @@ void infer_shapes(Model& model, std::map<std::string, std::vector<int64_t>>& sha
         const auto& in0 = it->second;
 
         if (n.op_type == "Conv" || n.op_type == "ConvTranspose") {
-            if (n.inputs.size() < 2 || !const_lookup.count(n.inputs[1])) continue;
-            const auto& wd = const_lookup.at(n.inputs[1]).dims;
+            if (n.inputs.size() < 2) continue;
+            std::vector<int64_t> wd;
+            if (const_lookup.count(n.inputs[1])) wd = const_lookup.at(n.inputs[1]).dims;
+            else if (shapes.count(n.inputs[1])) wd = shapes.at(n.inputs[1]);
+            else continue;
             if (in0.size() == 4 && wd.size() == 4) {
                 int64_t N = in0[0], H = in0[2], W = in0[3];
                 auto ks = n.get_ints("kernel_shape", {wd[2], wd[3]});
@@ -551,7 +580,8 @@ void infer_shapes(Model& model, std::map<std::string, std::vector<int64_t>>& sha
         } else if (n.op_type == "BatchNormalization" || n.op_type == "Relu" ||
                    n.op_type == "Sigmoid" || n.op_type == "HardSwish" ||
                    n.op_type == "LeakyRelu" || n.op_type == "SiLU" ||
-                   n.op_type == "Add" || n.op_type == "Mul") {
+                   n.op_type == "Add" || n.op_type == "Mul" ||
+                   n.op_type == "QuantizeLinear" || n.op_type == "DequantizeLinear") {
             shapes[n.outputs[0]] = in0;
         } else if (n.op_type == "MaxPool" || n.op_type == "AveragePool") {
             if (in0.size() == 4) {
@@ -590,11 +620,15 @@ void infer_shapes(Model& model, std::map<std::string, std::vector<int64_t>>& sha
                 shapes[n.outputs[0]] = target;
             }
         } else if (n.op_type == "Gemm") {
-            if (n.inputs.size() >= 2 && const_lookup.count(n.inputs[1])) {
-                const auto& wd = const_lookup.at(n.inputs[1]).dims;
-                int64_t tb = n.get_int("transB", 0);
-                int64_t co = tb ? wd[0] : wd[1];
-                shapes[n.outputs[0]] = {in0[0], co};
+            if (n.inputs.size() >= 2) {
+                std::vector<int64_t> wd;
+                if (const_lookup.count(n.inputs[1])) wd = const_lookup.at(n.inputs[1]).dims;
+                else if (shapes.count(n.inputs[1])) wd = shapes.at(n.inputs[1]);
+                if (wd.size() >= 2) {
+                    int64_t tb = n.get_int("transB", 0);
+                    int64_t co = tb ? wd[0] : wd[1];
+                    shapes[n.outputs[0]] = {in0[0], co};
+                }
             }
         } else if (n.op_type == "Concat") {
             int64_t axis = n.get_int("axis", 1);

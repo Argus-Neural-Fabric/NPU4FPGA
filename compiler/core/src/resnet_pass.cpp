@@ -3,6 +3,8 @@
 #include "anf/math_quant.hpp"
 #include "anf/npy_npz.hpp"
 #include "anf/program_builder.hpp"
+#include "anf/quant_engine.hpp"
+#include "anf/quant_fusion.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,47 +28,45 @@ void emit_progress(const EventCallback& cb, const std::string& stage, int pct, c
     cb("progress", p);
 }
 
-// Fast deterministic Box-Muller normal generator for fallback when --sample is omitted
-std::vector<float> fallback_sample(const std::vector<int64_t>& shape, uint32_t seed) {
-    size_t n = 1;
-    for (auto d : shape) n *= static_cast<size_t>(d);
-    std::mt19937 rng(seed);
-    std::normal_distribution<double> dist(0.0, 0.5);
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(dist(rng));
-    return out;
-}
-
 struct PlanOp {
-    std::string kind;  // Conv, MaxPool, Add, GAP, Alias, Gemm
+    std::string kind;  // Conv, MaxPool, AvgPool, Add, GAP, Alias, Gemm
     std::string in0;
     std::string in1;
     std::string out_name;
     std::vector<int8_t> w_q;
-    std::vector<int8_t> b_q;
-    bool has_bias = false;
+    std::vector<int32_t> bias_i32;
+    std::vector<uint8_t> scales_u8;
     int h_in = 0, w_in = 0, c_in = 0;
     int h_out = 0, w_out = 0, c_out = 0;
     int kh = 0, kw = 0, sh = 1, sw = 1, pt = 0, pl = 0;
-    int sc = 1, shf = 0;
+    int shf = 0;
     bool do_relu = false;
+    bool use_lut = false;
+    std::array<int8_t, 256> lut{};
+    double scale_a = 1.0;
+    double scale_b = 1.0;
+    double out_scale = 1.0;
+    int8_t pad_value = 0;
 };
 
 }  // namespace
 
 std::string detect_pipeline(const onnx::Model& model) {
     if (model.graph.outputs.size() > 1) return "detection";
+    bool has_det = false;
+    bool has_cls = false;
     for (const auto& n : model.graph.nodes) {
         if (n.op_type == "ConvTranspose" || n.op_type == "Concat" ||
-            n.op_type == "Resize" || n.op_type == "Split" ||
-            n.op_type == "BatchNormalization") {
-            return "detection";
+            n.op_type == "Resize" || n.op_type == "Split") {
+            has_det = true;
         }
         if (n.op_type == "GlobalAveragePool" || n.op_type == "AveragePool" ||
             n.op_type == "Reshape" || n.op_type == "Gemm") {
-            return "classification";
+            has_cls = true;
         }
     }
+    if (has_det) return "detection";
+    if (has_cls) return "classification";
     return "detection";
 }
 
@@ -125,7 +125,7 @@ std::vector<IssueDetail> collect_issues(const onnx::Model& model, const std::str
         "Conv", "ConvTranspose", "BatchNormalization", "Relu", "Sigmoid",
         "HardSwish", "LeakyRelu", "SiLU", "Add", "MaxPool", "AveragePool",
         "GlobalAveragePool", "Flatten", "Reshape", "Gemm", "Resize",
-        "Split", "Concat", "Constant"
+        "Split", "Concat", "Constant", "QuantizeLinear", "DequantizeLinear"
     };
     static const std::set<std::string> kDetectionOnlyOps = {
         "ConvTranspose", "Resize", "Split", "Concat"
@@ -233,6 +233,38 @@ std::vector<IssueDetail> collect_issues(const onnx::Model& model, const std::str
                 d.hint_key = "compat.hint.resize_mode";
                 d.detail = "Resize mode='" + mode + "' is not supported (only mode='nearest' is supported)";
                 issues.push_back(std::move(d));
+            }
+        } else if (n.op_type == "QuantizeLinear" || n.op_type == "DequantizeLinear") {
+            if (n.inputs.size() >= 3 && !n.inputs[2].empty()) {
+                const onnx::TensorData* zp_t = nullptr;
+                auto it = model.graph.initializers.find(n.inputs[2]);
+                if (it != model.graph.initializers.end()) {
+                    zp_t = &it->second;
+                } else {
+                    auto pit = producer_idx.find(n.inputs[2]);
+                    if (pit != producer_idx.end() && nodes[pit->second].op_type == "Constant") {
+                        auto* va = nodes[pit->second].find_attr("value");
+                        if (va) zp_t = &va->t;
+                    }
+                }
+                if (zp_t != nullptr) {
+                    auto zps = zp_t->to_double();
+                    bool non_zero = false;
+                    for (double v : zps) {
+                        if (v != 0.0) { non_zero = true; break; }
+                    }
+                    if (non_zero) {
+                        IssueDetail d;
+                        d.node_index = static_cast<int>(i);
+                        d.node_name = n.name;
+                        d.op_type = n.op_type;
+                        d.output = out0;
+                        d.reason_key = "compat.reason.qdq_asymmetric";
+                        d.hint_key = "compat.hint.qdq_symmetric";
+                        d.detail = n.op_type + " has non-zero zero_point (ANF-ISA v1 requires symmetric zero_point == 0)";
+                        issues.push_back(std::move(d));
+                    }
+                }
             }
         }
     }
@@ -358,306 +390,118 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
     onnx::infer_shapes(model, shapes);
     validate_compatibility_or_throw(model, "classification");
     const auto& graph = model.graph;
-    const auto& nodes = graph.nodes;
-    const auto& inits = graph.initializers;
 
-    std::map<std::string, std::vector<size_t>> consumers;
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        for (const auto& inp : nodes[i].inputs) {
-            consumers[inp].push_back(i);
-        }
+    QuantConfig qcfg;
+    qcfg.pipeline = "classification";
+    qcfg.calib_path = opts.sample_path;
+    qcfg.act_method = parse_act_calib_method(opts.quant_method);
+    qcfg.percentile = opts.quant_percentile;
+    qcfg.weight_method = parse_weight_quant_method(opts.quant_weight_method);
+    qcfg.max_samples = opts.calib_max_samples;
+    qcfg.bias_correction = opts.quant_bias_correction;
+    qcfg.cle = opts.quant_cle;
+    qcfg.ooc_parallel = opts.ooc_parallel;
+    qcfg.ooc_mem_mb = opts.ooc_mem_mb;
+    for (const auto& spec : opts.layer_overrides) {
+        qcfg.overrides.push_back(parse_layer_override_spec(spec));
     }
 
-    std::string inp_name;
-    for (const auto& vi : graph.inputs) {
-        if (!inits.count(vi.name)) { inp_name = vi.name; break; }
-    }
-    if (inp_name.empty()) throw CompilerError("ANF_E_ONNX_INPUT", "No graph input found");
-    auto inp_shape = shapes.at(inp_name);
-    if (inp_shape.size() != 4 || inp_shape[0] != 1) {
-        throw CompilerError("ANF_E_SHAPE", "Expected static batch-one 4D NCHW input");
-    }
-    int in_c = static_cast<int>(inp_shape[1]);
-    int in_h = static_cast<int>(inp_shape[2]);
-    int in_w = static_cast<int>(inp_shape[3]);
-
-    std::vector<float> x_fp;
-    std::string cal_mode;
-    if (!opts.sample_path.empty()) {
-        auto arr = read_npy(opts.sample_path);
-        if (arr.descr != "<f4" || arr.shape != inp_shape) {
-            throw CompilerError("ANF_E_SAMPLE", "Calibration sample must be float32 matching input shape");
-        }
-        x_fp.resize(static_cast<size_t>(arr.numel()));
-        std::memcpy(x_fp.data(), arr.data.data(), arr.data.size());
-        cal_mode = "single_sample";
-    } else {
-        x_fp = fallback_sample(inp_shape, 42);
-        cal_mode = "synthetic_seed42";
+    std::optional<QuantProfile> loaded_prof;
+    if (!opts.quant_profile_path.empty()) {
+        loaded_prof = QuantProfile::load_file(opts.quant_profile_path);
     }
 
     emit_progress(on_event, "quantize", 20, "log.stage.quantize");
-    auto [x_q_nchw, x_scale] = quantize_symmetric_int8_f32(x_fp.data(), x_fp.size(), false);
+    EventCallback quant_ev = nullptr;
+    if (on_event) {
+        quant_ev = [&](const std::string& ev_name, const JsonValue& payload) {
+            if (ev_name == "progress" && payload.contains("percent")) {
+                int p = static_cast<int>(payload.at("percent").as_int());
+                int mapped = 20 + (p * 35) / 100; // [20%, 55%]
+                emit_progress(on_event, "quantize", mapped, "log.stage.quantize");
+            } else {
+                on_event(ev_name, payload);
+            }
+        };
+    }
+    auto qres = run_quantization(
+        model, shapes, qcfg, opts.onnx_path,
+        loaded_prof ? &(*loaded_prof) : nullptr,
+        quant_ev,
+        /*need_sample0_tensors=*/true);
+
+    const std::string& inp_name = qres.graph.input_name;
+    const auto& inp_shape = qres.graph.input_shape;
+    int in_c = static_cast<int>(inp_shape[1]);
+    int in_h = static_cast<int>(inp_shape[2]);
+    int in_w = static_cast<int>(inp_shape[3]);
+    double x_scale = qres.profile.input_scale;
+    const std::string& cal_mode = qres.profile.calib_mode;
+    const auto& x_fp = qres.sample0_fp32_nchw;
+    const auto& act_in = qres.sample0_int8_tensors.at(inp_name);
+
+    // Build NCHW int8 input copy for optional S2D stem folding
+    std::vector<int8_t> x_q_nchw(static_cast<size_t>(in_c) * in_h * in_w);
+    for (int c = 0; c < in_c; ++c) {
+        for (int y = 0; y < in_h; ++y) {
+            for (int x = 0; x < in_w; ++x) {
+                x_q_nchw[(static_cast<size_t>(c) * in_h + y) * in_w + x] = act_in.at(y, x, c);
+            }
+        }
+    }
+
     const bool can_s2d = (opts.dual_bank && in_c == 3 && in_h == 224 && in_w == 224 &&
                           in_h % 2 == 0 && in_w % 2 == 0 &&
-                          nodes.size() >= 2 && nodes[0].op_type == "Conv");
+                          !qres.graph.ops.empty() && qres.graph.ops[0].kind == "Conv");
     TensorI8 x_s2d;
     std::vector<int8_t> x_s2d_p16;
     if (can_s2d) {
         x_s2d = fold_conv1_s2d_input(x_q_nchw.data(), in_c, in_h, in_w);
         x_s2d_p16 = pad_nhwc_c16(x_s2d);
     }
-
-    // Build initial NHWC activation tensor from NCHW
-    TensorI8 act_in;
-    act_in.h = in_h;
-    act_in.w = in_w;
-    act_in.c = in_c;
-    act_in.data.resize(x_q_nchw.size());
-    for (int c = 0; c < in_c; ++c) {
-        for (int y = 0; y < in_h; ++y) {
-            for (int x = 0; x < in_w; ++x) {
-                act_in.at(y, x, c) = x_q_nchw[(static_cast<size_t>(c) * in_h + y) * in_w + x];
-            }
-        }
-    }
     auto act_in_p16 = pad_nhwc_c16(act_in);
 
-    std::set<size_t> skip_nodes;
-    std::map<std::string, TensorI8> act_golden;
-    act_golden[inp_name] = std::move(act_in);
     std::vector<PlanOp> ops_plan;
+    ops_plan.reserve(qres.graph.ops.size());
+    for (size_t oi = 0; oi < qres.graph.ops.size(); ++oi) {
+        const auto& qop = qres.graph.ops[oi];
+        const auto& lp = qres.profile.layers[oi];
+        PlanOp op;
+        op.kind = qop.kind;
+        op.in0 = qop.inputs[0];
+        if (qop.inputs.size() > 1) op.in1 = qop.inputs[1];
+        op.out_name = qop.out_name;
+        op.out_scale = lp.out_scale;
+        op.pad_value = lp.pad_value;
+        op.do_relu = qop.relu;
 
-    for (size_t idx = 0; idx < nodes.size(); ++idx) {
-        if (skip_nodes.count(idx)) continue;
-        const auto& n = nodes[idx];
-        if (n.op_type == "Conv") {
-            const auto& x_in = act_golden.at(n.inputs[0]);
-            auto wf = inits.at(n.inputs[1]).to_float();
-            const auto& wd = inits.at(n.inputs[1]).dims;
-            int co = static_cast<int>(wd[0]);
-            int ci = static_cast<int>(wd[1]);
-            int kh = static_cast<int>(wd[2]);
-            int kw = static_cast<int>(wd[3]);
-            auto [w_q, w_sc] = quantize_symmetric_int8_f32(wf.data(), wf.size(), true);
-            (void)w_sc;
+        const auto& x_in_t = qres.sample0_int8_tensors.at(op.in0);
+        op.h_in = x_in_t.h; op.w_in = x_in_t.w; op.c_in = x_in_t.c;
+        op.h_out = qop.out_h; op.w_out = qop.out_w; op.c_out = qop.out_c;
 
-            bool has_b = (n.inputs.size() > 2 && !n.inputs[2].empty() && inits.count(n.inputs[2]));
-            std::vector<int8_t> b_q;
-            if (has_b) {
-                auto bf = inits.at(n.inputs[2]).to_float();
-                b_q = quantize_symmetric_int8_f32(bf.data(), bf.size(), false).first;
-            }
-
-            auto ks = n.get_ints("kernel_shape", {kh, kw});
-            auto st = n.get_ints("strides", {1, 1});
-            auto pd = n.get_ints("pads", {0, 0, 0, 0});
-            int sh = static_cast<int>(st[0]), sw = static_cast<int>(st[1]);
-            int pt = static_cast<int>(pd[0]), pl = static_cast<int>(pd[1]);
-            int pb = static_cast<int>(pd.size() > 2 ? pd[2] : pt);
-            int pr = static_cast<int>(pd.size() > 3 ? pd[3] : pl);
-
-            std::string out_name = n.outputs[0];
-            bool do_relu = false;
-            auto cit = consumers.find(out_name);
-            if (cit != consumers.end() && cit->second.size() == 1 && nodes[cit->second[0]].op_type == "Relu") {
-                skip_nodes.insert(cit->second[0]);
-                out_name = nodes[cit->second[0]].outputs[0];
-                do_relu = true;
-            }
-
-            int h_out = (x_in.h + pt + pb - static_cast<int>(ks[0])) / sh + 1;
-            int w_out = (x_in.w + pl + pr - static_cast<int>(ks[1])) / sw + 1;
-
-            // Compute exact max|acc| across output tensor
-            int64_t acc_max = 0;
-            for (int oy = 0; oy < h_out; ++oy) {
-                for (int ox = 0; ox < w_out; ++ox) {
-                    for (int oc = 0; oc < co; ++oc) {
-                        int64_t acc = 0;
-                        const int8_t* w_oc = w_q.data() + static_cast<size_t>(oc) * ci * kh * kw;
-                        for (int ky = 0; ky < kh; ++ky) {
-                            int iy = oy * sh + ky - pt;
-                            if (iy < 0 || iy >= x_in.h) continue;
-                            for (int kx = 0; kx < kw; ++kx) {
-                                int ix = ox * sw + kx - pl;
-                                if (ix < 0 || ix >= x_in.w) continue;
-                                const int8_t* x_px = x_in.data.data() + (static_cast<size_t>(iy) * x_in.w + ix) * ci;
-                                for (int ic = 0; ic < ci; ++ic) {
-                                    acc += static_cast<int64_t>(x_px[ic]) *
-                                           static_cast<int64_t>(w_oc[(ic * kh + ky) * kw + kx]);
-                                }
-                            }
-                        }
-                        int64_t av = std::llabs(acc);
-                        if (av > acc_max) acc_max = av;
-                    }
-                }
-            }
-            auto [sc, shf] = choose_requant_shift_scale(acc_max);
-            auto y = hw_conv2d_nhwc(x_in, w_q, co, ci, kh, kw,
-                                       has_b ? &b_q : nullptr,
-                                       h_out, w_out, sh, sw, pt, pl, sc, shf, true, do_relu);
-            PlanOp op;
-            op.kind = "Conv";
-            op.in0 = n.inputs[0];
-            op.out_name = out_name;
-            op.w_q = std::move(w_q);
-            op.b_q = std::move(b_q);
-            op.has_bias = has_b;
-            op.h_in = x_in.h; op.w_in = x_in.w; op.c_in = ci;
-            op.h_out = h_out; op.w_out = w_out; op.c_out = co;
-            op.kh = kh; op.kw = kw; op.sh = sh; op.sw = sw; op.pt = pt; op.pl = pl;
-            op.sc = sc; op.shf = shf; op.do_relu = do_relu;
-            act_golden[out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "MaxPool") {
-            const auto& x_in = act_golden.at(n.inputs[0]);
-            auto ks = n.get_ints("kernel_shape", {3, 3});
-            auto st = n.get_ints("strides", {2, 2});
-            auto pd = n.get_ints("pads", {0, 0, 0, 0});
-            int kh = static_cast<int>(ks[0]), kw = static_cast<int>(ks[1]);
-            int sh = static_cast<int>(st[0]), sw = static_cast<int>(st[1]);
-            int pt = static_cast<int>(pd[0]), pl = static_cast<int>(pd[1]);
-            int pb = static_cast<int>(pd.size() > 2 ? pd[2] : pt);
-            int pr = static_cast<int>(pd.size() > 3 ? pd[3] : pl);
-            int ho = (x_in.h + pt + pb - kh) / sh + 1;
-            int wo = (x_in.w + pl + pr - kw) / sw + 1;
-            auto y = hw_maxpool_nhwc(x_in, ho, wo, kh, kw, sh, sw, pt, pl);
-            PlanOp op;
-            op.kind = "MaxPool";
-            op.in0 = n.inputs[0];
-            op.out_name = n.outputs[0];
-            op.h_in = x_in.h; op.w_in = x_in.w; op.c_in = x_in.c;
-            op.h_out = ho; op.w_out = wo; op.c_out = x_in.c;
-            op.kh = kh; op.kw = kw; op.sh = sh; op.sw = sw; op.pt = pt; op.pl = pl;
-            act_golden[op.out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "Add") {
-            const auto& a = act_golden.at(n.inputs[0]);
-            const auto& b = act_golden.at(n.inputs[1]);
-            std::string out_name = n.outputs[0];
-            bool do_relu = false;
-            auto cit = consumers.find(out_name);
-            if (cit != consumers.end() && cit->second.size() == 1 && nodes[cit->second[0]].op_type == "Relu") {
-                skip_nodes.insert(cit->second[0]);
-                out_name = nodes[cit->second[0]].outputs[0];
-                do_relu = true;
-            }
-            TensorI8 y;
-            y.h = a.h; y.w = a.w; y.c = a.c;
-            y.data = hw_sat_add_i8(a.data, b.data);
-            if (do_relu) {
-                for (auto& v : y.data) if (v < 0) v = 0;
-            }
-            PlanOp op;
-            op.kind = "Add";
-            op.in0 = n.inputs[0]; op.in1 = n.inputs[1]; op.out_name = out_name;
-            op.h_in = a.h; op.w_in = a.w; op.c_in = a.c;
-            op.h_out = a.h; op.w_out = a.w; op.c_out = a.c;
-            op.do_relu = do_relu;
-            act_golden[out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "AveragePool") {
-            const auto& x_in = act_golden.at(n.inputs[0]);
-            auto ks = n.get_ints("kernel_shape", {2, 2});
-            auto st = n.get_ints("strides", {2, 2});
-            auto pd = n.get_ints("pads", {0, 0, 0, 0});
-            int kh = static_cast<int>(ks[0]), kw = static_cast<int>(ks[1]);
-            int sh = static_cast<int>(st[0]), sw = static_cast<int>(st[1]);
-            int pt = static_cast<int>(pd[0]), pl = static_cast<int>(pd[1]);
-            int pb = static_cast<int>(pd.size() > 2 ? pd[2] : pt);
-            int pr = static_cast<int>(pd.size() > 3 ? pd[3] : pl);
-            int ho = (x_in.h + pt + pb - kh) / sh + 1;
-            int wo = (x_in.w + pl + pr - kw) / sw + 1;
-            auto y = hw_avgpool_nhwc(x_in, ho, wo, kh, kw, sh, sw, pt, pl);
-            PlanOp op;
-            op.kind = "AvgPool";
-            op.in0 = n.inputs[0];
-            op.out_name = n.outputs[0];
-            op.h_in = x_in.h; op.w_in = x_in.w; op.c_in = x_in.c;
-            op.h_out = ho; op.w_out = wo; op.c_out = x_in.c;
-            op.kh = kh; op.kw = kw; op.sh = sh; op.sw = sw; op.pt = pt; op.pl = pl;
-            act_golden[op.out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "GlobalAveragePool") {
-            const auto& x_in = act_golden.at(n.inputs[0]);
-            auto y = hw_avgpool_nhwc(x_in, 1, 1, x_in.h, x_in.w, x_in.h, x_in.w);
-            PlanOp op;
-            op.kind = "GAP";
-            op.in0 = n.inputs[0]; op.out_name = n.outputs[0];
-            op.h_in = x_in.h; op.w_in = x_in.w; op.c_in = x_in.c;
-            op.h_out = 1; op.w_out = 1; op.c_out = x_in.c;
-            act_golden[op.out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "Flatten" || n.op_type == "Reshape") {
-            act_golden[n.outputs[0]] = act_golden.at(n.inputs[0]);
-            PlanOp op;
-            op.kind = "Alias";
-            op.in0 = n.inputs[0]; op.out_name = n.outputs[0];
-            ops_plan.push_back(std::move(op));
-        } else if (n.op_type == "Gemm") {
-            const auto& x_in = act_golden.at(n.inputs[0]);
-            auto wf = inits.at(n.inputs[1]).to_float();
-            auto wd = inits.at(n.inputs[1]).dims;
-            int rows = static_cast<int>(wd[0]), cols = static_cast<int>(wd[1]);
-            if (!n.get_int("transB", 0)) {
-                std::vector<float> wt(wf.size());
-                for (int r = 0; r < rows; ++r)
-                    for (int c = 0; c < cols; ++c)
-                        wt[static_cast<size_t>(c) * rows + r] = wf[static_cast<size_t>(r) * cols + c];
-                wf = std::move(wt);
-                std::swap(rows, cols);
-            }
-            int co = rows, ci_flat = cols;
-            if (x_in.h * x_in.w * x_in.c != ci_flat) {
-                throw CompilerError("ANF_E_GEMM_SHAPE",
-                                    "Gemm input element count does not match weight matrix");
-            }
-            if (x_in.h > 63 || x_in.w > 63) {
-                throw CompilerError("ANF_E_GEMM_SHAPE",
-                                    "Gemm spatial dims exceed ANF-ISA 6-bit kernel field");
-            }
-            auto w_q = quantize_symmetric_int8_f32(wf.data(), wf.size(), true).first;
-            bool has_b = (n.inputs.size() > 2 && !n.inputs[2].empty() && inits.count(n.inputs[2]));
-            std::vector<int8_t> b_q;
-            if (has_b) {
-                auto bf = inits.at(n.inputs[2]).to_float();
-                b_q = quantize_symmetric_int8_f32(bf.data(), bf.size(), false).first;
-            }
-            // ONNX NCHW [1,C,H,W] flattens in (c,y,x) order, matching [co,C,H,W] OIHW layout directly!
-            int64_t acc_max = 0;
-            for (int oc = 0; oc < co; ++oc) {
-                int64_t acc = 0;
-                const int8_t* w_oc = w_q.data() + static_cast<size_t>(oc) * ci_flat;
-                for (int ic = 0; ic < x_in.c; ++ic) {
-                    for (int ky = 0; ky < x_in.h; ++ky) {
-                        for (int kx = 0; kx < x_in.w; ++kx) {
-                            acc += static_cast<int64_t>(x_in.at(ky, kx, ic)) *
-                                   static_cast<int64_t>(w_oc[(ic * x_in.h + ky) * x_in.w + kx]);
-                        }
-                    }
-                }
-                if (std::llabs(acc) > acc_max) acc_max = std::llabs(acc);
-            }
-            auto [sc, shf] = choose_requant_shift_scale(acc_max);
-            auto y = hw_conv2d_nhwc(x_in, w_q, co, x_in.c, x_in.h, x_in.w,
-                                       has_b ? &b_q : nullptr,
-                                       1, 1, 1, 1, 0, 0, sc, shf, true, false);
-            PlanOp op;
-            op.kind = "Gemm";
-            op.in0 = n.inputs[0]; op.out_name = n.outputs[0];
-            op.w_q = std::move(w_q); op.b_q = std::move(b_q); op.has_bias = has_b;
-            op.h_in = x_in.h; op.w_in = x_in.w; op.c_in = x_in.c;
-            op.h_out = 1; op.w_out = 1; op.c_out = co;
-            op.kh = x_in.h; op.kw = x_in.w;
-            op.sc = sc; op.shf = shf;
-            act_golden[op.out_name] = std::move(y);
-            ops_plan.push_back(std::move(op));
-        } else {
+        if (qop.kind == "Conv" || qop.kind == "Gemm") {
+            const auto& sc = qres.solved_convs.at(qop.idx);
+            op.w_q = sc.qw;
+            op.bias_i32 = sc.bias_i32;
+            op.scales_u8 = sc.scales_u8;
+            op.shf = sc.shift;
+            op.use_lut = sc.use_lut;
+            op.lut = sc.lut;
+            op.kh = qop.folded.kh; op.kw = qop.folded.kw;
+            op.sh = qop.folded.sh; op.sw = qop.folded.sw;
+            op.pt = qop.folded.pads[0]; op.pl = qop.folded.pads[1];
+        } else if (qop.kind == "MaxPool" || qop.kind == "AvgPool" || qop.kind == "GAP") {
+            op.kh = qop.kh; op.kw = qop.kw;
+            op.sh = qop.sh; op.sw = qop.sw;
+            op.pt = qop.pt; op.pl = qop.pl;
+        } else if (qop.kind == "Add") {
+            op.scale_a = qres.profile.tensor_scales.at(op.in0);
+            op.scale_b = qres.profile.tensor_scales.at(op.in1);
+        } else if (qop.kind != "Alias") {
             throw CompilerError("ANF_E_UNSUPPORTED_OP",
-                                "Unsupported op in classification compiler: " + n.op_type);
+                                "Unsupported op in classification compiler: " + qop.kind);
         }
+        ops_plan.push_back(std::move(op));
     }
 
     emit_progress(on_event, "schedule", 60, "log.stage.schedule");
@@ -668,10 +512,11 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
                                ops_plan[0].h_in == 224 && ops_plan[0].w_in == 224 && ops_plan[0].c_in == 3 &&
                                ops_plan[0].kh == 7 && ops_plan[0].kw == 7 &&
                                ops_plan[0].sh == 2 && ops_plan[0].sw == 2 &&
-                               ops_plan[0].pt == 3 && ops_plan[0].pl == 3);
+                               ops_plan[0].pt == 3 && ops_plan[0].pl == 3 &&
+                               ops_plan[0].pad_value == 0);
     uint64_t in_ddr = pb.alloc_act_ddr(use_s2d_stem ? x_s2d_p16.size() : act_in_p16.size());
     std::string out_name_final = graph.outputs[0].name;
-    const auto& golden_raw = act_golden.at(out_name_final);
+    const auto& golden_raw = qres.sample0_int8_tensors.at(out_name_final);
     int c_out_final = static_cast<int>(golden_raw.data.size());
     int out_ddr_sz = align16(c_out_final);
     uint64_t out_ddr = pb.alloc_act_ddr(out_ddr_sz);
@@ -767,13 +612,15 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
         const int A_C1_TMP  = ACT_BANK1_BASE;
 
         pb.load_act(in_ddr, A_IN_FULL, 112, 112, 12);
-        auto w1_packed = pack_weights(w1_s2d, c1.c_out, 12, 4, 4, c1.has_bias ? &c1.b_q : nullptr);
+        auto w1_packed = pack_weights(w1_s2d, c1.c_out, 12, 4, 4, nullptr, &c1.bias_i32, &c1.scales_u8);
         uint64_t w1_ddr = pb.alloc_const(w1_packed.bytes);
         int w1_sram = pb.next_wgt_base();
         pb.emit_wgt_load(w1_ddr, w1_sram, static_cast<int>(w1_packed.bytes.size()));
 
-        uint8_t flags_c1 = (c1.has_bias ? isa::FLAG_BIAS_EN : 0) | isa::FLAG_REQUANT |
-                           (c1.do_relu ? isa::FLAG_RELU : 0);
+        uint8_t flags_c1 = isa::FLAG_BIAS_EN | isa::FLAG_REQUANT | isa::FLAG_PER_CH |
+                           (c1.do_relu ? isa::FLAG_RELU : 0) |
+                           (c1.use_lut ? isa::FLAG_ACT_LUT : 0);
+        LutId lid_c1 = c1.use_lut ? pb.register_lut(c1.lut) : kNoLut;
         int row_in_span = sram_span_bytes(1, 112, 16);
         int row_mp_span = sram_span_bytes(1, 56, 64);
 
@@ -792,7 +639,7 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
 
             pb.conv(A_IN_FULL + in_y0 * row_in_span, A_C1_TMP, in_h, 112, c1_h, 112, 1,
                     w1_packed.oc_blks, 4, w1_sram, w1_sram + w1_packed.w_only_bytes,
-                    4, 4, 1, 1, c1_pt, 2, c1.shf, c1.sc, flags_c1);
+                    4, 4, 1, 1, c1_pt, 2, c1.shf, 1, flags_c1, lid_c1);
             pb.emit_maxpool(A_C1_TMP, c1_h, 112, 64, A_MP_FULL + mp_oh0 * row_mp_span,
                             mp_h, 56, mp.kh, mp.kw, mp.sh, mp.sw, mp_pt, mp.pl);
         }
@@ -810,11 +657,13 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
             int in_sram = ensure_resident(op.in0, 0, {op.in0});
             int in_bank = (in_sram >> 20) & 1;
             int out_sram = act_alloc(op.h_out, op.w_out, op.c_out, 1 - in_bank, {op.in0});
+            LutId lid = op.use_lut ? pb.register_lut(op.lut) : kNoLut;
             pb.emit_conv_chunked(in_sram, op.h_in, op.w_in, op.c_in,
                                  out_sram, op.h_out, op.w_out, op.c_out,
-                                 op.w_q, op.has_bias ? &op.b_q : nullptr,
+                                 op.w_q, nullptr,
                                  op.kh, op.kw, op.sh, op.sw, op.pt, op.pl,
-                                 op.sc, op.shf, true, op.do_relu);
+                                 1, op.shf, true, op.do_relu, -1, -1,
+                                 &op.bias_i32, &op.scales_u8, op.use_lut, lid);
             act_live[op.out_name] = {out_sram, sram_span_bytes(op.h_out, op.w_out, op.c_out),
                                      op.h_out, op.w_out, op.c_out};
             free_dead(static_cast<int>(oi));
@@ -837,16 +686,65 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
         } else if (op.kind == "Add") {
             int a_sram = ensure_resident(op.in0, 0, {op.in0, op.in1});
             int b_sram = ensure_resident(op.in1, 0, {op.in0, op.in1});
-            int dst_sram;
-            if ((last_use.count(op.in0) ? last_use.at(op.in0) : -1) <= static_cast<int>(oi)) {
-                dst_sram = a_sram;
-            } else if ((last_use.count(op.in1) ? last_use.at(op.in1) : -1) <= static_cast<int>(oi)) {
-                dst_sram = b_sram;
-            } else {
-                dst_sram = act_alloc(op.h_in, op.w_in, op.c_in, 1 - ((a_sram >> 20) & 1), {op.in0, op.in1});
+            bool a_dead = (last_use.count(op.in0) ? last_use.at(op.in0) : -1) <= static_cast<int>(oi);
+            bool b_dead = (last_use.count(op.in1) ? last_use.at(op.in1) : -1) <= static_cast<int>(oi);
+
+            std::set<std::string> prot = {op.in0, op.in1};
+            int a_eff = a_sram;
+            bool a_eff_reusable = a_dead;
+            bool self_add = (op.in0 == op.in1);
+            if (op.scale_a != op.out_scale) {
+                auto tbl = rescale_table(op.scale_a, op.out_scale);
+                if (!is_identity_lut(tbl)) {
+                    LutId lid = pb.register_lut(tbl);
+                    if (a_dead && !self_add) {
+                        pb.emit_vector(isa::OP_G_ACT_LUT, a_sram, a_sram, op.h_in, op.w_in, op.c_in,
+                                       -1, false, 0, false, false, lid);
+                    } else {
+                        std::string tmp_a = "__add_ra_" + std::to_string(oi);
+                        a_eff = act_alloc(op.h_in, op.w_in, op.c_in, 1 - ((a_sram >> 20) & 1), prot);
+                        act_live[tmp_a] = {a_eff, sram_span_bytes(op.h_in, op.w_in, op.c_in), op.h_in, op.w_in, op.c_in};
+                        last_use[tmp_a] = static_cast<int>(oi);
+                        prot.insert(tmp_a);
+                        a_eff_reusable = true;
+                        pb.emit_vector(isa::OP_G_ACT_LUT, a_sram, a_eff, op.h_in, op.w_in, op.c_in,
+                                       -1, false, 0, false, false, lid);
+                    }
+                }
             }
-            pb.emit_vector(isa::OP_G_EW_ADD, a_sram, dst_sram, op.h_in, op.w_in, op.c_in,
-                           b_sram, false, 0, op.do_relu, false);
+
+            int b_eff = self_add ? a_eff : b_sram;
+            bool b_eff_reusable = self_add ? a_eff_reusable : b_dead;
+            if (!self_add && op.scale_b != op.out_scale) {
+                auto tbl = rescale_table(op.scale_b, op.out_scale);
+                if (!is_identity_lut(tbl)) {
+                    LutId lid = pb.register_lut(tbl);
+                    if (b_dead) {
+                        pb.emit_vector(isa::OP_G_ACT_LUT, b_sram, b_sram, op.h_in, op.w_in, op.c_in,
+                                       -1, false, 0, false, false, lid);
+                    } else {
+                        std::string tmp_b = "__add_rb_" + std::to_string(oi);
+                        b_eff = act_alloc(op.h_in, op.w_in, op.c_in, 1 - ((b_sram >> 20) & 1), prot);
+                        act_live[tmp_b] = {b_eff, sram_span_bytes(op.h_in, op.w_in, op.c_in), op.h_in, op.w_in, op.c_in};
+                        last_use[tmp_b] = static_cast<int>(oi);
+                        prot.insert(tmp_b);
+                        b_eff_reusable = true;
+                        pb.emit_vector(isa::OP_G_ACT_LUT, b_sram, b_eff, op.h_in, op.w_in, op.c_in,
+                                       -1, false, 0, false, false, lid);
+                    }
+                }
+            }
+
+            int dst_sram;
+            if (a_eff_reusable) {
+                dst_sram = a_eff;
+            } else if (b_eff_reusable) {
+                dst_sram = b_eff;
+            } else {
+                dst_sram = act_alloc(op.h_in, op.w_in, op.c_in, 1 - ((a_eff >> 20) & 1), prot);
+            }
+            pb.emit_vector(isa::OP_G_EW_ADD, a_eff, dst_sram, op.h_in, op.w_in, op.c_in,
+                           b_eff, false, 0, op.do_relu, false);
             free_dead(static_cast<int>(oi));
             act_live[op.out_name] = {dst_sram, sram_span_bytes(op.h_in, op.w_in, op.c_in),
                                      op.h_in, op.w_in, op.c_in};
@@ -866,9 +764,11 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
             int out_sram = act_alloc(1, 1, op.c_out, 1 - ((in_sram >> 20) & 1), {op.in0});
             int kh = op.kh > 0 ? op.kh : 1;
             int kw = op.kw > 0 ? op.kw : 1;
+            LutId lid = op.use_lut ? pb.register_lut(op.lut) : kNoLut;
             pb.emit_conv_chunked(in_sram, op.h_in, op.w_in, op.c_in, out_sram, 1, 1, op.c_out,
-                                 op.w_q, op.has_bias ? &op.b_q : nullptr,
-                                 kh, kw, 1, 1, 0, 0, op.sc, op.shf, true, false);
+                                 op.w_q, nullptr,
+                                 kh, kw, 1, 1, 0, 0, 1, op.shf, true, false,
+                                 -1, -1, &op.bias_i32, &op.scales_u8, op.use_lut, lid);
             act_live[op.out_name] = {out_sram, sram_span_bytes(1, 1, op.c_out), 1, 1, op.c_out};
             free_dead(static_cast<int>(oi));
         }
@@ -918,12 +818,14 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
     out_meta.set("storage_shape", ossh);
     out_meta.set("layout", "nhwc16");
     out_meta.set("dtype", "int8");
+    out_meta.set("scale", qres.profile.tensor_scales.at(out_name_final));
     out_meta.set("ddr_offset", out_ddr);
     out_meta.set("size_bytes", c_out_final);
     out_meta.set("storage_bytes", out_ddr_sz);
 
     JsonValue extra = JsonValue::object();
     extra.set("calibration", cal_mode);
+    extra.set("quant_summary", qres.report.summary_json());
 
     auto manifest = pb.save_bundle(
         opts.out_dir, in_meta, out_meta,

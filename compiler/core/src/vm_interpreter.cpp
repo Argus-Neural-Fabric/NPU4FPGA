@@ -19,10 +19,17 @@ namespace {
 std::vector<uint8_t> read_bin(const std::string& p) {
     std::ifstream ifs(p, std::ios::binary | std::ios::ate);
     if (!ifs) throw CompilerError("ANF_E_IO_READ", "Failed to read: " + p);
-    auto sz = static_cast<size_t>(ifs.tellg());
+    auto end_pos = ifs.tellg();
+    if (end_pos < 0) throw CompilerError("ANF_E_IO_READ", "Failed to determine file size: " + p);
+    auto sz = static_cast<size_t>(end_pos);
     ifs.seekg(0);
     std::vector<uint8_t> buf(sz);
-    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(sz));
+        if (!ifs || static_cast<size_t>(ifs.gcount()) != sz) {
+            throw CompilerError("ANF_E_IO_READ", "Short read on file: " + p);
+        }
+    }
     return buf;
 }
 
