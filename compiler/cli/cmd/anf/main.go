@@ -233,7 +233,7 @@ func main() {
 	freq := fs.Float64("freq", 250.0, "PL clock MHz")
 	verify := fs.Bool("verify", false, "Run VM verification after compile")
 	bundleDir := fs.String("bundle", "", "Bundle directory for analyze/verify/compat")
-	projectPath := fs.String("project", "", "Project directory, anf_project.json, or .anfproj.zip archive")
+	projectPath := fs.String("project", "", "Project directory, anf_compiler.proj.json, or .anfc.zip archive")
 	hwManifest := fs.String("hw-manifest", "", "Hardware fingerprint manifest (.hw_manifest.json)")
 	ignoreCompat := fs.Bool("ignore-compat", false, "Override compatibility gates with loud warnings")
 	asJSON := fs.Bool("json", false, "Print machine-readable JSON output")
@@ -485,7 +485,11 @@ func main() {
 		}
 		res, err := client.QuantizeStream(ctx, qreq, func(ev coreclient.CoreEvent) {
 			if ev.Event == "progress" {
-				fmt.Fprintf(os.Stderr, "[%3d%%] %s\n", ev.Percent, loc.T(ev.I18nKey))
+				if ev.Message != "" {
+					fmt.Fprintf(os.Stderr, "[%3d%%] %s · %s\n", ev.Percent, loc.T(ev.I18nKey), ev.Message)
+				} else {
+					fmt.Fprintf(os.Stderr, "[%3d%%] %s\n", ev.Percent, loc.T(ev.I18nKey))
+				}
 			}
 		})
 		if err != nil {

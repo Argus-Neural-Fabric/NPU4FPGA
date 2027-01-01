@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -171,6 +172,15 @@ type QuantizePlugin struct {
 	riskCursor int
 	riskEdit   bool
 	riskBuf    string
+
+	// Lightweight .history/ Diff baseline picker modal
+	histOpen    bool
+	histCursor  int
+	histEntries []project.HistoryEntry
+
+	// Cached sample count label for calibPath directory
+	calibCountFor  string
+	calibCountHint string
 }
 
 type riskThresholds struct {
@@ -280,7 +290,20 @@ func (p *QuantizePlugin) histModeLabel() string {
 	}
 }
 
+func (p *QuantizePlugin) historyBaseDir() string {
+	if p.s != nil && p.s.ProjectDir != "" {
+		return p.s.ProjectDir
+	}
+	return p.outDir
+}
+
 func (p *QuantizePlugin) pickDiffBaseline() {
+	p.histEntries = project.ListHistory(p.historyBaseDir())
+	p.histCursor = 0
+	p.histOpen = true
+}
+
+func (p *QuantizePlugin) browseExternalBaseline() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_baseline"), p.outDir, workbench.PickerFile, []string{".json"}, func(sel string) tea.Cmd {
 		if sel == "" {
 			return nil
@@ -296,6 +319,43 @@ func (p *QuantizePlugin) pickDiffBaseline() {
 		p.host.Log("Diff baseline loaded: " + sel)
 		return nil
 	})
+}
+
+func (p *QuantizePlugin) calibDirHint() string {
+	if p.calibPath == "" {
+		p.calibCountFor = ""
+		p.calibCountHint = ""
+		return ""
+	}
+	if p.calibCountFor == p.calibPath {
+		return p.calibCountHint
+	}
+	p.calibCountFor = p.calibPath
+	p.calibCountHint = ""
+	info, err := os.Stat(p.calibPath)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	entries, err := os.ReadDir(p.calibPath)
+	if err != nil {
+		return ""
+	}
+	cnt := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		low := strings.ToLower(e.Name())
+		if strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") ||
+			strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".bmp") ||
+			strings.HasSuffix(low, ".npy") || strings.HasSuffix(low, ".npz") {
+			cnt++
+		}
+	}
+	if cnt > 0 {
+		p.calibCountHint = fmt.Sprintf(" (%d)", cnt)
+	}
+	return p.calibCountHint
 }
 
 func newQuantizePlugin(s *CompilerSession) *QuantizePlugin {
@@ -626,7 +686,7 @@ func (p *QuantizePlugin) ApplyProjectSpec(projectDir string, spec project.Quanti
 	}
 }
 func (p *QuantizePlugin) HasBlockingInput() bool {
-	return p.ovrOpen || p.riskOpen || p.searchMode || p.cfgEdit
+	return p.ovrOpen || p.riskOpen || p.histOpen || p.searchMode || p.cfgEdit
 }
 
 func (p *QuantizePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
@@ -789,14 +849,10 @@ func (p *QuantizePlugin) centerChartOnCursor() {
 	p.chartPan = maxInt(0, minInt(n-win, idx-win/2))
 }
 
-func (p *QuantizePlugin) exportReport() {
-	if p.report == nil {
-		return
+func (p *QuantizePlugin) writeHTMLWithThresholds(destPath string) error {
+	if p.report == nil || destPath == "" {
+		return nil
 	}
-	if p.htmlPath == "" {
-		p.htmlPath = filepath.Join(p.outDir, "quant_report.html")
-	}
-	// Apply active risk thresholds onto a shallow copy so exported HTML matches TUI grading
 	exp := *p.report
 	exp.Layers = make([]quantreport.LayerMetrics, len(p.report.Layers))
 	var pc, wc, hc int
@@ -815,13 +871,28 @@ func (p *QuantizePlugin) exportReport() {
 	exp.Summary.PassCount = pc
 	exp.Summary.WarnCount = wc
 	exp.Summary.HighRiskCount = hc
-	if err := quantreport.WriteHTML(&exp, p.htmlPath); err != nil {
-		p.host.SetError(err.Error())
-		p.host.Log("Export HTML failed: " + err.Error())
+	return quantreport.WriteHTML(&exp, destPath)
+}
+
+func (p *QuantizePlugin) exportReport() {
+	if p.report == nil {
 		return
 	}
-	p.host.SetStatus("status.report_exported")
-	p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.export_report"), p.htmlPath))
+	initDir := existingOrParentDir(p.outDir)
+	p.host.OpenPicker(p.host.Loc().T("picker.save_report_dir"), initDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
+		if sel == "" {
+			return nil
+		}
+		dest := filepath.Join(sel, "quant_report.html")
+		if err := p.writeHTMLWithThresholds(dest); err != nil {
+			p.host.SetError(err.Error())
+			p.host.Log("Save HTML report failed: " + err.Error())
+			return nil
+		}
+		p.host.SetStatus("status.report_exported")
+		p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.export_report"), dest))
+		return nil
+	})
 }
 
 func (p *QuantizePlugin) bindToCompile() {
@@ -871,7 +942,9 @@ func (p *QuantizePlugin) startQuantize(forceFull bool) tea.Cmd {
 	onnxPath := p.s.ONNXPath
 	targetOut := p.outDir
 	cacheDir := ""
-	if absOut, aerr := filepath.Abs(targetOut); aerr == nil {
+	if p.s != nil && p.s.ProjectDir != "" {
+		cacheDir = filepath.Join(p.s.ProjectDir, ".anf_quant_cache")
+	} else if absOut, aerr := filepath.Abs(targetOut); aerr == nil {
 		cacheDir = filepath.Join(filepath.Dir(absOut), ".anf_quant_cache")
 	}
 	noCache := forceFull || !p.useCache
@@ -1001,7 +1074,13 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		if ev.Event == "progress" {
 			p.host.UpdateProgress(ev.Percent)
 			if ev.I18nKey != "" {
-				p.host.Log(fmt.Sprintf("[%3d%%] %s", ev.Percent, p.host.Loc().T(ev.I18nKey)))
+				line := fmt.Sprintf("[%3d%%] %s", ev.Percent, p.host.Loc().T(ev.I18nKey))
+				if ev.Message != "" {
+					line += " · " + ev.Message
+				}
+				p.host.Log(line)
+			} else if ev.Message != "" {
+				p.host.Log(fmt.Sprintf("[%3d%%] %s", ev.Percent, ev.Message))
 			}
 		} else if ev.Event == "error" {
 			msgStr := p.host.Loc().TFallback("diag."+ev.Code, ev.Message)
@@ -1031,6 +1110,11 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.report = m.report
 		p.profPath = m.profPath
 		p.htmlPath = m.htmlPath
+		if m.report != nil {
+			if _, herr := project.SaveLightweightHistory(p.historyBaseDir(), m.report); herr != nil {
+				p.host.Log("Save history snapshot failed: " + herr.Error())
+			}
+		}
 		if p.crossVersionBaseline && p.prevReport != nil {
 			p.diffMode = true
 			p.crossVersionBaseline = false
@@ -1127,6 +1211,9 @@ func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, te
 	key := msg.String()
 	if p.ovrOpen {
 		return true, p.handleOverrideKey(msg)
+	}
+	if p.histOpen {
+		return true, p.handleHistoryKey(msg)
 	}
 	if p.riskOpen {
 		return true, p.handleRiskKey(msg)
@@ -1754,24 +1841,94 @@ func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
 		case 9:
 			p.riskThresh = p.riskDraft
 			p.syncStatusFromReport()
+			if p.report != nil && p.htmlPath != "" {
+				_ = p.writeHTMLWithThresholds(p.htmlPath)
+			}
 			p.riskOpen = false
 		case 10:
 			p.riskThresh = defaultRiskThresholds()
 			p.riskDraft = p.riskThresh
 			p.syncStatusFromReport()
+			if p.report != nil && p.htmlPath != "" {
+				_ = p.writeHTMLWithThresholds(p.htmlPath)
+			}
 			p.riskOpen = false
 		}
 	}
 	return nil
 }
 
+func (p *QuantizePlugin) handleHistoryKey(msg tea.KeyMsg) tea.Cmd {
+	total := len(p.histEntries) + 1 // +1 for "browse external .json..."
+	switch msg.String() {
+	case "esc", "q":
+		p.histOpen = false
+	case "up", "k":
+		if p.histCursor > 0 {
+			p.histCursor--
+		}
+	case "down", "j":
+		if p.histCursor+1 < total {
+			p.histCursor++
+		}
+	case "enter", " ":
+		p.histOpen = false
+		if p.histCursor >= 0 && p.histCursor < len(p.histEntries) {
+			e := p.histEntries[p.histCursor]
+			rep, err := quantreport.LoadReport(e.FullPath)
+			if err != nil {
+				p.host.SetError(err.Error())
+				p.host.Log("Load history baseline failed: " + err.Error())
+				return nil
+			}
+			p.prevReport = rep
+			p.diffMode = true
+			p.host.Log(p.host.Loc().TFallback("log.diff_baseline_loaded", "Diff baseline loaded: {path}", map[string]any{"path": e.Filename}))
+			return nil
+		}
+		p.browseExternalBaseline()
+	}
+	return nil
+}
+
 // HandleModalMouse handles mouse strictly inside the active modal (zero bleed-through).
 func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
+	if p.histOpen {
+		total := len(p.histEntries) + 1
+		mw := minInt(76, maxInt(48, w-6))
+		mh := minInt(h-4, total+4)
+		mx, my := workbench.CenterBounds(w, h, mw, mh)
+		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+			if msg.Button == tea.MouseButtonWheelUp && p.histCursor > 0 {
+				p.histCursor--
+			} else if msg.Button == tea.MouseButtonWheelDown && p.histCursor+1 < total {
+				p.histCursor++
+			}
+			return nil
+		}
+		if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+			return nil
+		}
+		if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+			p.histOpen = false
+			return nil
+		}
+		ly := msg.Y - my
+		if ly == 0 && msg.X-mx >= mw-9 {
+			p.histOpen = false
+			return nil
+		}
+		idx := ly - 1
+		if idx >= 0 && idx < total {
+			p.histCursor = idx
+			return p.handleHistoryKey(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+		return nil
+	}
 	if p.riskOpen {
 		mw := minInt(66, maxInt(44, w-6))
-		mh := 17 // 15 lines + 2 border
-		mx := maxInt(0, (w-mw)/2)
-		my := maxInt(0, (h-mh)/2)
+		mh := 16 // 14 lines + 2 border
+		mx, my := workbench.CenterBounds(w, h, mw, mh)
 		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
 			p.riskEdit = false
 			p.riskBuf = ""
@@ -2020,9 +2177,13 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 		return workbench.SliceColumns(txt, 0, innerW)
 	}
 
-	calibVal := workbench.TailFit(p.calibPath, maxInt(4, valAvail-4))
+	calibVal := workbench.TailFit(p.calibPath, maxInt(4, valAvail-4-len(p.calibDirHint()))) + fg(th.Muted, false).Render(p.calibDirHint())
 	if p.calibPath == "" {
 		calibVal = fg(th.Dim, false).Render(loc.T("quant.cfg.synthetic"))
+	}
+	totalRows := 12
+	if p.report != nil {
+		totalRows = 13
 	}
 	lines := []string{
 		fmt.Sprintf("  ONNX: %s", workbench.TailFit(valueOrDash(p.s.ONNXPath), maxInt(12, innerW-10))),
@@ -2044,7 +2205,7 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 	if p.report != nil {
 		lines = append(lines, row(12, workbench.Mnemonic(loc.T("quant.cfg.back_report"), 'o', th, p.cfgCursor == 12), "⏎"))
 	}
-	meta := workbench.Mnemonic(loc.T("action.run"), 'r', th, false)
+	meta := fmt.Sprintf("%d/%d", p.cfgCursor+1, totalRows)
 	return workbench.TitledBox(loc.T("quant.pane.setup"), meta, strings.Join(lines, "\n"), w, h, focused, th, ascii)
 }
 
@@ -2316,7 +2477,43 @@ func (p *QuantizePlugin) renderHistPane(w, h int, focused bool) string {
 	return workbench.TitledBox(loc.T("quant.pane.hist"), meta, hist+"\n"+legend, w, h, focused, th, ascii)
 }
 
-func (p *QuantizePlugin) RenderModal(w, _ int) string {
+func (p *QuantizePlugin) RenderModal(w, h int) string {
+	if p.histOpen {
+		th := p.host.Theme()
+		loc := p.host.Loc()
+		ascii := p.host.ASCIIMode()
+		mw := minInt(76, maxInt(48, w-6))
+		innerW := mw - 4
+		var lines []string
+		for i, e := range p.histEntries {
+			ptr := "  "
+			if p.histCursor == i {
+				ptr = "▸ "
+			}
+			txt := fmt.Sprintf("%s#%d %s · %s (%d) · Out %.2fdB · %dP/%dW/%dH",
+				ptr, i+1, e.Timestamp, e.ActMethod, e.CalibSamples, e.OutputSQNRdB,
+				e.PassCount, e.WarnCount, e.HighRiskCount)
+			if p.histCursor == i {
+				lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW)))
+			} else {
+				lines = append(lines, workbench.Truncate(txt, innerW))
+			}
+		}
+		extIdx := len(p.histEntries)
+		ptr := "  "
+		if p.histCursor == extIdx {
+			ptr = "▸ "
+		}
+		extTxt := ptr + loc.T("quant.history.browse_ext")
+		if p.histCursor == extIdx {
+			lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(extTxt, 0, innerW), innerW)))
+		} else {
+			lines = append(lines, fg(th.Accent, false).Render(extTxt))
+		}
+		lines = append(lines, "", fg(th.Dim, false).Render(loc.T("quant.history.hint")))
+		mh := minInt(h-4, len(lines)+2)
+		return workbench.TitledBox(loc.T("quant.history.title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
+	}
 	if p.riskOpen {
 		th := p.host.Theme()
 		loc := p.host.Loc()

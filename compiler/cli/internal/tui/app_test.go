@@ -183,7 +183,7 @@ func TestTopMenusToggleSettingsAndContextMenu(t *testing.T) {
 	// Open Edit(E) fallback menu -> lists current page actions
 	m.Update(keyRune('E'))
 	ev := m.View()
-	if !strings.Contains(ev, "导出报告") || !strings.Contains(ev, "用于编译") {
+	if !strings.Contains(ev, "报告另存为") || !strings.Contains(ev, "用于编译") {
 		t.Fatalf("expected Edit(E) menu to aggregate Quantize actions:\n%s", ev)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -699,7 +699,7 @@ func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
 			m.WB.ThemeID(), m.WB.ShowNavigator(), m.home.BannerModeName(), m.compile.ProfilePolicyName(), m.quantize.histMode)
 	}
 
-	// 2. Create project + overwrite confirmation modal when directory already contains anf_project.json
+	// 2. Create project + 3-option Soft/Hard overwrite confirmation modal
 	projDir := filepath.Join(wsDir, "my_proj")
 	onnxPath := filepath.Join(projDir, "demo.onnx")
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
@@ -708,29 +708,49 @@ func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
 	if err := os.WriteFile(onnxPath, []byte("onnx-bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(projDir, "keep_me.txt"), []byte("user"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	m.Session.SetONNXPath(onnxPath)
 	m.CreateOrSaveProject(projDir, "MyProj", false)
 	if m.Session.ProjectName != "MyProj" {
 		t.Fatalf("expected active ProjectName=MyProj, got %q", m.Session.ProjectName)
 	}
-	// Attempting non-forced create in same directory MUST prompt overwrite modal (not silently overwrite!)
+	// Attempting non-forced create in same directory MUST show 3-option overwrite modal (Soft / Hard / Cancel)
 	m.CreateOrSaveProject(projDir, "MyProj2", false)
 	ov := workbench.StripANSI(m.View())
-	if !strings.Contains(ov, "是否覆盖") {
-		t.Fatalf("expected overwrite confirmation modal, got:\n%s", ov)
+	if !strings.Contains(ov, "软覆写") || !strings.Contains(ov, "硬覆写") {
+		t.Fatalf("expected 3-option soft/hard overwrite modal, got:\n%s", ov)
 	}
-	// Confirm overwrite (Up selects row 0 = Confirm, Enter executes)
+	// Move from Cancel (2) -> Soft Overwrite (0) and confirm
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Session.ProjectName != "MyProj2" {
-		t.Fatalf("expected ProjectName updated to MyProj2 after confirm, got %q", m.Session.ProjectName)
+		t.Fatalf("expected ProjectName updated to MyProj2 after soft overwrite, got %q", m.Session.ProjectName)
 	}
-	if _, err := os.Stat(filepath.Join(projDir, "anf_project.json.bak")); err != nil {
-		t.Fatalf("expected .bak created on confirmed overwrite: %v", err)
+	manPath := filepath.Join(projDir, project.ManifestFileName)
+	if _, err := os.Stat(manPath + ".bak"); err != nil {
+		t.Fatalf("expected .bak created on soft overwrite: %v", err)
+	}
+
+	// Hard overwrite cleans ANF-managed dirs but strictly preserves unrelated keep_me.txt
+	_ = os.MkdirAll(filepath.Join(projDir, "quant_out"), 0o755)
+	_ = os.MkdirAll(filepath.Join(projDir, ".anf_quant_cache"), 0o755)
+	m.CreateOrSaveProject(projDir, "MyProjClean", false)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp}) // Cancel (2) -> Hard Overwrite (1)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectName != "MyProjClean" {
+		t.Fatalf("expected ProjectName=MyProjClean after hard overwrite, got %q", m.Session.ProjectName)
+	}
+	if _, err := os.Stat(filepath.Join(projDir, ".anf_quant_cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected .anf_quant_cache removed by hard overwrite")
+	}
+	if _, err := os.Stat(filepath.Join(projDir, "keep_me.txt")); err != nil {
+		t.Fatalf("hard overwrite MUST preserve unrelated user file keep_me.txt: %v", err)
 	}
 
 	// 3. Cross-version Severe Warning modal: unknown key + version diff NEVER loads silently
-	manPath := filepath.Join(projDir, "anf_project.json")
 	origRaw, _ := os.ReadFile(manPath)
 	var rawMap map[string]any
 	_ = json.Unmarshal(origRaw, &rawMap)
@@ -753,16 +773,16 @@ func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
 	// Explicitly confirm open anyway (in-memory only)
 	m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if m.Session.ProjectName != "MyProj2" {
+	if m.Session.ProjectName != "MyProjClean" {
 		t.Fatalf("expected project loaded in memory after explicit confirm, got %q", m.Session.ProjectName)
 	}
 	afterRaw, _ := os.ReadFile(manPath)
 	if string(afterRaw) != string(patched) {
-		t.Fatalf("opening project in memory must NOT modify anf_project.json on disk")
+		t.Fatalf("opening project in memory must NOT modify anf_compiler.proj.json on disk")
 	}
 
-	// 4. Export full portable .anfproj.zip and re-open round-trip
-	zipPath := filepath.Join(wsDir, "shared.anfproj.zip")
+	// 4. Export full portable .anfc.zip and re-open round-trip
+	zipPath := filepath.Join(wsDir, "shared"+project.ArchiveExt)
 	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportFullPortable, OutputZipPath: zipPath}, false)
 	if _, err := os.Stat(zipPath); err != nil {
 		t.Fatalf("expected exported archive at %s: %v", zipPath, err)
@@ -776,8 +796,22 @@ func TestPersistentConfigAndProjectLifecycleModals(t *testing.T) {
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if m.Session.ProjectName != "MyProj2" {
-		t.Fatalf("expected reopened archive project MyProj2, got %q", m.Session.ProjectName)
+	if m.Session.ProjectName != "MyProjClean" {
+		t.Fatalf("expected reopened archive project MyProjClean, got %q", m.Session.ProjectName)
+	}
+
+	// 5. History Diff Baseline modal loads lightweight snapshot and enables Diff mode
+	rep := sampleReport(24.0)
+	if _, err := project.SaveLightweightHistory(m.Session.ProjectDir, rep); err != nil {
+		t.Fatal(err)
+	}
+	m.quantize.pickDiffBaseline()
+	if !m.quantize.histOpen || len(m.quantize.histEntries) != 1 {
+		t.Fatalf("expected history modal open with 1 snapshot, got open=%v len=%d", m.quantize.histOpen, len(m.quantize.histEntries))
+	}
+	m.quantize.handleHistoryKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.quantize.diffMode || m.quantize.prevReport == nil {
+		t.Fatalf("expected selecting history entry to enable Diff mode and populate prevReport")
 	}
 }
 
@@ -820,22 +854,33 @@ func TestProjectModalExactMouseHitsAndGlobalConfigEditor(t *testing.T) {
 	for _, h := range []int{42, 43} {
 		m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: h})
 
-		// New Project modal: clicking exact "工程目录" row opens PathPicker ("选择工程目录")
+		// New Project modal: clicking exact "存放位置" row opens PathPicker ("选择工程存放目录")
 		m.OpenNewProjectModal()
 		vNew := m.View()
-		dirRow := findRow(vNew, "工程目录")
+		dirRow := findRow(vNew, "存放位置")
 		m.Update(tea.MouseMsg{X: 65, Y: dirRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 		vPick := workbench.StripANSI(m.View())
-		if !strings.Contains(vPick, "选择工程目录") {
-			t.Fatalf("H=%d: clicking exact '工程目录' row (%d) did not open PathPicker, got:\n%s", h, dirRow, vPick)
+		if !strings.Contains(vPick, "选择工程存放目录") {
+			t.Fatalf("H=%d: clicking exact '存放位置' row (%d) did not open PathPicker, got:\n%s", h, dirRow, vPick)
 		}
-		// Close picker -> back in New Project modal; click exact "创建 / 保存工程" row
+		// Close picker -> back in New Project modal; click exact subdir toggle -> preview updates!
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		m.projState.newDir = filepath.Join(wsDir, "click_proj_"+string(rune('0'+h%10)))
+		m.projState.newParentDir = wsDir
 		m.projState.newName = "ClickProj"
+		if !m.projState.newCreateSubdir {
+			t.Fatalf("H=%d: expected create-subdir enabled by default", h)
+		}
+		subRow := findRow(m.View(), "创建同名工程子目录")
+		m.Update(tea.MouseMsg{X: 65, Y: subRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if m.projState.newCreateSubdir {
+			t.Fatalf("H=%d: clicking exact subdir toggle row (%d) should turn it off", h, subRow)
+		}
+		// Turn it back ON so it creates <wsDir>/ClickProj cleanly (zero pollution!)
+		m.Update(tea.MouseMsg{X: 65, Y: subRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		m.projState.newName = "ClickProj_" + string(rune('0'+h%10))
 		createRow := findRow(m.View(), "创建 / 保存工程")
 		m.Update(tea.MouseMsg{X: 65, Y: createRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-		if m.Session.ProjectName != "ClickProj" {
+		if m.Session.ProjectName != "ClickProj_"+string(rune('0'+h%10)) {
 			t.Fatalf("H=%d: clicking exact '创建 / 保存工程' row (%d) did not create project", h, createRow)
 		}
 
@@ -849,7 +894,7 @@ func TestProjectModalExactMouseHitsAndGlobalConfigEditor(t *testing.T) {
 			t.Fatalf("H=%d: clicking exact '输出路径' row (%d) did not open export PathPicker, got:\n%s", h, outRow, vExpPick)
 		}
 		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-		expZip := filepath.Join(wsDir, "click_export_"+string(rune('0'+h%10))+".anfproj.zip")
+		expZip := filepath.Join(wsDir, "click_export_"+string(rune('0'+h%10))+project.ArchiveExt)
 		m.projState.expOutZip = expZip
 		expRow := findRow(m.View(), "立即导出工程包")
 		m.Update(tea.MouseMsg{X: 65, Y: expRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})

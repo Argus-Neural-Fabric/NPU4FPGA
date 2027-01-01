@@ -15,13 +15,28 @@ import (
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
+type riskModalButton struct {
+	Label  string
+	Danger bool
+	Run    func() tea.Cmd
+}
+
+type overwriteMode int
+
+const (
+	overwritePrompt overwriteMode = iota
+	overwriteSoft
+	overwriteHard
+)
+
 type projectModalState struct {
 	// New Project modal
-	newCursor int
-	newName   string
-	newDir    string
-	newEdit   bool
-	newBuf    string
+	newCursor       int // 0=name, 1=parentDir, 2=createSubdir toggle, 3=create/save, 4=cancel
+	newName         string
+	newParentDir    string
+	newCreateSubdir bool
+	newEdit         bool
+	newBuf          string
 
 	// Export Project modal
 	expCursor       int
@@ -32,13 +47,23 @@ type projectModalState struct {
 	expBuf          string
 
 	// Shared Confirm / Risk Warning modal
-	riskTitle        string
-	riskLines        []string
-	riskSevere       bool
-	riskConfirmLabel string
-	riskCancelLabel  string
-	riskCursor       int // 0 = confirm, 1 = cancel
-	riskOnConfirm    func() tea.Cmd
+	riskTitle   string
+	riskLines   []string
+	riskSevere  bool
+	riskButtons []riskModalButton
+	riskCursor  int
+}
+
+func (s *projectModalState) effectiveNewProjectDir() string {
+	parent := coreclient.SanitizeInputPath(s.newParentDir)
+	if parent == "" {
+		parent = "."
+	}
+	name := strings.TrimSpace(s.newName)
+	if s.newCreateSubdir && name != "" {
+		return filepath.Join(parent, name)
+	}
+	return parent
 }
 
 func (m *Model) currentCompilerMeta() project.CompilerMeta {
@@ -57,6 +82,16 @@ func (m *Model) currentCompilerMeta() project.CompilerMeta {
 		}
 	}
 	return meta
+}
+
+// SetProjectOutDirs binds quantization and compile output directories strictly inside projectDir
+// so nothing leaks into the launch CWD.
+func (m *Model) SetProjectOutDirs(projectDir string) {
+	if strings.TrimSpace(projectDir) == "" {
+		return
+	}
+	m.quantize.outDir = filepath.Join(projectDir, "quant_out")
+	m.Session.SetOutDir(filepath.Join(projectDir, "bundle_out"))
 }
 
 func (m *Model) buildManifest(projectDir, name string) *project.Manifest {
@@ -87,6 +122,7 @@ func (m *Model) buildManifest(projectDir, name string) *project.Manifest {
 	}
 	man := &project.Manifest{
 		ProjectSchemaVersion: project.ProjectSchemaVersion,
+		Tool:                 project.ToolName,
 		Name:                 name,
 		CreatedBy:            m.currentCompilerMeta(),
 		Target:               tgtID,
@@ -106,7 +142,7 @@ func (m *Model) buildManifest(projectDir, name string) *project.Manifest {
 	return man
 }
 
-// OpenNewProjectModal opens the New Project dialog.
+// OpenNewProjectModal opens the New Project dialog with create-subdir safeguard enabled by default.
 func (m *Model) OpenNewProjectModal() {
 	base := m.activeWorkDir()
 	if base == "" {
@@ -120,14 +156,15 @@ func (m *Model) OpenNewProjectModal() {
 		}
 	}
 	m.projState.newName = defaultName
-	m.projState.newDir = filepath.Join(base, defaultName)
+	m.projState.newParentDir = base
+	m.projState.newCreateSubdir = true
 	m.projState.newCursor = 0
 	m.projState.newEdit = false
 	m.projState.newBuf = ""
 	m.WB.OpenCustomModal("project_new")
 }
 
-// OpenExportProjectModal opens the Export Project Package (.anfproj.zip) dialog.
+// OpenExportProjectModal opens the Export Project Package (.anfc.zip) dialog.
 func (m *Model) OpenExportProjectModal() {
 	name := m.Session.ProjectName
 	if name == "" {
@@ -150,19 +187,22 @@ func (m *Model) OpenExportProjectModal() {
 	m.WB.OpenCustomModal("project_export")
 }
 
-func (m *Model) openConfirmRiskModal(title string, lines []string, severe bool, confirmLabel, cancelLabel string, onConfirm func() tea.Cmd) {
+func (m *Model) openRiskModalButtons(title string, lines []string, severe bool, buttons []riskModalButton) {
 	m.projState.riskTitle = title
 	m.projState.riskLines = lines
 	m.projState.riskSevere = severe
-	m.projState.riskConfirmLabel = confirmLabel
-	m.projState.riskCancelLabel = cancelLabel
-	m.projState.riskCursor = 1 // Default to Cancel for safety!
-	m.projState.riskOnConfirm = onConfirm
+	m.projState.riskButtons = buttons
+	m.projState.riskCursor = maxInt(0, len(buttons)-1) // Default to Cancel for safety!
 	m.WB.OpenCustomModal("project_risk")
 }
 
-func (m *Model) promptOverwriteDir(dir string, existing *project.Manifest, onConfirmed func() tea.Cmd) {
+func (m *Model) promptOverwriteDir(dir string, existing *project.Manifest, onSoft, onHard func() tea.Cmd) {
 	loc := m.Session.Loc
+	managed := project.ListManagedEntries(dir)
+	managedStr := "-"
+	if len(managed) > 0 {
+		managedStr = strings.Join(managed, ", ")
+	}
 	infoLines := []string{
 		loc.TFallback("project.overwrite_msg", "Directory already contains an ANF project:"),
 		"  " + dir,
@@ -170,15 +210,19 @@ func (m *Model) promptOverwriteDir(dir string, existing *project.Manifest, onCon
 		fmt.Sprintf("  %s : %s", loc.T("project.field_model"), valueOrDash(existing.Model.OriginalName)),
 		fmt.Sprintf("  %s : v%s / core %s", loc.T("project.field_version"), valueOrDash(existing.CreatedBy.FrontendVersion), valueOrDash(existing.CreatedBy.CoreVersion)),
 		"",
-		loc.TFallback("project.overwrite_hint", "Overwriting keeps a backup copy (anf_project.json.bak)."),
+		fmt.Sprintf("  %s : %s", loc.T("project.overwrite_managed"), managedStr),
+		loc.TFallback("project.overwrite_hint", "Soft keeps outputs/cache (backs up .bak). Hard deletes ONLY the listed ANF-managed entries."),
 	}
-	m.openConfirmRiskModal(
-		loc.TFallback("project.overwrite_title", "Project Already Exists — Overwrite?"),
+	buttons := []riskModalButton{
+		{Label: loc.T("project.btn_soft_overwrite"), Run: onSoft},
+		{Label: loc.T("project.btn_hard_overwrite"), Danger: true, Run: onHard},
+		{Label: loc.T("project.btn_cancel")},
+	}
+	m.openRiskModalButtons(
+		loc.TFallback("project.overwrite_title", "Project Already Exists — Choose Overwrite Mode"),
 		infoLines,
 		false,
-		loc.TFallback("project.btn_overwrite", "Overwrite (keep .bak)"),
-		loc.TFallback("project.btn_cancel", "Cancel"),
-		onConfirmed,
+		buttons,
 	)
 }
 
@@ -191,33 +235,63 @@ func (m *Model) promptOverwriteZip(zipPath string, onConfirmed func() tea.Cmd) {
 	if peek, err := project.PeekArchiveManifest(zipPath); err == nil {
 		lines = append(lines, fmt.Sprintf("  %s : %s (v%s)", loc.T("project.field_name"), peek.Name, valueOrDash(peek.CreatedBy.FrontendVersion)))
 	}
-	m.openConfirmRiskModal(
+	m.openRiskModalButtons(
 		loc.TFallback("project.overwrite_title", "Overwrite Existing Archive?"),
 		lines,
 		false,
-		loc.TFallback("project.btn_overwrite", "Overwrite"),
-		loc.TFallback("project.btn_cancel", "Cancel"),
-		onConfirmed,
+		[]riskModalButton{
+			{Label: loc.T("project.btn_overwrite_zip"), Danger: true, Run: onConfirmed},
+			{Label: loc.T("project.btn_cancel")},
+		},
 	)
 }
 
-// CreateOrSaveProject validates directory overwrite safety and writes anf_project.json.
+// CreateOrSaveProject validates directory overwrite safety, binds output dirs inside dir,
+// and writes anf_compiler.proj.json (supporting soft and whitelist-only hard overwrite).
 func (m *Model) CreateOrSaveProject(dir, name string, forceOverwrite bool) tea.Cmd {
+	mode := overwritePrompt
+	if forceOverwrite {
+		mode = overwriteSoft
+	}
+	return m.createOrSaveProjectMode(dir, name, mode)
+}
+
+func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) tea.Cmd {
 	dir = coreclient.SanitizeInputPath(dir)
 	if dir == "" {
 		m.WB.SetError(m.Session.Loc.T("project.err_empty_dir"))
 		return nil
 	}
-	if !forceOverwrite {
+	if mode == overwritePrompt {
 		if existing, ok := project.InspectExistingProject(dir); ok {
-			m.promptOverwriteDir(dir, existing, func() tea.Cmd {
-				return m.CreateOrSaveProject(dir, name, true)
-			})
+			m.promptOverwriteDir(
+				dir,
+				existing,
+				func() tea.Cmd { return m.createOrSaveProjectMode(dir, name, overwriteSoft) },
+				func() tea.Cmd { return m.createOrSaveProjectMode(dir, name, overwriteHard) },
+			)
 			return nil
 		}
 	}
+	if mode == overwriteHard {
+		if err := project.CleanManagedEntries(dir); err != nil {
+			m.WB.SetError(err.Error())
+			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+			return nil
+		}
+		m.quantize.report = nil
+		m.quantize.prevReport = nil
+		m.quantize.profPath = ""
+		m.quantize.htmlPath = ""
+		m.quantize.overrides = make(map[string]layerOverrideDraft)
+		m.Session.ProjectManifest = nil
+		m.Session.LatestQuantProfile = ""
+		m.Session.Params["quant_profile"] = ""
+	}
+	// Bind quant/bundle output dirs strictly inside the project directory before writing manifest.
+	m.SetProjectOutDirs(dir)
 	man := m.buildManifest(dir, name)
-	if err := project.SaveManifest(dir, man, forceOverwrite); err != nil {
+	if err := project.SaveManifest(dir, man, mode == overwriteSoft); err != nil {
 		m.WB.SetError(err.Error())
 		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 		return nil
@@ -238,10 +312,10 @@ func (m *Model) SaveActiveProject() tea.Cmd {
 		m.OpenNewProjectModal()
 		return nil
 	}
-	return m.CreateOrSaveProject(m.Session.ProjectDir, m.Session.ProjectName, true)
+	return m.createOrSaveProjectMode(m.Session.ProjectDir, m.Session.ProjectName, overwriteSoft)
 }
 
-// ExecuteExportPackage exports the current workspace/project to an .anfproj.zip archive.
+// ExecuteExportPackage exports the current workspace/project to an .anfc.zip archive.
 func (m *Model) ExecuteExportPackage(opts project.ExportOptions, forceOverwrite bool) tea.Cmd {
 	outZip := coreclient.SanitizeInputPath(opts.OutputZipPath)
 	if outZip == "" {
@@ -286,8 +360,8 @@ func (m *Model) ExecuteExportPackage(opts project.ExportOptions, forceOverwrite 
 	return nil
 }
 
-// OpenProjectPath opens a project directory, anf_project.json, or .anfproj.zip archive.
-// Cross-version differences or unknown fields ALWAYS halt in ConfirmRiskModal (never silent).
+// OpenProjectPath opens a project directory, anf_compiler.proj.json, or .anfc.zip archive.
+// Cross-version differences, tool mismatch, or unknown fields ALWAYS halt in ConfirmRiskModal (never silent).
 func (m *Model) OpenProjectPath(path string) tea.Cmd {
 	cleaned := coreclient.SanitizeInputPath(path)
 	if cleaned == "" {
@@ -300,7 +374,13 @@ func (m *Model) OpenProjectPath(path string) tea.Cmd {
 			stem = strings.TrimSuffix(filepath.Base(cleaned), filepath.Ext(cleaned))
 		}
 		destDir := filepath.Join(filepath.Dir(cleaned), stem)
-		extractAndOpen := func() tea.Cmd {
+		extractAndOpen := func(cleanFirst bool) tea.Cmd {
+			if cleanFirst {
+				if err := project.CleanManagedEntries(destDir); err != nil {
+					m.WB.SetError(err.Error())
+					return nil
+				}
+			}
 			if err := project.ExtractPackage(cleaned, destDir); err != nil {
 				m.WB.SetError(err.Error())
 				m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
@@ -310,10 +390,13 @@ func (m *Model) OpenProjectPath(path string) tea.Cmd {
 			return m.openProjectDir(destDir)
 		}
 		if existing, ok := project.InspectExistingProject(destDir); ok {
-			m.promptOverwriteDir(destDir, existing, extractAndOpen)
+			m.promptOverwriteDir(destDir, existing,
+				func() tea.Cmd { return extractAndOpen(false) },
+				func() tea.Cmd { return extractAndOpen(true) },
+			)
 			return nil
 		}
-		return extractAndOpen()
+		return extractAndOpen(false)
 	}
 	return m.openProjectDir(cleaned)
 }
@@ -356,16 +439,17 @@ func (m *Model) openProjectDir(dirOrFile string) tea.Cmd {
 			"Recommendation: rebuild this project with the current compiler version. Unknown/version mismatches carry risk."))
 	}
 	lines = append(lines, loc.TFallback("project.mem_only_note",
-		"Continuing loads the project strictly in memory (anf_project.json on disk is NOT modified)."))
+		"Continuing loads the project strictly in memory (anf_compiler.proj.json on disk is NOT modified)."))
 
-	m.openConfirmRiskModal(
+	m.openRiskModalButtons(
 		loc.T(titleKey),
 		lines,
 		severe,
-		loc.TFallback("project.btn_open_anyway", "Open Anyway (In-Memory)"),
-		loc.TFallback("project.btn_cancel", "Cancel"),
-		func() tea.Cmd {
-			return m.applyLoadedProject(projDir, man, eval)
+		[]riskModalButton{
+			{Label: loc.TFallback("project.btn_open_anyway", "Open Anyway (In-Memory)"), Danger: severe, Run: func() tea.Cmd {
+				return m.applyLoadedProject(projDir, man, eval)
+			}},
+			{Label: loc.TFallback("project.btn_cancel", "Cancel")},
 		},
 	)
 	return nil
@@ -377,6 +461,9 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 	m.Session.ProjectManifest = man
 	ev := eval
 	m.Session.ProjectCompat = &ev
+
+	// Default output dirs inside projectDir unless explicitly stored in manifest.
+	m.SetProjectOutDirs(projDir)
 
 	if man.Target != "" && m.Session.Schema != nil {
 		for i, t := range m.Session.Schema.Targets {
@@ -403,7 +490,7 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 	}
 	m.Session.VerifyAfterCompile = man.Compile.VerifyAfterCompile
 	for k, v := range man.Compile.Params {
-		if (k == "quant_profile" || k == "sample") {
+		if k == "quant_profile" || k == "sample" {
 			if s, ok := v.(string); ok && s != "" {
 				m.Session.Params[k] = project.ResolvePath(projDir, s)
 				continue
@@ -454,7 +541,7 @@ func existingOrParentDir(p string) string {
 }
 
 func projectNewBox(w, h int) (mw, mh int) {
-	return minInt(74, maxInt(48, w-8)), 8 // 6 inner lines + 2 borders
+	return minInt(78, maxInt(50, w-6)), 10 // 8 inner lines (name, parent, subdir, preview, create, cancel, blank, hint) + 2 borders
 }
 
 func projectExportBox(w, h int) (mw, mh int) {
@@ -462,16 +549,21 @@ func projectExportBox(w, h int) (mw, mh int) {
 }
 
 func (m *Model) projectRiskBodyAndBox(w, h int) (body []string, mw, mh int) {
-	mw = minInt(82, maxInt(54, w-6))
+	mw = minInt(84, maxInt(54, w-6))
 	innerW := mw - 4
+	btnCount := len(m.projState.riskButtons)
+	if btnCount < 1 {
+		btnCount = 1
+	}
+	overhead := btnCount + 4 // blank + divider + buttons + 2 borders
 	for _, ln := range m.projState.riskLines {
 		body = append(body, workbench.WrapDisplay(ln, innerW)...)
 	}
-	maxBody := maxInt(2, (h-4)-6)
+	maxBody := maxInt(2, (h-4)-overhead)
 	if len(body) > maxBody {
 		body = append(body[:maxBody-1], "…")
 	}
-	mh = len(body) + 6 // body + blank + divider + 2 button lines + 2 borders
+	mh = len(body) + overhead
 	return body, mw, mh
 }
 
@@ -493,27 +585,32 @@ func (m *Model) registerProjectModals() {
 				m.WB.CloseModal()
 				return nil
 			}
-			row := ly - 1
-			if row >= 0 && row <= 3 {
-				m.projState.newCursor = row
-				m.projState.newEdit = false
-				switch row {
-				case 0:
-					m.projState.newEdit = true
-					m.projState.newBuf = m.projState.newName
-				case 1:
-					m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
-						if sel != "" {
-							m.projState.newDir = sel
-						}
-						return nil
-					})
-				case 2:
-					m.WB.CloseModal()
-					return m.CreateOrSaveProject(m.projState.newDir, m.projState.newName, false)
-				case 3:
-					m.WB.CloseModal()
-				}
+			// Inner rows: 1=name(cur0), 2=parent(cur1), 3=subdir(cur2), 4=preview(ro), 5=create(cur3), 6=cancel(cur4)
+			m.projState.newEdit = false
+			switch ly {
+			case 1:
+				m.projState.newCursor = 0
+				m.projState.newEdit = true
+				m.projState.newBuf = m.projState.newName
+			case 2:
+				m.projState.newCursor = 1
+				m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newParentDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+					if sel != "" {
+						m.projState.newParentDir = sel
+					}
+					return nil
+				})
+			case 3:
+				m.projState.newCursor = 2
+				m.projState.newCreateSubdir = !m.projState.newCreateSubdir
+			case 5:
+				m.projState.newCursor = 3
+				target := m.projState.effectiveNewProjectDir()
+				m.WB.CloseModal()
+				return m.CreateOrSaveProject(target, m.projState.newName, false)
+			case 6:
+				m.projState.newCursor = 4
+				m.WB.CloseModal()
 			}
 			return nil
 		},
@@ -527,7 +624,7 @@ func (m *Model) registerProjectModals() {
 					if m.projState.newCursor == 0 {
 						m.projState.newName = strings.TrimSpace(m.projState.newBuf)
 					} else if m.projState.newCursor == 1 {
-						m.projState.newDir = coreclient.SanitizeInputPath(m.projState.newBuf)
+						m.projState.newParentDir = coreclient.SanitizeInputPath(m.projState.newBuf)
 					}
 					m.projState.newEdit = false
 				case "backspace":
@@ -552,13 +649,16 @@ func (m *Model) registerProjectModals() {
 					m.projState.newCursor--
 				}
 			case "down", "j":
-				if m.projState.newCursor < 3 {
+				if m.projState.newCursor < 4 {
 					m.projState.newCursor++
 				}
 			case "e":
 				if m.projState.newCursor == 1 {
 					m.projState.newEdit = true
-					m.projState.newBuf = m.projState.newDir
+					m.projState.newBuf = m.projState.newParentDir
+				} else if m.projState.newCursor == 0 {
+					m.projState.newEdit = true
+					m.projState.newBuf = m.projState.newName
 				}
 			case "enter", " ":
 				switch m.projState.newCursor {
@@ -566,16 +666,19 @@ func (m *Model) registerProjectModals() {
 					m.projState.newEdit = true
 					m.projState.newBuf = m.projState.newName
 				case 1:
-					m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
+					m.WB.OpenPicker(m.Session.Loc.T("picker.open_project_dir"), existingOrParentDir(m.projState.newParentDir), workbench.PickerDir, nil, func(sel string) tea.Cmd {
 						if sel != "" {
-							m.projState.newDir = sel
+							m.projState.newParentDir = sel
 						}
 						return nil
 					})
 				case 2:
-					m.WB.CloseModal()
-					return true, m.CreateOrSaveProject(m.projState.newDir, m.projState.newName, false)
+					m.projState.newCreateSubdir = !m.projState.newCreateSubdir
 				case 3:
+					target := m.projState.effectiveNewProjectDir()
+					m.WB.CloseModal()
+					return true, m.CreateOrSaveProject(target, m.projState.newName, false)
+				case 4:
 					m.WB.CloseModal()
 				}
 			}
@@ -592,7 +695,7 @@ func (m *Model) registerProjectModals() {
 				if m.projState.newCursor == idx {
 					ptr = "▸ "
 				}
-				prefix := ptr + workbench.PadRight(label, 16) + " : "
+				prefix := ptr + workbench.PadRight(label, 20) + " : "
 				pw := lipgloss.Width(prefix)
 				if idx == 1 && !m.projState.newEdit {
 					valAvail := maxInt(8, innerW-pw-browseW)
@@ -614,11 +717,20 @@ func (m *Model) registerProjectModals() {
 				}
 				return workbench.Truncate(txt, innerW)
 			}
+			subdirStr := "○ " + loc.T("label.off")
+			if m.projState.newCreateSubdir {
+				subdirStr = fg(th.Green, true).Render("● " + loc.T("label.on"))
+			}
+			previewPrefix := "  " + workbench.PadRight(loc.T("project.field_actual_dir"), 20) + " : "
+			previewLine := fg(th.Muted, false).Render(previewPrefix + workbench.TailFit(m.projState.effectiveNewProjectDir(), maxInt(10, innerW-lipgloss.Width(previewPrefix))))
+
 			lines := []string{
 				row(0, loc.T("project.field_name"), m.projState.newName),
-				row(1, loc.T("project.field_dir"), m.projState.newDir),
-				row(2, loc.T("project.btn_create_save"), "⏎"),
-				row(3, loc.T("project.btn_cancel"), "Esc"),
+				row(1, loc.T("project.field_parent_dir"), m.projState.newParentDir),
+				row(2, loc.T("project.field_create_subdir"), subdirStr),
+				previewLine,
+				row(3, loc.T("project.btn_create_save"), "⏎"),
+				row(4, loc.T("project.btn_cancel"), "Esc"),
 				"",
 				fg(th.Muted, false).Render(loc.T("project.modal_hint")),
 			}
@@ -815,7 +927,7 @@ func (m *Model) registerProjectModals() {
 			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 				return nil
 			}
-			_, mw, mh := m.projectRiskBodyAndBox(w, h)
+			body, mw, mh := m.projectRiskBodyAndBox(w, h)
 			mx, my := workbench.CenterBounds(w, h, mw, mh)
 			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
 				m.WB.CloseModal()
@@ -826,28 +938,38 @@ func (m *Model) registerProjectModals() {
 				m.WB.CloseModal()
 				return nil
 			}
-			if ly == mh-3 {
-				cb := m.projState.riskOnConfirm
+			firstBtnY := 1 + len(body) + 2 // border + body + blank + divider
+			btnIdx := ly - firstBtnY
+			if btnIdx >= 0 && btnIdx < len(m.projState.riskButtons) {
+				cb := m.projState.riskButtons[btnIdx].Run
 				m.WB.CloseModal()
 				if cb != nil {
 					return cb()
 				}
-			} else if ly == mh-2 {
-				m.WB.CloseModal()
 			}
 			return nil
 		},
 		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
+			n := len(m.projState.riskButtons)
+			if n == 0 {
+				m.WB.CloseModal()
+				return true, nil
+			}
 			switch msg.String() {
 			case "esc", "q":
 				m.WB.CloseModal()
 			case "up", "k", "left":
-				m.projState.riskCursor = 0
+				if m.projState.riskCursor > 0 {
+					m.projState.riskCursor--
+				}
 			case "down", "j", "right":
-				m.projState.riskCursor = 1
+				if m.projState.riskCursor+1 < n {
+					m.projState.riskCursor++
+				}
 			case "enter", " ":
-				if m.projState.riskCursor == 0 {
-					cb := m.projState.riskOnConfirm
+				idx := m.projState.riskCursor
+				if idx >= 0 && idx < n {
+					cb := m.projState.riskButtons[idx].Run
 					m.WB.CloseModal()
 					if cb != nil {
 						return true, cb()
@@ -879,23 +1001,25 @@ func (m *Model) registerProjectModals() {
 			if ascii {
 				divCh = "-"
 			}
-			btnRow := func(idx int, label string) string {
+			lines = append(lines, "", fg(accentCol, false).Render(strings.Repeat(divCh, innerW)))
+			for idx, btn := range m.projState.riskButtons {
 				ptr := "  "
 				if m.projState.riskCursor == idx {
 					ptr = "▸ "
 				}
-				txt := ptr + label
+				txt := ptr + btn.Label
 				if m.projState.riskCursor == idx {
-					return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW))
+					bg := th.SelectionBg
+					if btn.Danger {
+						bg = th.Red
+					}
+					lines = append(lines, lipgloss.NewStyle().Background(bg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.Truncate(txt, innerW), innerW)))
+				} else if btn.Danger {
+					lines = append(lines, fg(th.Red, false).Render(workbench.Truncate(txt, innerW)))
+				} else {
+					lines = append(lines, workbench.Truncate(txt, innerW))
 				}
-				return txt
 			}
-			lines = append(lines,
-				"",
-				fg(accentCol, false).Render(strings.Repeat(divCh, innerW)),
-				btnRow(0, m.projState.riskConfirmLabel),
-				btnRow(1, m.projState.riskCancelLabel),
-			)
 			customTh := th
 			customTh.BorderFocus = accentCol
 			customTh.Accent = accentCol
