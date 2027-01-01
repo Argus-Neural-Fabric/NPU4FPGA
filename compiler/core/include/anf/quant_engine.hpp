@@ -72,6 +72,7 @@ struct QuantConfig {
     std::string cache_dir;          // optional persistent incremental cache directory
     bool no_cache = false;          // force full recompute (bypass cache reads)
     bool ooc_parallel = true;       // runtime out-of-context multi-core parallelism (not persisted in profile/cache)
+    int ooc_mem_mb = 0;             // runtime OOC memory cap in MB (0 = default 512 / ANF_OOC_MEM_MB, 64..8192)
     std::vector<LayerQuantOverride> overrides;
 
     JsonValue to_json() const;

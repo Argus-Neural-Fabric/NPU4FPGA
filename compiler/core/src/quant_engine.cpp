@@ -97,7 +97,10 @@ bool is_ooc_enabled(const QuantConfig& cfg) {
     return true;
 }
 
-uint64_t get_ooc_mem_budget_bytes() {
+uint64_t get_ooc_mem_budget_bytes(const QuantConfig& cfg) {
+    if (cfg.ooc_mem_mb >= 64 && cfg.ooc_mem_mb <= 8192) {
+        return static_cast<uint64_t>(cfg.ooc_mem_mb) * 1024ULL * 1024ULL;
+    }
     uint64_t mb = 512ULL;
     const char* env_mb = std::getenv("ANF_OOC_MEM_MB");
     if (env_mb && env_mb[0] != '\0') {
@@ -333,6 +336,26 @@ uint64_t estimate_sample_peak_bytes(const QuantGraph& qg, int in_c, int in_h, in
         }
     }
     return std::max<uint64_t>(peak, 1ULL);
+}
+
+uint64_t estimate_fp32_all_bytes(const QuantGraph& qg, int in_c, int in_h, int in_w) {
+    std::set<std::string> seen;
+    uint64_t total = static_cast<uint64_t>(in_c) * static_cast<uint64_t>(in_h) * static_cast<uint64_t>(in_w) * sizeof(float);
+    seen.insert(qg.input_name);
+    for (const auto& op : qg.ops) {
+        if (op.kind == "Split") {
+            for (const auto& so : op.split_outs) {
+                if (seen.insert(so.name).second) {
+                    total += static_cast<uint64_t>(op.out_h) * static_cast<uint64_t>(op.out_w) * static_cast<uint64_t>(so.count) * sizeof(float);
+                }
+            }
+        } else {
+            if (seen.insert(op.out_name).second) {
+                total += static_cast<uint64_t>(op.out_h) * static_cast<uint64_t>(op.out_w) * static_cast<uint64_t>(op.out_c) * sizeof(float);
+            }
+        }
+    }
+    return std::max<uint64_t>(total, 1ULL);
 }
 
 inline int8_t clamp_i8_val(int64_t v, bool relu = false) {
@@ -2974,11 +2997,18 @@ QuantExecutionResult run_quantization(
     const bool ooc_active = is_ooc_enabled(cfg) && ConvThreadPool::instance().thread_count() >= 2;
     const int n_threads = std::max(1, ConvThreadPool::instance().thread_count());
     const uint64_t sample_peak_bytes = estimate_sample_peak_bytes(qg, in_c, in_h, in_w);
-    const uint64_t ooc_mem_budget = get_ooc_mem_budget_bytes();
+    const uint64_t ooc_mem_budget = get_ooc_mem_budget_bytes(cfg);
     int ooc_sample_workers = 1;
     if (ooc_active && n_samples >= 2) {
         size_t by_mem = static_cast<size_t>(std::max<uint64_t>(1ULL, ooc_mem_budget / sample_peak_bytes));
         ooc_sample_workers = std::min<int>({n_threads, static_cast<int>(n_samples), static_cast<int>(by_mem)});
+    }
+    // Pass C holds both fp_live (FP32, 4 B/elem) and q_live (INT8, 1 B/elem) simultaneously (~1.25x).
+    const uint64_t eval_sample_bytes = (sample_peak_bytes * 5ULL + 3ULL) / 4ULL;
+    int ooc_eval_workers = 1;
+    if (ooc_active && n_samples >= 2) {
+        size_t by_mem = static_cast<size_t>(std::max<uint64_t>(1ULL, ooc_mem_budget / std::max<uint64_t>(1ULL, eval_sample_bytes)));
+        ooc_eval_workers = std::min<int>({ooc_sample_workers, static_cast<int>(by_mem)});
     }
     std::mutex prog_mu;
     auto emit_q_progress_ts = [&](const std::string& stage, int pct, const std::string& key, const std::string& detail = "") {
@@ -4212,7 +4242,7 @@ QuantExecutionResult run_quantization(
         }
     };
 
-    if (ooc_active && ckpt_k == 0 && n_samples >= 2 && ooc_sample_workers >= 2) {
+    if (ooc_active && ckpt_k == 0 && n_samples >= 2 && ooc_eval_workers >= 2) {
         // Sample 0 runs on main thread with full ConvThreadPool row parallelism
         {
             emit_q_progress(on_event, "quantize_eval", 75, "log.stage.quantize",
@@ -4236,9 +4266,9 @@ QuantExecutionResult run_quantization(
         std::set<size_t> active_cut_set;
         for (const auto& kv : active_writers) active_cut_set.insert(kv.first);
 
-        // Process samples 1..n_samples-1 in memory-bounded micro-batch waves
-        for (size_t base = 1; base < n_samples; base += static_cast<size_t>(ooc_sample_workers)) {
-            size_t wave_len = std::min<size_t>(static_cast<size_t>(ooc_sample_workers), n_samples - base);
+        // Process samples 1..n_samples-1 in memory-bounded micro-batch waves (FP32+INT8 aware)
+        for (size_t base = 1; base < n_samples; base += static_cast<size_t>(ooc_eval_workers)) {
+            size_t wave_len = std::min<size_t>(static_cast<size_t>(ooc_eval_workers), n_samples - base);
             std::vector<std::vector<LayerMetricAccum>> wave_acc(wave_len);
             std::vector<CkptSnapMap> wave_snaps(wave_len);
             std::vector<std::vector<NpzEntry>> wave_dumps(wave_len);
@@ -4441,7 +4471,13 @@ QuantExecutionResult run_quantization(
             }
         };
 
-        if (ooc_active) {
+        const uint64_t fp32_all_bytes = estimate_fp32_all_bytes(qg, in_c, in_h, in_w);
+        const bool use_sens_ooc = ooc_active && (fp32_all_bytes * 4ULL < ooc_mem_budget * 3ULL);
+        if (use_sens_ooc) {
+            const uint64_t remain_bytes = (ooc_mem_budget > fp32_all_bytes) ? (ooc_mem_budget - fp32_all_bytes) : 0ULL;
+            const int sens_workers = std::min<int>(
+                n_threads,
+                static_cast<int>(std::max<uint64_t>(1ULL, remain_bytes / std::max<uint64_t>(1ULL, sample_peak_bytes))));
             // OOC Dimension C: cache full sample-0 FP32 activations once, then scan layers in parallel
             // starting directly at target_k and skipping untouched sibling branches.
             std::map<std::string, TensorF32> fp32_all;
@@ -4516,7 +4552,7 @@ QuantExecutionResult run_quantization(
             std::vector<SensResult> sens_res(targets.size());
             std::atomic<size_t> done_cnt{0};
 
-            run_ooc_jobs(targets.size(), n_threads, [&](size_t, size_t ti) {
+            run_ooc_jobs(targets.size(), sens_workers, [&](size_t, size_t ti) {
                 size_t target_k = targets[ti];
                 std::map<std::string, TensorF32> ov_live;
                 auto get_t = [&](const std::string& name) -> const TensorF32& {

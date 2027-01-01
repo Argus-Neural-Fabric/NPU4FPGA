@@ -2985,47 +2985,57 @@ static void test_ooc_bit_exact_parity() {
     cfg_on.cache_dir = cache_on.string();
     cfg_on.ooc_parallel = true;
 
+    QuantConfig cfg_cap = cfg_off;
+    cfg_cap.cache_dir = (tmp_dir / "cache_cap").string();
+    cfg_cap.ooc_parallel = true;
+    cfg_cap.ooc_mem_mb = 64;
+
     auto r_off = run_quantization(model, shapes, cfg_off, onnx_path.string());
     auto r_on = run_quantization(model, shapes, cfg_on, onnx_path.string());
+    auto r_cap = run_quantization(model, shapes, cfg_cap, onnx_path.string());
 
-    ANF_CHECK(r_off.report.sensitivity_scanned);
-    ANF_CHECK(r_on.report.sensitivity_scanned);
-    ANF_CHECK_EQ(r_off.profile.layers.size(), r_on.profile.layers.size());
-    ANF_CHECK_EQ(r_off.report.layers.size(), r_on.report.layers.size());
+    auto check_pair = [&](const QuantExecutionResult& a, const QuantExecutionResult& b) {
+        ANF_CHECK(a.report.sensitivity_scanned);
+        ANF_CHECK(b.report.sensitivity_scanned);
+        ANF_CHECK_EQ(a.profile.layers.size(), b.profile.layers.size());
+        ANF_CHECK_EQ(a.report.layers.size(), b.report.layers.size());
 
-    // Exact 0.0 byte-for-byte profile parity (ooc_parallel is not serialized into profile)
-    {
-        auto p_off = r_off.profile;
-        auto p_on = r_on.profile;
-        p_off.config.cache_dir.clear();
-        p_on.config.cache_dir.clear();
-        ANF_CHECK_EQ(p_off.to_json().dump(2), p_on.to_json().dump(2));
-    }
-
-    for (size_t i = 0; i < r_off.report.layers.size(); ++i) {
-        const auto& la = r_off.profile.layers[i];
-        const auto& lb = r_on.profile.layers[i];
-        ANF_CHECK(la.out_scale == lb.out_scale);
-        ANF_CHECK_EQ(la.shift, lb.shift);
-        ANF_CHECK(la.scales_u8 == lb.scales_u8);
-        ANF_CHECK(la.bias_i32 == lb.bias_i32);
-
-        const auto& ma = r_off.report.layers[i];
-        const auto& mb = r_on.report.layers[i];
-        ANF_CHECK(ma.sqnr_db == mb.sqnr_db);
-        ANF_CHECK(ma.cosine_sim == mb.cosine_sim);
-        ANF_CHECK(ma.mse == mb.mse);
-        ANF_CHECK(ma.mae == mb.mae);
-        ANF_CHECK(ma.max_abs_err == mb.max_abs_err);
-        ANF_CHECK_EQ(ma.has_sensitivity, mb.has_sensitivity);
-        if (ma.has_sensitivity) {
-            ANF_CHECK(ma.sensitivity_sqnr_db == mb.sensitivity_sqnr_db);
-            ANF_CHECK(ma.sensitivity_cosine == mb.sensitivity_cosine);
+        // Exact 0.0 byte-for-byte profile parity (ooc_parallel/ooc_mem_mb are not serialized into profile)
+        {
+            auto p_a = a.profile;
+            auto p_b = b.profile;
+            p_a.config.cache_dir.clear();
+            p_b.config.cache_dir.clear();
+            ANF_CHECK_EQ(p_a.to_json().dump(2), p_b.to_json().dump(2));
         }
-    }
+
+        for (size_t i = 0; i < a.report.layers.size(); ++i) {
+            const auto& la = a.profile.layers[i];
+            const auto& lb = b.profile.layers[i];
+            ANF_CHECK(la.out_scale == lb.out_scale);
+            ANF_CHECK_EQ(la.shift, lb.shift);
+            ANF_CHECK(la.scales_u8 == lb.scales_u8);
+            ANF_CHECK(la.bias_i32 == lb.bias_i32);
+
+            const auto& ma = a.report.layers[i];
+            const auto& mb = b.report.layers[i];
+            ANF_CHECK(ma.sqnr_db == mb.sqnr_db);
+            ANF_CHECK(ma.cosine_sim == mb.cosine_sim);
+            ANF_CHECK(ma.mse == mb.mse);
+            ANF_CHECK(ma.mae == mb.mae);
+            ANF_CHECK(ma.max_abs_err == mb.max_abs_err);
+            ANF_CHECK_EQ(ma.has_sensitivity, mb.has_sensitivity);
+            if (ma.has_sensitivity) {
+                ANF_CHECK(ma.sensitivity_sqnr_db == mb.sensitivity_sqnr_db);
+                ANF_CHECK(ma.sensitivity_cosine == mb.sensitivity_cosine);
+            }
+        }
+    };
+    check_pair(r_off, r_on);
+    check_pair(r_off, r_cap);
 
     std::filesystem::remove_all(tmp_dir);
-    std::cout << "[PASS] test_ooc_bit_exact_parity (layers=" << r_on.report.layers.size() << ", 0.000E+000 exact)\n";
+    std::cout << "[PASS] test_ooc_bit_exact_parity (layers=" << r_on.report.layers.size() << ", cap64=PASS, 0.000E+000 exact)\n";
 }
 
 int main() {

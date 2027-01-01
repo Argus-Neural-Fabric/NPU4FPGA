@@ -401,6 +401,7 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
     qcfg.bias_correction = opts.quant_bias_correction;
     qcfg.cle = opts.quant_cle;
     qcfg.ooc_parallel = opts.ooc_parallel;
+    qcfg.ooc_mem_mb = opts.ooc_mem_mb;
     for (const auto& spec : opts.layer_overrides) {
         qcfg.overrides.push_back(parse_layer_override_spec(spec));
     }
