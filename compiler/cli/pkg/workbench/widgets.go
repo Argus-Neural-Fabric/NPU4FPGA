@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -78,7 +80,7 @@ func TailFit(s string, maxW int) string {
 	return "…" + SliceColumns(s, w-(maxW-1), w)
 }
 
-// WrapDisplay wraps s into lines whose visual display width does not exceed maxWidth (CJK-safe).
+// WrapDisplay wraps s into lines whose visual display width does not exceed maxWidth (CJK- & ANSI-safe).
 func WrapDisplay(s string, maxWidth int) []string {
 	if maxWidth <= 0 {
 		return []string{s}
@@ -91,8 +93,21 @@ func WrapDisplay(s string, maxWidth int) []string {
 		}
 		var cur strings.Builder
 		curW := 0
-		for _, r := range hardLine {
-			rw := lipgloss.Width(string(r))
+		for i := 0; i < len(hardLine); {
+			if hardLine[i] == '\x1b' && i+1 < len(hardLine) && hardLine[i+1] == '[' {
+				j := i + 2
+				for j < len(hardLine) && !((hardLine[j] >= 'A' && hardLine[j] <= 'Z') || (hardLine[j] >= 'a' && hardLine[j] <= 'z')) {
+					j++
+				}
+				if j < len(hardLine) {
+					j++
+				}
+				cur.WriteString(hardLine[i:j])
+				i = j
+				continue
+			}
+			r, sz := utf8.DecodeRuneInString(hardLine[i:])
+			rw := lipgloss.Width(hardLine[i : i+sz])
 			if curW > 0 && curW+rw > maxWidth {
 				result = append(result, cur.String())
 				cur.Reset()
@@ -100,6 +115,7 @@ func WrapDisplay(s string, maxWidth int) []string {
 			}
 			cur.WriteRune(r)
 			curW += rw
+			i += sz
 		}
 		if cur.Len() > 0 {
 			result = append(result, cur.String())
@@ -171,13 +187,13 @@ func StripANSI(s string) string {
 	return out.String()
 }
 
-var globalRenderTick int
+var globalRenderTick atomic.Int64
 
 // SetRenderTick updates the frame tick used by TitledBox auto-marquee.
-func SetRenderTick(t int) { globalRenderTick = t }
+func SetRenderTick(t int) { globalRenderTick.Store(int64(t)) }
 
 // RenderTick returns the current frame tick.
-func RenderTick() int { return globalRenderTick }
+func RenderTick() int { return int(globalRenderTick.Load()) }
 
 func isDividerOnly(s string) bool {
 	has := false
@@ -525,15 +541,24 @@ func BrailleLineChartWindow(values []float64, startIdx, endIdx int, minV, maxV f
 	if startIdx < 0 {
 		startIdx = 0
 	}
+	if startIdx >= len(values) {
+		startIdx = len(values) - 1
+	}
 	if endIdx > len(values) || endIdx <= startIdx {
 		endIdx = len(values)
 	}
 	window := values[startIdx:endIdx]
+	if len(window) == 0 {
+		return lipgloss.NewStyle().Foreground(th.Dim).Render("No data")
+	}
 	hlLocal := -1
 	if highlightIdx >= startIdx && highlightIdx < endIdx {
 		hlLocal = highlightIdx - startIdx
 	}
-	if maxV <= minV {
+	if math.IsNaN(minV) || math.IsInf(minV, 0) {
+		minV = 0
+	}
+	if math.IsNaN(maxV) || math.IsInf(maxV, 0) || maxV <= minV {
 		maxV = minV + 1.0
 	}
 	if ascii {
@@ -568,13 +593,18 @@ func BrailleLineChartWindow(values []float64, startIdx, endIdx int, minV, maxV f
 			colVal[px/2] = v
 		}
 		norm := (v - minV) / (maxV - minV)
-		if norm < 0 {
+		if math.IsNaN(norm) || math.IsInf(norm, 0) || norm < 0 {
 			norm = 0
-		}
-		if norm > 1 {
+		} else if norm > 1 {
 			norm = 1
 		}
 		pyTop := int(math.Round((1.0 - norm) * float64(pxH-1)))
+		if pyTop < 0 {
+			pyTop = 0
+		}
+		if pyTop >= pxH {
+			pyTop = pxH - 1
+		}
 		for py := pyTop; py < pxH; py++ {
 			grid[py][px] = true
 		}
@@ -1052,14 +1082,18 @@ func SliceColumns(s string, start, end int) string {
 }
 
 func decodeRuneAt(s string, i int) (rune, int) {
+	if i >= len(s) {
+		return 0, 1
+	}
 	b := s[i]
 	if b < 0x80 {
 		return rune(b), 1
 	}
-	for _, r := range s[i:] {
-		return r, len(string(r))
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	if sz <= 0 {
+		return utf8.RuneError, 1
 	}
-	return 0, 1
+	return r, sz
 }
 
 // PlaceOverlay composites overlay on top of bg at column x, row y within bgW x bgH.

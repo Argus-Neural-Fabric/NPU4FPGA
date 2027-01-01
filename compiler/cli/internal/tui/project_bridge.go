@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -107,7 +109,7 @@ func (m *Model) buildManifest(projectDir, name string) *project.Manifest {
 		modRef.Path = project.RelOrClean(projectDir, m.Session.ONNXPath)
 		modRef.OriginalName = filepath.Base(m.Session.ONNXPath)
 		modRef.InspectedSHA256 = m.Session.InspectedSHA256
-		if h, err := project.FileSHA256(m.Session.ONNXPath); err == nil {
+		if h, err := m.Session.CachedFileSHA256(m.Session.ONNXPath); err == nil {
 			modRef.SHA256 = h
 		}
 	}
@@ -270,8 +272,8 @@ func (m *Model) promptOverwriteZip(zipPath string, opts project.ExportOptions) {
 				return m.ExecuteExportPackage(tsOpts, true)
 			}},
 			{Label: loc.T("project.btn_overwrite_zip_bak"), Danger: true, Run: func() tea.Cmd {
-				if raw, err := os.ReadFile(zipPath); err == nil {
-					_ = workbench.AtomicWriteFile(zipPath+".bak", raw, 0o644)
+				if err := copyFileStreamAtomic(zipPath, zipPath+".bak"); err != nil {
+					m.WB.Log(loc.T("error.generic", map[string]any{"msg": err.Error()}))
 				}
 				return m.ExecuteExportPackage(opts, true)
 			}},
@@ -308,16 +310,13 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 		}
 	}
 	if mode == overwriteHard {
+		m.WB.CancelActiveTask()
 		if err := project.CleanManagedEntries(dir); err != nil {
 			m.WB.SetError(err.Error())
 			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 			return nil
 		}
-		m.quantize.report = nil
-		m.quantize.prevReport = nil
-		m.quantize.profPath = ""
-		m.quantize.htmlPath = ""
-		m.quantize.overrides = make(map[string]layerOverrideDraft)
+		m.quantize.Reset()
 		m.Session.ProjectManifest = nil
 		m.Session.LatestQuantProfile = ""
 		m.Session.Params["quant_profile"] = ""
@@ -339,6 +338,80 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 	m.WB.SetStatus("status.project_saved")
 	m.WB.Log(m.Session.Loc.TFallback("log.project_saved", "Project saved: {path}", map[string]any{"path": filepath.Join(dir, project.ManifestFileName)}))
 	return nil
+}
+
+func copyFileStreamAtomic(srcPath, dstPath string) error {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := workbench.AtomicReplaceFile(tmpName, dstPath, 0o644); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (m *Model) resetSessionForProjectSwitch() {
+	m.WB.CancelActiveTask()
+	m.Session.ClearONNXPath()
+	m.Session.CompileRes = nil
+	m.Session.Analysis = nil
+	m.Session.VerifyRes = nil
+	m.Session.LatestQuantProfile = ""
+	m.Session.VerifyAfterCompile = false
+	m.Session.ResetParamsFromSchema()
+	m.inspect.status = workbench.StatusIdle
+	m.inspect.scroll = 0
+	m.inspect.activeTaskID = 0
+	m.compile.status = workbench.StatusIdle
+	m.compile.evCh = nil
+	m.compile.activeTaskID = 0
+	m.compile.cursor = 0
+	m.compile.edit = false
+	m.compile.editBuf = ""
+	m.analyze.status = workbench.StatusIdle
+	m.analyze.activeTaskID = 0
+	m.verify.status = workbench.StatusIdle
+	m.verify.activeTaskID = 0
+	m.verify.cursor = 0
+	m.quantize.Reset()
+	m.WB.RefreshLayout()
+}
+
+func (m *Model) autoSaveActiveProjectCmd() tea.Cmd {
+	if m.Session.ProjectDir == "" {
+		return nil
+	}
+	dir := m.Session.ProjectDir
+	man := m.buildManifest(dir, m.Session.ProjectName)
+	m.Session.autoSaveGen++
+	gen := m.Session.autoSaveGen
+	m.Session.ProjectManifest = man
+	m.Session.ProjectDirty = false
+	return func() tea.Msg {
+		err := project.SaveManifest(dir, man, false)
+		return autoSaveDoneMsg{gen: gen, path: filepath.Join(dir, project.ManifestFileName), err: err}
+	}
 }
 
 func (m *Model) autoSaveActiveProject() {
@@ -431,7 +504,13 @@ func (m *Model) OpenProjectPath(path string) tea.Cmd {
 				}
 			}
 			if err := project.ExtractPackage(cleaned, destDir); err != nil {
-				m.WB.SetError(err.Error())
+				if errors.Is(err, project.ErrDestNotEmptyNonProject) {
+					m.WB.SetError(m.Session.Loc.TFallback("project.err_dest_nonproject",
+						"Cannot extract: directory exists and is not an ANF project ({path})",
+						map[string]any{"path": destDir}))
+				} else {
+					m.WB.SetError(err.Error())
+				}
 				m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 				return nil
 			}
@@ -505,6 +584,7 @@ func (m *Model) openProjectDir(dirOrFile string) tea.Cmd {
 }
 
 func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval project.CompatEval) tea.Cmd {
+	m.resetSessionForProjectSwitch()
 	m.Session.ProjectDir = projDir
 	m.Session.ProjectName = man.Name
 	m.Session.ProjectManifest = man
@@ -524,15 +604,19 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 			}
 		}
 	}
+	var bgInspect tea.Cmd
 	if man.Model.Path != "" {
 		resolvedONNX := project.ResolvePath(projDir, man.Model.Path)
 		if _, err := os.Stat(resolvedONNX); err == nil {
 			m.Session.SetONNXPath(resolvedONNX)
 			m.inspect.status = workbench.StatusIdle
 			if man.Model.InspectedSHA256 != "" {
-				if curH, herr := project.FileSHA256(resolvedONNX); herr == nil && strings.EqualFold(curH, man.Model.InspectedSHA256) {
+				if curH, herr := m.Session.CachedFileSHA256(resolvedONNX); herr == nil && strings.EqualFold(curH, man.Model.InspectedSHA256) {
 					m.Session.InspectedSHA256 = man.Model.InspectedSHA256
 					m.inspect.status = workbench.StatusPass
+					if m.Session.Client != nil && m.Session.ModelInfo == nil {
+						bgInspect = m.inspect.StartInspect()
+					}
 				}
 			}
 		} else {
@@ -578,7 +662,7 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 	} else {
 		m.WB.Navigate("home")
 	}
-	return nil
+	return bgInspect
 }
 
 func existingOrParentDir(p string) string {

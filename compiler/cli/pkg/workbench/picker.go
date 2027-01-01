@@ -416,9 +416,7 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 			}
 			p.ErrMsg = p.tr("picker.err_not_found", "Path does not exist")
 			return false, "", false
-		case "delete":
-		return true, "", false
-	case "backspace":
+		case "backspace":
 			r := []rune(p.Input)
 			if len(r) > 0 {
 				p.Input = string(r[:len(r)-1])
@@ -528,16 +526,17 @@ func (p *PathPicker) completeInput() {
 		}
 		return
 	}
-	lcp := matches[0]
+	lcp := []rune(matches[0])
 	for _, m := range matches[1:] {
+		mr := []rune(m)
 		i := 0
-		for i < len(lcp) && i < len(m) && strings.EqualFold(lcp[i:i+1], m[i:i+1]) {
+		for i < len(lcp) && i < len(mr) && strings.EqualFold(string(lcp[i]), string(mr[i])) {
 			i++
 		}
 		lcp = lcp[:i]
 	}
-	if len(lcp) > len(p.Input) {
-		p.Input = lcp
+	if len(lcp) > len([]rune(p.Input)) {
+		p.Input = string(lcp)
 	}
 }
 

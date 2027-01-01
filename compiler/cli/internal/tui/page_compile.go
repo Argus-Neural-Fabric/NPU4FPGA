@@ -27,6 +27,7 @@ type CompilePlugin struct {
 	tree          *workbench.SplitNode
 	vis           map[string]bool
 	status        workbench.StepStatus
+	activeTaskID  uint64
 	evCh          <-chan coreclient.CoreEvent
 	profilePolicy compileProfilePolicy
 
@@ -34,6 +35,14 @@ type CompilePlugin struct {
 	edit    bool
 	editBuf string
 	scroll  int
+}
+
+func (p *CompilePlugin) OnLeave() {
+	if p.edit {
+		p.commitParamEdit()
+		p.edit = false
+		p.editBuf = ""
+	}
 }
 
 func newCompilePlugin(s *CompilerSession) *CompilePlugin {
@@ -150,22 +159,26 @@ func (p *CompilePlugin) Actions() []workbench.ActionSpec {
 func (p *CompilePlugin) pickONNX() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_onnx"), p.s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
 		if sel == "" {
+			p.host.CancelActiveTask()
 			p.s.ClearONNXPath()
 		} else {
 			p.s.SetONNXPath(sel)
 		}
+		p.s.MarkProjectDirty(p.host)
 		return nil
 	})
 }
 func (p *CompilePlugin) pickProfile() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_profile"), asStr(p.s.Params["quant_profile"]), workbench.PickerFile, []string{".json"}, func(sel string) tea.Cmd {
 		p.s.Params["quant_profile"] = coreclient.SanitizeInputPath(sel)
+		p.s.MarkProjectDirty(p.host)
 		return nil
 	})
 }
 func (p *CompilePlugin) pickCalib() {
 	p.host.OpenPicker(p.host.Loc().T("picker.open_calib"), asStr(p.s.Params["sample"]), workbench.PickerAny, []string{".npy", ".npz", ".txt", ".json"}, func(sel string) tea.Cmd {
 		p.s.Params["sample"] = coreclient.SanitizeInputPath(sel)
+		p.s.MarkProjectDirty(p.host)
 		return nil
 	})
 }
@@ -176,6 +189,7 @@ func (p *CompilePlugin) pickOut() {
 		} else {
 			p.s.SetOutDir(sel)
 		}
+		p.s.MarkProjectDirty(p.host)
 		return nil
 	})
 }
@@ -201,12 +215,13 @@ func (p *CompilePlugin) StartCompile() tea.Cmd {
 	if t := p.s.CurrentTarget(); t != nil {
 		targetID = t.ID
 	}
-	ctx := p.host.BeginTask("compile", "status.compiling")
+	ctx, tid := p.host.BeginTask("compile", "status.compiling")
+	p.activeTaskID = tid
 	p.status = workbench.StatusRunning
 	ch := make(chan coreclient.CoreEvent, 32)
 	p.evCh = ch
 
-	c := p.s.Client
+	clientCopy := *p.s.Client
 	targetOut := p.s.OutDir
 	req := coreclient.CompileRequest{
 		Target:       targetID,
@@ -218,32 +233,32 @@ func (p *CompilePlugin) StartCompile() tea.Cmd {
 		defer close(ch)
 		stageDir, stageCleanup, serr := workbench.MakeStageDir(targetOut)
 		if serr != nil {
-			return compileDoneMsg{err: serr}
+			return compileDoneMsg{taskID: tid, err: serr}
 		}
 		defer stageCleanup()
 
 		req.OutDir = stageDir
-		res, err := c.CompileStream(ctx, req, func(ev coreclient.CoreEvent) {
+		res, err := clientCopy.CompileStream(ctx, req, func(ev coreclient.CoreEvent) {
 			select {
 			case ch <- ev:
 			default:
 			}
 		})
 		if err != nil {
-			return compileDoneMsg{err: err}
+			return compileDoneMsg{taskID: tid, err: err}
 		}
 		if swapErr := workbench.AtomicSwapDir(stageDir, targetOut); swapErr != nil {
-			return compileDoneMsg{err: swapErr}
+			return compileDoneMsg{taskID: tid, err: swapErr}
 		}
-		return compileDoneMsg{res: res}
+		return compileDoneMsg{taskID: tid, res: res}
 	}
-	return tea.Batch(runCmd, waitNextEvent(ch))
+	return tea.Batch(runCmd, waitNextEvent(ch, tid))
 }
 
 func (p *CompilePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	switch m := msg.(type) {
 	case compileEventMsg:
-		if p.evCh == nil {
+		if p.evCh == nil || (m.taskID != 0 && m.taskID != p.activeTaskID) {
 			return nil
 		}
 		ev := m.ev
@@ -260,9 +275,12 @@ func (p *CompilePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 				p.s.CompatIssues = ev.Issues
 			}
 		}
-		return waitNextEvent(p.evCh)
+		return waitNextEvent(p.evCh, p.activeTaskID)
 
 	case compileDoneMsg:
+		if m.taskID != 0 && m.taskID != p.activeTaskID {
+			return nil
+		}
 		p.evCh = nil
 		if m.err != nil {
 			p.status = workbench.StatusFail
@@ -273,7 +291,7 @@ func (p *CompilePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 				p.host.SetError(m.err.Error())
 			}
 			p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
-			p.host.FinishTask("compile", m.err, false)
+			p.host.FinishTask("compile", m.taskID, m.err, false)
 			return nil
 		}
 		p.host.UpdateProgress(100)
@@ -297,7 +315,7 @@ func (p *CompilePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		}
 		p.status = workbench.StatusPass
 		p.host.SetStatus("status.done")
-		p.host.FinishTask("compile", nil, false)
+		p.host.FinishTask("compile", m.taskID, nil, false)
 	}
 	return nil
 }
@@ -343,10 +361,12 @@ func (p *CompilePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 		return true, nil
 	case "v":
 		p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile
+		p.s.MarkProjectDirty(p.host)
 		return true, nil
 	case "x":
 		p.s.ResetParamsFromSchema()
 		p.cursor = 0
+		p.s.MarkProjectDirty(p.host)
 		return true, nil
 	case "r":
 		return true, p.StartCompile()
@@ -363,6 +383,7 @@ func (p *CompilePlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 	case "delete", "backspace":
 		if p.cursor >= 0 && p.cursor < len(params) && params[p.cursor].Type == "path" {
 			p.s.Params[params[p.cursor].ID] = ""
+			p.s.MarkProjectDirty(p.host)
 		}
 		return true, nil
 	case "enter", " ":
@@ -383,6 +404,7 @@ func (p *CompilePlugin) activateParam(params []coreclient.ParamSchema) {
 	case "bool":
 		cur, _ := p.s.Params[pr.ID].(bool)
 		p.s.Params[pr.ID] = !cur
+		p.s.MarkProjectDirty(p.host)
 	case "enum":
 		cur, _ := p.s.Params[pr.ID].(string)
 		choices := make([]string, len(pr.Choices))
@@ -391,6 +413,7 @@ func (p *CompilePlugin) activateParam(params []coreclient.ParamSchema) {
 		}
 		if len(choices) > 0 {
 			p.s.Params[pr.ID] = cycleString(cur, choices)
+			p.s.MarkProjectDirty(p.host)
 		}
 	case "number", "path":
 		p.edit = true
@@ -431,9 +454,11 @@ func (p *CompilePlugin) commitParamEdit() {
 				f = *pr.Max
 			}
 			p.s.Params[pr.ID] = f
+			p.s.MarkProjectDirty(p.host)
 		}
 	} else {
 		p.s.Params[pr.ID] = cleaned
+		p.s.MarkProjectDirty(p.host)
 	}
 }
 
@@ -449,12 +474,14 @@ func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	if ev.PaneID == "compile_bindings" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 		if ev.LocalY == 0 {
 			loc := p.host.Loc()
+			th := p.host.Theme()
 			rx := ev.W - 3 - ev.LocalX
-			wReset := lipgloss.Width(loc.T("action.reset")) + 3
-			wRun := lipgloss.Width(loc.T("action.run")) + 3
+			wReset := lipgloss.Width(workbench.Mnemonic(loc.T("action.reset"), 'x', th, false))
+			wRun := lipgloss.Width(workbench.Mnemonic(loc.T("action.run"), 'r', th, false))
 			if rx >= 0 && rx < wReset+1 {
 				p.s.ResetParamsFromSchema()
 				p.cursor = 0
+				p.s.MarkProjectDirty(p.host)
 			} else if rx >= wReset+1 && rx < wReset+1+wRun+2 {
 				return p.StartCompile()
 			}
@@ -464,19 +491,23 @@ func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		switch ev.LocalY - 1 {
 		case 1:
 			if clearHit && p.s.ONNXPath != "" {
+				p.host.CancelActiveTask()
 				p.s.ClearONNXPath()
+				p.s.MarkProjectDirty(p.host)
 			} else {
 				p.pickONNX()
 			}
 		case 2:
 			if clearHit && asStr(p.s.Params["quant_profile"]) != "" {
 				p.s.Params["quant_profile"] = ""
+				p.s.MarkProjectDirty(p.host)
 			} else {
 				p.pickProfile()
 			}
 		case 3:
 			if clearHit && asStr(p.s.Params["sample"]) != "" {
 				p.s.Params["sample"] = ""
+				p.s.MarkProjectDirty(p.host)
 			} else {
 				p.pickCalib()
 			}
@@ -484,6 +515,7 @@ func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			p.pickOut()
 		case 6:
 			p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile
+			p.s.MarkProjectDirty(p.host)
 		}
 		return nil
 	}

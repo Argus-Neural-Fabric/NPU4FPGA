@@ -280,6 +280,9 @@ func (n *SplitNode) nodeBounds(targetID string, b Rect, visible map[string]bool)
 		return n.B.nodeBounds(targetID, b, visible)
 	}
 	if n.Axis == SplitHorizontal {
+		if b.W < 18 {
+			return n.A.nodeBounds(targetID, b, visible)
+		}
 		ratio := clampRatio(n.Ratio)
 		wA := int(math.Round(float64(b.W-1) * ratio))
 		if n.FixedA > 0 {
@@ -290,6 +293,9 @@ func (n *SplitNode) nodeBounds(targetID string, b Rect, visible map[string]bool)
 			return r
 		}
 		return n.B.nodeBounds(targetID, Rect{b.X + wA + 1, b.Y, b.W - wA - 1, b.H}, visible)
+	}
+	if b.H < 7 {
+		return n.A.nodeBounds(targetID, b, visible)
 	}
 	if n.FixedA > 0 {
 		hA := max(3, min(b.H-3, n.FixedA))
@@ -365,6 +371,9 @@ func (n *SplitNode) LeafOrder(visible map[string]bool) []string {
 
 // Compose renders every visible leaf into an exact (bounds.W x bounds.H) frame without reflow.
 func (n *SplitNode) Compose(bounds Rect, visible map[string]bool, activeDiv string, renderLeaf func(paneID string, r Rect) string, th Theme, ascii bool) string {
+	if bounds.W <= 0 || bounds.H <= 0 {
+		return ""
+	}
 	panes, divs := n.Compute(bounds, visible)
 	rows := make([]string, bounds.H)
 	blank := strings.Repeat(" ", max(0, bounds.W))

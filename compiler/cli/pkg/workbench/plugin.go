@@ -76,9 +76,10 @@ type WorkbenchHost interface {
 	SetStatus(i18nKey string)
 	Navigate(pageID string)
 	OpenPicker(title, initialPath string, mode PickerMode, exts []string, onPick func(string) tea.Cmd)
-	BeginTask(pageID, stageKey string) context.Context
+	BeginTask(pageID, stageKey string) (context.Context, uint64)
 	UpdateProgress(pct int)
-	FinishTask(pageID string, err error, warn bool)
+	FinishTask(pageID string, taskID uint64, err error, warn bool)
+	CancelActiveTask()
 	RefreshLayout()
 	OpenCustomModal(id string)
 	CloseModal()

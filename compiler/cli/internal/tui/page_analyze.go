@@ -13,12 +13,13 @@ import (
 
 // AnalyzePlugin displays performance, URAM/LUT gauges, DDR traffic, and sortable opcode counts.
 type AnalyzePlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	tree   *workbench.SplitNode
-	vis    map[string]bool
-	status workbench.StepStatus
-	sortBy int
+	s            *CompilerSession
+	host         workbench.WorkbenchHost
+	tree         *workbench.SplitNode
+	vis          map[string]bool
+	status       workbench.StepStatus
+	activeTaskID uint64
+	sortBy       int
 }
 
 func newAnalyzePlugin(s *CompilerSession) *AnalyzePlugin {
@@ -87,17 +88,18 @@ func (p *AnalyzePlugin) StartAnalyze() tea.Cmd {
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
-	ctx := p.host.BeginTask("analyze", "status.analyzing")
+	ctx, tid := p.host.BeginTask("analyze", "status.analyzing")
+	p.activeTaskID = tid
 	p.status = workbench.StatusRunning
-	c := p.s.Client
+	clientCopy := *p.s.Client
 	bundle := p.s.OutDir
 	freq := asNum(p.s.Params["freq_mhz"])
 	if freq <= 0 {
 		freq = 250.0
 	}
 	return func() tea.Msg {
-		res, err := c.AnalyzeBundle(ctx, bundle, freq)
-		return analyzeDoneMsg{bundleDir: bundle, res: res, err: err}
+		res, err := clientCopy.AnalyzeBundle(ctx, bundle, freq)
+		return analyzeDoneMsg{taskID: tid, bundleDir: bundle, res: res, err: err}
 	}
 }
 
@@ -106,18 +108,21 @@ func (p *AnalyzePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if m.taskID != 0 && m.taskID != p.activeTaskID {
+		return nil
+	}
 	if m.err != nil {
 		p.status = workbench.StatusFail
 		p.host.SetError(m.err.Error())
 		p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
-		p.host.FinishTask("analyze", m.err, false)
+		p.host.FinishTask("analyze", m.taskID, m.err, false)
 		return nil
 	}
 	p.s.Analysis = m.res
 	p.status = workbench.StatusPass
 	p.host.SetStatus("status.done")
 	p.host.Log("Analysis loaded: " + m.bundleDir)
-	p.host.FinishTask("analyze", nil, false)
+	p.host.FinishTask("analyze", m.taskID, nil, false)
 	return nil
 }
 

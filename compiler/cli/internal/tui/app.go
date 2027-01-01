@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -291,6 +292,13 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		if s.ONNXPath == "" {
 			return false
 		}
+		if s.InspectedSHA256 != "" {
+			if curH, herr := s.CachedFileSHA256(s.ONNXPath); herr != nil || !strings.EqualFold(curH, s.InspectedSHA256) {
+				s.InspectedSHA256 = ""
+				s.ModelInfo = nil
+				m.inspect.status = workbench.StatusIdle
+			}
+		}
 		if s.InspectedSHA256 == "" && m.inspect.status == workbench.StatusPass {
 			m.inspect.status = workbench.StatusIdle
 		}
@@ -318,7 +326,8 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 
 	m.WB.Bus().Subscribe("project.dirty", func(_ any) {
 		if m.Session.ProjectDir != "" && m.Session.AutoSaveProject {
-			m.autoSaveActiveProject()
+			// Flag pending async save; dispatched off the main render path in Update().
+			m.Session.ProjectDirty = true
 		}
 	})
 
@@ -370,7 +379,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.ReloadPersistentConfig()
 	}
+	if sv, ok := msg.(autoSaveDoneMsg); ok {
+		if sv.gen == m.Session.autoSaveGen {
+			if sv.err != nil {
+				m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": sv.err.Error()}))
+			} else {
+				m.WB.Log(m.Session.Loc.TFallback("log.project_autosaved", "Auto-saved project: {path}", map[string]any{
+					"path": sv.path,
+				}))
+			}
+		}
+		return m, nil
+	}
 	_, cmd := m.WB.Update(msg)
+	if m.Session.ProjectDir != "" && m.Session.AutoSaveProject && m.Session.ProjectDirty {
+		if saveCmd := m.autoSaveActiveProjectCmd(); saveCmd != nil {
+			return m, tea.Batch(cmd, saveCmd)
+		}
+	}
 	return m, cmd
 }
 

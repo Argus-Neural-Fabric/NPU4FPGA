@@ -8,18 +8,18 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
 // InspectPlugin inspects ONNX graph metadata, operator distribution, and compatibility preflight.
 type InspectPlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	tree   *workbench.SplitNode
-	vis    map[string]bool
-	status workbench.StepStatus
-	scroll int
+	s            *CompilerSession
+	host         workbench.WorkbenchHost
+	tree         *workbench.SplitNode
+	vis          map[string]bool
+	status       workbench.StepStatus
+	activeTaskID uint64
+	scroll       int
 }
 
 func newInspectPlugin(s *CompilerSession) *InspectPlugin {
@@ -64,10 +64,14 @@ func (p *InspectPlugin) openONNXPicker() {
 	loc := p.host.Loc()
 	p.host.OpenPicker(loc.T("picker.open_onnx"), p.s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
 		if sel == "" {
+			p.host.CancelActiveTask()
 			p.s.ClearONNXPath()
+			p.status = workbench.StatusIdle
+			p.s.MarkProjectDirty(p.host)
 			return nil
 		}
 		p.s.SetONNXPath(sel)
+		p.s.MarkProjectDirty(p.host)
 		p.host.Navigate("inspect")
 		return p.StartInspect()
 	})
@@ -83,13 +87,14 @@ func (p *InspectPlugin) StartInspect() tea.Cmd {
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
-	ctx := p.host.BeginTask("inspect", "status.inspecting")
+	ctx, tid := p.host.BeginTask("inspect", "status.inspecting")
+	p.activeTaskID = tid
 	p.status = workbench.StatusRunning
-	c := p.s.Client
+	clientCopy := *p.s.Client
 	path := p.s.ONNXPath
 	return func() tea.Msg {
-		info, err := c.InspectModel(ctx, path)
-		return inspectDoneMsg{path: path, info: info, err: err}
+		info, err := clientCopy.InspectModel(ctx, path)
+		return inspectDoneMsg{taskID: tid, path: path, info: info, err: err}
 	}
 }
 
@@ -98,7 +103,12 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if m.taskID != 0 && m.taskID != p.activeTaskID {
+		return nil
+	}
+	// Never skip FinishTask on stale path mismatch — finish the active task cleanly without applying stale data.
 	if m.path != "" && m.path != p.s.ONNXPath {
+		p.host.FinishTask("inspect", m.taskID, nil, false)
 		return nil
 	}
 	p.s.ModelInfo, p.s.CompatIssues = nil, nil
@@ -109,7 +119,7 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.s.PendingAfterInspect = nil
 		p.host.SetError(m.err.Error())
 		p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
-		p.host.FinishTask("inspect", m.err, false)
+		p.host.FinishTask("inspect", m.taskID, m.err, false)
 		p.host.Navigate("inspect")
 		return nil
 	}
@@ -131,19 +141,19 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 				p.host.Log("  " + strings.TrimSpace(l2))
 			}
 		}
-		p.host.FinishTask("inspect", nil, true)
+		p.host.FinishTask("inspect", m.taskID, nil, true)
 		p.host.Navigate("inspect")
 		return nil
 	}
 	p.status = workbench.StatusPass
-	if h, herr := project.FileSHA256(p.s.ONNXPath); herr == nil && h != p.s.InspectedSHA256 {
+	if h, herr := p.s.CachedFileSHA256(p.s.ONNXPath); herr == nil && h != p.s.InspectedSHA256 {
 		p.s.InspectedSHA256 = h
 		p.s.MarkProjectDirty(p.host)
 	}
 	p.host.SetStatus("status.ready")
 	p.host.SetError("")
 	p.host.Log(fmt.Sprintf("%s: %s (%v)", p.host.Loc().T("label.model_info"), p.s.ONNXPath, m.info["node_count"]))
-	p.host.FinishTask("inspect", nil, false)
+	p.host.FinishTask("inspect", m.taskID, nil, false)
 	if next := p.s.PendingAfterInspect; next != nil {
 		p.s.PendingAfterInspect = nil
 		return next()

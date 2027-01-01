@@ -52,11 +52,12 @@ func (r *Registry) All() []ActionSpec {
 }
 
 // EditActions returns actions visible in the Edit(E) menu for the active page.
+// Pane-scoped actions are included only when they belong to pageID's own declared actions.
 func (r *Registry) EditActions(pageID string) []ActionSpec {
 	pageScope := "page:" + pageID
 	var out []ActionSpec
 	for _, a := range r.actions {
-		if a.InEditMenu && (a.Scope == pageScope || strings.HasPrefix(a.Scope, "pane:")) {
+		if a.InEditMenu && (a.Scope == pageScope || (strings.HasPrefix(a.Scope, "pane:") && strings.HasPrefix(a.ID, pageID[:min(len(pageID), 5)]))) {
 			out = append(out, a)
 		}
 	}
@@ -184,8 +185,8 @@ func (cp *CommandPalette) geometry(viewW, viewH int) (mx, my, mw, mh, listH int)
 	if listH < 3 {
 		listH = 3
 	}
-	mx = (viewW - mw) / 2
-	my = (viewH - mh) / 2
+	mx = max(0, (viewW-mw)/2)
+	my = max(0, (viewH-mh)/2)
 	return
 }
 

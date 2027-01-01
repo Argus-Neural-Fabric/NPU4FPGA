@@ -2,11 +2,13 @@ package workbench
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -355,14 +357,14 @@ func TestTailFitPickerClearAndTaskElapsedLog(t *testing.T) {
 	loc := fakeLoc{"log.task_elapsed_ok": "{task} completed (elapsed {elapsed})", "log.task_elapsed_fail": "{task} failed (elapsed {elapsed})"}
 	wb := New(Config{AppName: "Test", Loc: loc})
 	wb.RegisterPage(&dummyPage{id: "quantize", name: "Quantize", tree: Leaf("q")})
-	wb.BeginTask("quantize", "status.quantizing")
+	_, id1 := wb.BeginTask("quantize", "status.quantizing")
 	time.Sleep(15 * time.Millisecond)
-	wb.FinishTask("quantize", nil, false)
+	wb.FinishTask("quantize", id1, nil, false)
 	if len(wb.logs) == 0 || !strings.Contains(wb.logs[len(wb.logs)-1], "Quantize completed (elapsed ") || !strings.Contains(wb.logs[len(wb.logs)-1], "ms)") {
 		t.Fatalf("expected elapsed ms log on success, got %v", wb.logs)
 	}
-	wb.BeginTask("quantize", "status.quantizing")
-	wb.FinishTask("quantize", os.ErrNotExist, false)
+	_, id2 := wb.BeginTask("quantize", "status.quantizing")
+	wb.FinishTask("quantize", id2, os.ErrNotExist, false)
 	if !strings.Contains(wb.logs[len(wb.logs)-1], "Quantize failed (elapsed ") {
 		t.Fatalf("expected elapsed log on failure, got %v", wb.logs)
 	}
@@ -512,5 +514,72 @@ func TestInlineEditValueHintFallbacks(t *testing.T) {
 	box := StripANSI(TitledBox("Threads", "", "Custom: 12▏  (Enter 确认)", 24, 3, false, ThemeByID("slate_cyan"), false))
 	if !strings.Contains(box, "Custom:") {
 		t.Fatalf("expected ▏ cursor line to stay un-scrolled, got %q", box)
+	}
+}
+
+func TestWorkbenchTaskGenerationAndZoomedPane(t *testing.T) {
+	loc := fakeLoc{}
+	wb := New(Config{AppName: "Test", Loc: loc})
+	pg := &dummyPage{id: "quantize", name: "Quantize", tree: HSplit("s", 0.5, Leaf("a"), Leaf("b")), vis: map[string]bool{"a": true, "b": true}}
+	wb.RegisterPage(pg)
+
+	// Overlapping task: stale FinishTask(idA) MUST NOT cancel task B or clear busy
+	ctxA, idA := wb.BeginTask("quantize", "status.a")
+	ctxB, idB := wb.BeginTask("quantize", "status.b")
+	if ctxA.Err() == nil {
+		t.Fatal("expected task A cancelled when task B started")
+	}
+	wb.FinishTask("quantize", idA, os.ErrNotExist, false)
+	if ctxB.Err() != nil || !wb.busy {
+		t.Fatalf("stale FinishTask(idA) killed task B! ctxB.Err=%v busy=%v", ctxB.Err(), wb.busy)
+	}
+	wb.FinishTask("quantize", idB, nil, false)
+	if wb.busy {
+		t.Fatal("expected busy=false after active task B finished")
+	}
+
+	// Zoomed pane cleared when hidden on RefreshLayout / View
+	wb.focusedPane = "b"
+	wb.zoomedPane = "b"
+	pg.vis["b"] = false
+	wb.RefreshLayout()
+	if wb.zoomedPane != "" {
+		t.Fatalf("expected zoomedPane cleared when hidden, got %q", wb.zoomedPane)
+	}
+
+	// Tiny terminal (16x8) View() must not panic
+	wb.width = 16
+	wb.height = 8
+	wb.consoleMode = ConsoleExpanded
+	_ = wb.View()
+}
+
+func TestBrailleChartAndPathPickerUTF8(t *testing.T) {
+	th := ThemeByID("slate_cyan")
+	// OOB startIdx and NaN/Inf values must not panic
+	_ = BrailleLineChartWindow([]float64{1, math.NaN(), math.Inf(1), 5}, 0, 10, 20, 4, 2, 10, 20, th, false)
+	_ = BrailleLineChartWindow([]float64{1, 2}, 0, 10, 20, 4, 0, 0, 0, th, false)
+	_ = BrailleLineChartWindow([]float64{1, 2}, 0, 10, 20, 4, 0, 5, 10, th, true)
+
+	// CJK PathPicker Tab completion must preserve valid UTF-8
+	tmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmp, "模型甲.onnx"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(tmp, "模型乙.onnx"), []byte("x"), 0o644)
+	var pk PathPicker
+	pk.Open("pick", tmp, PickerFile, []string{".onnx"}, nil)
+	pk.EditingInput = true
+	pk.Input = filepath.Join(tmp, "模")
+	pk.HandleKey(tea.KeyMsg{Type: tea.KeyTab})
+	if !utf8.ValidString(pk.Input) {
+		t.Fatalf("CJK Tab completion produced invalid UTF-8: %q", pk.Input)
+	}
+	if !strings.HasSuffix(pk.Input, "模型") {
+		t.Fatalf("expected common rune prefix '模型', got %q", pk.Input)
+	}
+
+	// Delete while EditingInput MUST NOT clear & close picker
+	conf, _, canc := pk.HandleKey(tea.KeyMsg{Type: tea.KeyDelete})
+	if conf || canc {
+		t.Fatalf("Delete during EditingInput must not close/clear picker: conf=%v canc=%v", conf, canc)
 	}
 }

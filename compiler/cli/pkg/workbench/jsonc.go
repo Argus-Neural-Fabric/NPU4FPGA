@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,9 +10,10 @@ import (
 	"strings"
 )
 
-// StripJSONC strips // line comments, /* */ block comments, and trailing commas
+// StripJSONC strips an optional UTF-8 BOM, // line comments, /* */ block comments, and trailing commas
 // before '}' or ']' while preserving string literals and newline counts.
 func StripJSONC(src []byte) []byte {
+	src = bytes.TrimPrefix(src, []byte{0xEF, 0xBB, 0xBF})
 	n := len(src)
 	out := make([]byte, 0, n)
 

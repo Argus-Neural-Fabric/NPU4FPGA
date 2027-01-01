@@ -9,7 +9,7 @@ import (
 )
 
 func TestStripJSONC(t *testing.T) {
-	input := []byte(`{
+	input := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{
   // line comment
   "url": "https://example.com/a//b/*c*/",
   "quote": "hello \"//world\",",
@@ -17,7 +17,7 @@ func TestStripJSONC(t *testing.T) {
      comment */
   "arr": [1, 2, 3,],
   "flag": true,
-}`)
+}`)...)
 	stripped := StripJSONC(input)
 
 	// Newline count must match original so JSON error line numbers stay aligned.

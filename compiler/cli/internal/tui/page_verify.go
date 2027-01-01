@@ -12,12 +12,13 @@ import (
 
 // VerifyPlugin executes built-in VM verification and displays per-output mismatch checks.
 type VerifyPlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	tree   *workbench.SplitNode
-	vis    map[string]bool
-	status workbench.StepStatus
-	cursor int
+	s            *CompilerSession
+	host         workbench.WorkbenchHost
+	tree         *workbench.SplitNode
+	vis          map[string]bool
+	status       workbench.StepStatus
+	activeTaskID uint64
+	cursor       int
 }
 
 func newVerifyPlugin(s *CompilerSession) *VerifyPlugin {
@@ -85,19 +86,23 @@ func (p *VerifyPlugin) StartVerify() tea.Cmd {
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
-	ctx := p.host.BeginTask("verify", "status.verifying")
+	ctx, tid := p.host.BeginTask("verify", "status.verifying")
+	p.activeTaskID = tid
 	p.status = workbench.StatusRunning
-	c := p.s.Client
+	clientCopy := *p.s.Client
 	bundle := p.s.OutDir
 	return func() tea.Msg {
-		res, err := c.VerifyBundle(ctx, bundle)
-		return verifyDoneMsg{bundleDir: bundle, res: res, err: err}
+		res, err := clientCopy.VerifyBundle(ctx, bundle)
+		return verifyDoneMsg{taskID: tid, bundleDir: bundle, res: res, err: err}
 	}
 }
 
 func (p *VerifyPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	m, ok := msg.(verifyDoneMsg)
 	if !ok {
+		return nil
+	}
+	if m.taskID != 0 && m.taskID != p.activeTaskID {
 		return nil
 	}
 	if m.res != nil {
@@ -107,18 +112,18 @@ func (p *VerifyPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.status = workbench.StatusFail
 		p.host.SetError(m.err.Error())
 		p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
-		p.host.FinishTask("verify", m.err, false)
+		p.host.FinishTask("verify", m.taskID, m.err, false)
 		return nil
 	}
 	passed, _ := m.res["passed"].(bool)
 	if passed {
 		p.status = workbench.StatusPass
 		p.host.SetStatus("status.verify_pass")
-		p.host.FinishTask("verify", nil, false)
+		p.host.FinishTask("verify", m.taskID, nil, false)
 	} else {
 		p.status = workbench.StatusFail
 		p.host.SetStatus("status.verify_fail")
-		p.host.FinishTask("verify", nil, true)
+		p.host.FinishTask("verify", m.taskID, nil, true)
 	}
 	return nil
 }
@@ -136,7 +141,9 @@ func (p *VerifyPlugin) HandleKey(msg tea.KeyMsg, _ string) (bool, tea.Cmd) {
 		}
 		return true, nil
 	case "down", "j":
-		p.cursor++
+		if rawOuts, ok := p.s.VerifyRes["outputs"].([]any); ok && len(rawOuts) > 0 && p.cursor+1 < len(rawOuts) {
+			p.cursor++
+		}
 		return true, nil
 	}
 	return false, nil

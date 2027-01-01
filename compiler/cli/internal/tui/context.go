@@ -2,10 +2,12 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -19,30 +21,52 @@ import (
 
 // Async backend messages routed via workbench to plugins.
 type inspectDoneMsg struct {
-	path string
-	info map[string]any
-	err  error
+	taskID uint64
+	path   string
+	info   map[string]any
+	err    error
 }
 
 type compileEventMsg struct {
-	ev coreclient.CoreEvent
+	taskID uint64
+	ev     coreclient.CoreEvent
+}
+
+type quantEventMsg struct {
+	taskID uint64
+	ev     coreclient.CoreEvent
 }
 
 type compileDoneMsg struct {
-	res *coreclient.CoreEvent
-	err error
+	taskID uint64
+	res    *coreclient.CoreEvent
+	err    error
 }
 
 type analyzeDoneMsg struct {
+	taskID    uint64
 	bundleDir string
 	res       map[string]any
 	err       error
 }
 
 type verifyDoneMsg struct {
+	taskID    uint64
 	bundleDir string
 	res       map[string]any
 	err       error
+}
+
+type autoSaveDoneMsg struct {
+	gen  uint64
+	path string
+	err  error
+}
+
+type shaCacheEntry struct {
+	size    int64
+	modTime time.Time
+	sum     string
 }
 
 // CompilerSession holds shared domain state across all compiler workbench plugins.
@@ -82,6 +106,8 @@ type CompilerSession struct {
 	InspectedSHA256     string
 	PendingAfterInspect func() tea.Cmd
 	CheckPrereqInspect  func(onContinue func() tea.Cmd) bool
+	shaCache            map[string]shaCacheEntry
+	autoSaveGen         uint64
 
 	// Modal editing state for Compat modal
 	CompatCursor int
@@ -155,6 +181,35 @@ func (s *CompilerSession) CompileParams() map[string]any {
 		params["verify"] = true
 	}
 	return params
+}
+
+// CachedFileSHA256 returns the SHA-256 hex digest of path, reusing a cached value
+// when (path, size, modTime) has not changed.
+func (s *CompilerSession) CachedFileSHA256(path string) (string, error) {
+	cleaned := coreclient.SanitizeInputPath(path)
+	if cleaned == "" {
+		return "", os.ErrNotExist
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if s != nil {
+		if s.shaCache == nil {
+			s.shaCache = make(map[string]shaCacheEntry)
+		}
+		if ent, ok := s.shaCache[cleaned]; ok && ent.size == info.Size() && ent.modTime.Equal(info.ModTime()) && ent.sum != "" {
+			return ent.sum, nil
+		}
+	}
+	sum, err := project.FileSHA256(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if s != nil {
+		s.shaCache[cleaned] = shaCacheEntry{size: info.Size(), modTime: info.ModTime(), sum: sum}
+	}
+	return sum, nil
 }
 
 // MarkProjectDirty flags unsaved changes when a project is active and notifies Auto-Save listeners.
@@ -303,6 +358,9 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 			}
 			row := localY - 1
 			if row >= 0 && row <= 3 {
+				if s.CompatEdit && row == s.CompatCursor {
+					return nil
+				}
 				if s.CompatEdit && row != s.CompatCursor {
 					commitCompatEdit()
 				}
@@ -526,8 +584,11 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 	syncClient := func() {
 		if s.Client != nil {
 			s.Client.Threads = s.Threads
+			s.Client.ThreadsSet = s.Threads > 0
 			s.Client.OOCDisabled = !s.OOCParallel
+			s.Client.OOCSet = true
 			s.Client.OOCMemMB = s.OOCMemMB
+			s.Client.OOCMemSet = s.OOCMemMB > 0
 		}
 	}
 	applyThreads := func(n int) {
@@ -831,13 +892,23 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 	}
 }
 
-func waitNextEvent(ch <-chan coreclient.CoreEvent) tea.Cmd {
+func waitNextEvent(ch <-chan coreclient.CoreEvent, taskID uint64) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
 		if !ok {
 			return nil
 		}
-		return compileEventMsg{ev: ev}
+		return compileEventMsg{taskID: taskID, ev: ev}
+	}
+}
+
+func waitNextQuantEvent(ch <-chan coreclient.CoreEvent, taskID uint64) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return quantEventMsg{taskID: taskID, ev: ev}
 	}
 }
 

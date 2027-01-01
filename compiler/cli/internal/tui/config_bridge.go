@@ -100,18 +100,21 @@ func (m *Model) ApplyPersistentConfig(res config.LoadResult) tea.Cmd {
 		m.Session.Threads = *eff.Settings.Threads
 		if m.Session.Client != nil {
 			m.Session.Client.Threads = *eff.Settings.Threads
+			m.Session.Client.ThreadsSet = *eff.Settings.Threads > 0
 		}
 	}
 	if eff.Settings.OOCParallel != nil {
 		m.Session.OOCParallel = *eff.Settings.OOCParallel
 		if m.Session.Client != nil {
 			m.Session.Client.OOCDisabled = !*eff.Settings.OOCParallel
+			m.Session.Client.OOCSet = true
 		}
 	}
 	if eff.Settings.OOCMemMB != nil {
 		m.Session.OOCMemMB = *eff.Settings.OOCMemMB
 		if m.Session.Client != nil {
 			m.Session.Client.OOCMemMB = *eff.Settings.OOCMemMB
+			m.Session.Client.OOCMemSet = *eff.Settings.OOCMemMB > 0
 		}
 	}
 

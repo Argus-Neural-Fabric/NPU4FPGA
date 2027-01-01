@@ -90,7 +90,7 @@ type Workbench struct {
 	lastDivClickID string
 	lastDivClickAt time.Time
 
-	// Task / log lifecycle with cancellable context
+	// Task / log lifecycle with cancellable context and generation ID
 	busy         bool
 	busyStage    string
 	taskStart    time.Time
@@ -99,6 +99,8 @@ type Workbench struct {
 	lastErr      string
 	logs         []string
 	logScroll    int
+	nextTaskID   uint64
+	activeTaskID uint64
 	activeCancel context.CancelFunc
 }
 
@@ -318,6 +320,13 @@ func (w *Workbench) Log(line string) {
 func (w *Workbench) Navigate(pageID string) {
 	for i, p := range w.plugins {
 		if p.ID() == pageID {
+			if i != w.activeIdx {
+				if cur := w.activePage(); cur != nil {
+					if ol, ok := cur.(interface{ OnLeave() }); ok {
+						ol.OnLeave()
+					}
+				}
+			}
 			w.activeIdx = i
 			w.zoomedPane = ""
 			w.openMenu = MenuNone
@@ -347,9 +356,12 @@ func (w *Workbench) OpenPicker(title, initialPath string, mode PickerMode, exts 
 	w.picker.Open(title, initialPath, mode, exts, onPick)
 }
 
-func (w *Workbench) BeginTask(pageID, stageKey string) context.Context {
-	w.cancelActiveTask()
+func (w *Workbench) BeginTask(pageID, stageKey string) (context.Context, uint64) {
+	w.CancelActiveTask()
 	ctx, cancel := context.WithCancel(context.Background())
+	w.nextTaskID++
+	id := w.nextTaskID
+	w.activeTaskID = id
 	w.activeCancel = cancel
 	w.busy = true
 	w.busyStage = stageKey
@@ -360,7 +372,7 @@ func (w *Workbench) BeginTask(pageID, stageKey string) context.Context {
 	if w.consoleMode != ConsoleExpanded {
 		w.consoleMode = ConsoleDocked
 	}
-	return ctx
+	return ctx, id
 }
 
 func (w *Workbench) pageTitle(pageID string) string {
@@ -387,7 +399,11 @@ func formatElapsed(d time.Duration) string {
 	return fmt.Sprintf("%dm %.1fs", mins, rem)
 }
 
-func (w *Workbench) FinishTask(pageID string, err error, warn bool) {
+func (w *Workbench) FinishTask(pageID string, taskID uint64, err error, warn bool) {
+	// Ignore completions from cancelled/superseded tasks so stale tasks never kill active ones.
+	if taskID != w.activeTaskID {
+		return
+	}
 	if w.activeCancel != nil {
 		w.activeCancel()
 		w.activeCancel = nil
@@ -414,13 +430,28 @@ func (w *Workbench) FinishTask(pageID string, err error, warn bool) {
 	if w.consoleMode == ConsoleDocked {
 		w.consoleMode = ConsoleCollapsed
 	}
+	if warn {
+		w.statusKey = "status.done_warn"
+		return
+	}
+	w.statusKey = "status.done"
 }
 
-func (w *Workbench) cancelActiveTask() {
+// CancelActiveTask cancels any in-flight background task and advances the generation ID.
+func (w *Workbench) CancelActiveTask() {
+	w.nextTaskID++
+	w.activeTaskID = w.nextTaskID
 	if w.activeCancel != nil {
 		w.activeCancel()
 		w.activeCancel = nil
 	}
+	w.busy = false
+	w.busyStage = ""
+	w.taskStart = time.Time{}
+}
+
+func (w *Workbench) cancelActiveTask() {
+	w.CancelActiveTask()
 }
 
 func (w *Workbench) toggleMouse() tea.Cmd {
@@ -488,13 +519,27 @@ func (w *Workbench) ensureFocusedPane() {
 	p := w.activePage()
 	if p == nil {
 		w.focusedPane = ""
+		w.zoomedPane = ""
 		return
 	}
 	tree, vis := p.Layout()
 	leaves := tree.LeafOrder(vis)
 	if len(leaves) == 0 {
 		w.focusedPane = ""
+		w.zoomedPane = ""
 		return
+	}
+	if w.zoomedPane != "" {
+		foundZoom := false
+		for _, id := range leaves {
+			if id == w.zoomedPane {
+				foundZoom = true
+				break
+			}
+		}
+		if !foundZoom {
+			w.zoomedPane = ""
+		}
 	}
 	for _, id := range leaves {
 		if id == w.focusedPane {
@@ -556,6 +601,9 @@ func (w *Workbench) consoleHeight() int {
 		}
 		if h > w.height-8 {
 			h = w.height - 8
+		}
+		if h < 0 {
+			h = 0
 		}
 		return h
 	default:
@@ -1060,7 +1108,13 @@ func (w *Workbench) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	// Block background panes completely when active page shows a floating modal!
 	if p := w.activePage(); p != nil {
 		mb := w.mainBounds()
-		if p.RenderModal(mb.W, mb.H) != "" {
+		hasModal := false
+		if hm, ok := p.(interface{ HasModal() bool }); ok {
+			hasModal = hm.HasModal()
+		} else {
+			hasModal = p.RenderModal(mb.W, mb.H) != ""
+		}
+		if hasModal {
 			tmsg := msg
 			tmsg.X = msg.X - mb.X
 			tmsg.Y = msg.Y - mb.Y
@@ -1099,6 +1153,11 @@ func (w *Workbench) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				if w.openMenu == d.id {
 					w.openMenu = MenuNone
 				} else {
+					if cur := w.activePage(); cur != nil {
+						if ol, ok := cur.(interface{ OnLeave() }); ok {
+							ol.OnLeave()
+						}
+					}
 					w.openMenu = d.id
 					w.menuCursor = 0
 				}
@@ -1155,14 +1214,21 @@ func (w *Workbench) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	nw := w.navWidth()
 	if nw > 0 && msg.X < nw && msg.Y >= 2 && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 		row := msg.Y - 2
+		targetIdx := -1
 		if row == 0 && len(w.plugins) > 0 {
-			w.activeIdx = 0
-			w.zoomedPane = ""
-			w.ensureFocusedPane()
-			return nil
+			targetIdx = 0
+		} else if row >= 2 && row-1 < len(w.plugins) {
+			targetIdx = row - 1
 		}
-		if row >= 2 && row-1 < len(w.plugins) {
-			w.activeIdx = row - 1
+		if targetIdx >= 0 {
+			if targetIdx != w.activeIdx {
+				if cur := w.activePage(); cur != nil {
+					if ol, ok := cur.(interface{ OnLeave() }); ok {
+						ol.OnLeave()
+					}
+				}
+			}
+			w.activeIdx = targetIdx
 			w.zoomedPane = ""
 			w.ensureFocusedPane()
 			return nil
@@ -1257,6 +1323,7 @@ func (w *Workbench) View() string {
 	mb := w.mainBounds()
 	var mainContent string
 	if p := w.activePage(); p != nil {
+		w.ensureFocusedPane()
 		if w.zoomedPane != "" {
 			mainContent = p.RenderPane(w.zoomedPane, mb.W, mb.H, true)
 		} else {
@@ -1439,7 +1506,11 @@ func (w *Workbench) renderDropdown(menu MenuID) (string, int) {
 		}
 		lines = append(lines, row)
 	}
-	return TitledBox("", "", strings.Join(lines, "\n"), innerW+4, len(lines)+2, true, th, w.asciiMode), x
+	boxW := innerW + 4
+	if x+boxW > w.width {
+		x = max(0, w.width-boxW)
+	}
+	return TitledBox("", "", strings.Join(lines, "\n"), boxW, len(lines)+2, true, th, w.asciiMode), x
 }
 
 func (w *Workbench) renderNavigator(height int) string {

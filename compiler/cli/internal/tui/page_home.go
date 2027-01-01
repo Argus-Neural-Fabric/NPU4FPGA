@@ -165,6 +165,12 @@ func (p *HomePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		}
 		return nil
 	}
+	// Narrow vertical layout: Quick Start card rows 0..5, compat card below.
+	if ev.W < 84 && row >= 10 {
+		p.s.RunCompatAnalysis()
+		p.host.OpenCustomModal("compat")
+		return nil
+	}
 	// Left card Quick Start rows
 	switch row {
 	case 0:

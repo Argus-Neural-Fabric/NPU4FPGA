@@ -87,6 +87,7 @@ func (d layerOverrideDraft) toCLISpec() string {
 }
 
 type quantDoneMsg struct {
+	taskID   uint64
 	res      *coreclient.CoreEvent
 	report   *quantreport.Report
 	profPath string
@@ -97,10 +98,11 @@ type quantDoneMsg struct {
 // QuantizePlugin provides flattened calibration setup, 4/3/2-pane SplitTree diagnostics,
 // simultaneous zoomable SQNR curve + histogram, per-layer overrides, and atomic staging.
 type QuantizePlugin struct {
-	s      *CompilerSession
-	host   workbench.WorkbenchHost
-	status workbench.StepStatus
-	evCh   <-chan coreclient.CoreEvent
+	s            *CompilerSession
+	host         workbench.WorkbenchHost
+	status       workbench.StepStatus
+	activeTaskID uint64
+	evCh         <-chan coreclient.CoreEvent
 
 	// Config / Setup state
 	showConfig     bool
@@ -192,6 +194,8 @@ type QuantizePlugin struct {
 
 type quantStrategySnapshot struct {
 	valid          bool
+	calibPath      string
+	preset         string
 	actMethod      string
 	percentile     float64
 	weightMethod   string
@@ -213,6 +217,8 @@ func cloneOverrides(src map[string]layerOverrideDraft) map[string]layerOverrideD
 func (p *QuantizePlugin) captureStrategy() quantStrategySnapshot {
 	return quantStrategySnapshot{
 		valid:          true,
+		calibPath:      p.calibPath,
+		preset:         p.preset,
 		actMethod:      p.actMethod,
 		percentile:     p.percentile,
 		weightMethod:   p.weightMethod,
@@ -225,6 +231,8 @@ func (p *QuantizePlugin) captureStrategy() quantStrategySnapshot {
 }
 
 func (p *QuantizePlugin) applyStrategy(snap quantStrategySnapshot) {
+	p.calibPath = snap.calibPath
+	p.preset = snap.preset
 	p.actMethod = snap.actMethod
 	p.percentile = snap.percentile
 	p.weightMethod = snap.weightMethod
@@ -237,6 +245,8 @@ func (p *QuantizePlugin) applyStrategy(snap quantStrategySnapshot) {
 
 func strategyEqual(a, b quantStrategySnapshot) bool {
 	if a.valid != b.valid ||
+		a.calibPath != b.calibPath ||
+		a.preset != b.preset ||
 		a.actMethod != b.actMethod ||
 		a.percentile != b.percentile ||
 		a.weightMethod != b.weightMethod ||
@@ -265,6 +275,9 @@ func (p *QuantizePlugin) canUndoOrRedo() bool {
 
 func (p *QuantizePlugin) undoPillLabel() string {
 	loc := p.host.Loc()
+	if p.committedStrategy.valid && !strategyEqual(p.captureStrategy(), p.committedStrategy) {
+		return loc.T("action.undo_short")
+	}
 	if p.undoIsRedo && p.prevStrategy.valid {
 		return loc.T("action.redo_short")
 	}
@@ -830,6 +843,60 @@ func (p *QuantizePlugin) HasBlockingInput() bool {
 	return p.ovrOpen || p.riskOpen || p.histOpen || p.searchMode || p.cfgEdit
 }
 
+func (p *QuantizePlugin) HasModal() bool {
+	return p.ovrOpen || p.riskOpen || p.histOpen
+}
+
+func (p *QuantizePlugin) OnLeave() {
+	if p.cfgEdit {
+		p.commitSetupEdit()
+		p.cfgEdit = false
+		p.cfgBuf = ""
+	}
+	p.searchMode = false
+}
+
+// Reset clears project-scoped reports, overrides, and strategy history on project switch.
+func (p *QuantizePlugin) Reset() {
+	p.status = workbench.StatusIdle
+	p.evCh = nil
+	p.activeTaskID = 0
+	p.report = nil
+	p.prevReport = nil
+	p.profPath = ""
+	p.htmlPath = ""
+	p.overrides = make(map[string]layerOverrideDraft)
+	p.crossVersionBaseline = false
+	p.pendingStrategy = quantStrategySnapshot{}
+	p.committedStrategy = quantStrategySnapshot{}
+	p.prevStrategy = quantStrategySnapshot{}
+	p.undoIsRedo = false
+	p.pendingUndoToggle = false
+	p.calibPath = ""
+	p.preset = "auto"
+	p.actMethod = "minmax"
+	p.percentile = 99.99
+	p.weightMethod = "per_channel_minmax"
+	p.maxSamples = 0
+	p.biasCorrection = false
+	p.cle = false
+	p.sensitivity = false
+	p.useCache = true
+	p.dumpOutputs = ""
+	p.cursor = 0
+	p.scroll = 0
+	p.detailScroll = 0
+	p.chartPan = 0
+	p.chartZoom = 1
+	p.diffMode = false
+	p.searchMode = false
+	p.searchQuery = ""
+	p.ovrOpen = false
+	p.riskOpen = false
+	p.histOpen = false
+	p.showConfig = true
+}
+
 func (p *QuantizePlugin) Layout() (*workbench.SplitNode, map[string]bool) {
 	if p.showConfig || p.report == nil {
 		return p.setupTree, map[string]bool{"quant_setup": true}
@@ -1048,6 +1115,7 @@ func (p *QuantizePlugin) bindToCompile() {
 		p.profPath = filepath.Join(p.outDir, "quant_profile.json")
 	}
 	p.s.Params["quant_profile"] = p.profPath
+	p.s.MarkProjectDirty(p.host)
 	p.host.Bus().Publish("quant.profile_bound", p.profPath)
 	p.host.SetStatus("status.profile_bound")
 	p.host.Log(fmt.Sprintf("%s -> %s", p.host.Loc().T("action.bind_compile"), p.profPath))
@@ -1089,13 +1157,14 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 		p.outDir = "./quant_out"
 	}
 
-	ctx := p.host.BeginTask("quantize", "status.quantizing")
+	ctx, tid := p.host.BeginTask("quantize", "status.quantizing")
+	p.activeTaskID = tid
 	p.pendingStrategy = p.captureStrategy()
 	p.status = workbench.StatusRunning
 	ch := make(chan coreclient.CoreEvent, 32)
 	p.evCh = ch
 
-	c := p.s.Client
+	clientCopy := *p.s.Client
 	onnxPath := p.s.ONNXPath
 	targetOut := p.outDir
 	cacheDir := ""
@@ -1136,14 +1205,14 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 		defer close(ch)
 		stageDir, stageCleanup, serr := workbench.MakeStageDir(targetOut)
 		if serr != nil {
-			return quantDoneMsg{err: serr}
+			return quantDoneMsg{taskID: tid, err: serr}
 		}
 		defer stageCleanup()
 
 		calibArg := calibArgIn
 		cleanup := func() {}
 		if calibArg != "" {
-			info, ierr := c.InspectModel(ctx, onnxPath)
+			info, ierr := clientCopy.InspectModel(ctx, onnxPath)
 			var inShape []int64
 			sugg := pipe
 			if ierr == nil {
@@ -1164,11 +1233,11 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 			}
 			pcfg, perr := calibprep.ResolvePreset(preset, sugg)
 			if perr != nil {
-				return quantDoneMsg{err: perr}
+				return quantDoneMsg{taskID: tid, err: perr}
 			}
-			prep, perr := calibprep.Prepare(calibArg, inShape, pcfg, maxS)
+			prep, perr := calibprep.PrepareContext(ctx, calibArg, inShape, pcfg, maxS)
 			if perr != nil {
-				return quantDoneMsg{err: perr}
+				return quantDoneMsg{taskID: tid, err: perr}
 			}
 			cleanup = prep.Cleanup
 			calibArg = prep.Path
@@ -1192,39 +1261,40 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 			NoCache:         noCache,
 			LayerOverrides:  ovSpecs,
 		}
-		res, err := c.QuantizeStream(ctx, req, func(ev coreclient.CoreEvent) {
+		res, err := clientCopy.QuantizeStream(ctx, req, func(ev coreclient.CoreEvent) {
 			select {
 			case ch <- ev:
 			default:
 			}
 		})
 		if err != nil {
-			return quantDoneMsg{err: err}
+			return quantDoneMsg{taskID: tid, err: err}
 		}
 		rep, rerr := quantreport.LoadReport(filepath.Join(stageDir, "quant_report.json"))
 		if rerr != nil {
-			return quantDoneMsg{res: res, err: rerr}
+			return quantDoneMsg{taskID: tid, res: res, err: rerr}
 		}
 		_ = quantreport.WriteHTML(rep, filepath.Join(stageDir, "quant_report.html"))
 
 		// Commit staging directory atomically only after full verification & report generation!
 		if swapErr := workbench.AtomicSwapDir(stageDir, targetOut); swapErr != nil {
-			return quantDoneMsg{err: swapErr}
+			return quantDoneMsg{taskID: tid, err: swapErr}
 		}
 		return quantDoneMsg{
+			taskID:   tid,
 			res:      res,
 			report:   rep,
 			profPath: filepath.Join(targetOut, "quant_profile.json"),
 			htmlPath: filepath.Join(targetOut, "quant_report.html"),
 		}
 	}
-	return tea.Batch(runCmd, waitNextEvent(ch))
+	return tea.Batch(runCmd, waitNextQuantEvent(ch, tid))
 }
 
 func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	switch m := msg.(type) {
-	case compileEventMsg:
-		if p.evCh == nil {
+	case quantEventMsg:
+		if p.evCh == nil || (m.taskID != 0 && m.taskID != p.activeTaskID) {
 			return nil
 		}
 		ev := m.ev
@@ -1244,11 +1314,16 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 			p.host.SetError(msgStr)
 			p.host.Log(msgStr)
 		}
-		return waitNextEvent(p.evCh)
+		return waitNextQuantEvent(p.evCh, p.activeTaskID)
 
 	case quantDoneMsg:
+		if m.taskID != 0 && m.taskID != p.activeTaskID {
+			return nil
+		}
 		p.evCh = nil
 		if m.err != nil {
+			p.pendingUndoToggle = false
+			p.pendingStrategy = quantStrategySnapshot{}
 			p.status = workbench.StatusFail
 			var cerr *coreclient.CoreError
 			if errors.As(m.err, &cerr) {
@@ -1257,7 +1332,7 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 				p.host.SetError(m.err.Error())
 			}
 			p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
-			p.host.FinishTask("quantize", m.err, false)
+			p.host.FinishTask("quantize", m.taskID, m.err, false)
 			return nil
 		}
 		p.host.UpdateProgress(100)
@@ -1331,7 +1406,7 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 			p.host.SetStatus("status.quant_done")
 		}
 		p.host.RefreshLayout()
-		p.host.FinishTask("quantize", nil, warn)
+		p.host.FinishTask("quantize", m.taskID, nil, warn)
 	}
 	return nil
 }
@@ -1579,8 +1654,10 @@ func (p *QuantizePlugin) handleSetupKey(msg tea.KeyMsg) (bool, tea.Cmd) {
 	case "delete", "backspace":
 		if p.cfgCursor == 0 {
 			p.calibPath = ""
+			p.s.MarkProjectDirty(p.host)
 		} else if p.cfgCursor == 10 {
 			p.outDir = "./quant_out"
+			p.s.MarkProjectDirty(p.host)
 		}
 		return true, nil
 	case "enter", " ":
@@ -1597,28 +1674,36 @@ func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
 	case 0: // Calibration path -> directly open PathPicker!
 		p.host.OpenPicker(loc.T("picker.open_calib"), p.calibPath, workbench.PickerAny, []string{".npy", ".npz", ".txt", ".json", ".jpg", ".png"}, func(sel string) tea.Cmd {
 			p.calibPath = coreclient.SanitizeInputPath(sel)
+			p.s.MarkProjectDirty(p.host)
 			return nil
 		})
 	case 1:
 		p.preset = cycleString(p.preset, []string{"auto", "yolo", "imagenet", "raw-01", "custom"})
+		p.s.MarkProjectDirty(p.host)
 	case 2:
 		p.actMethod = cycleString(p.actMethod, []string{"minmax", "percentile", "entropy", "mse"})
+		p.s.MarkProjectDirty(p.host)
 	case 3:
 		p.cfgEdit = true
 		p.cfgBuf = strconv.FormatFloat(p.percentile, 'f', -1, 64)
 	case 4:
 		p.weightMethod = cycleString(p.weightMethod, []string{"per_channel_minmax", "per_channel_mse"})
+		p.s.MarkProjectDirty(p.host)
 	case 5:
 		p.cfgEdit = true
 		p.cfgBuf = strconv.Itoa(p.maxSamples)
 	case 6:
 		p.biasCorrection = !p.biasCorrection
+		p.s.MarkProjectDirty(p.host)
 	case 7:
 		p.cle = !p.cle
+		p.s.MarkProjectDirty(p.host)
 	case 8:
 		p.sensitivity = !p.sensitivity
+		p.s.MarkProjectDirty(p.host)
 	case 9:
 		p.useCache = !p.useCache
+		p.s.MarkProjectDirty(p.host)
 	case 10: // Output directory -> directly open PathPicker!
 		p.host.OpenPicker(loc.T("picker.open_out"), p.outDir, workbench.PickerDir, nil, func(sel string) tea.Cmd {
 			if sel == "" {
@@ -1626,6 +1711,7 @@ func (p *QuantizePlugin) activateSetupRow(row int) tea.Cmd {
 			} else {
 				p.outDir = coreclient.SanitizeInputPath(sel)
 			}
+			p.s.MarkProjectDirty(p.host)
 			return nil
 		})
 	case 11:
@@ -1645,10 +1731,18 @@ func (p *QuantizePlugin) commitSetupEdit() {
 	case 3:
 		if f, err := strconv.ParseFloat(val, 64); err == nil && f > 50 && f <= 100 {
 			p.percentile = f
+			p.s.MarkProjectDirty(p.host)
+			p.host.SetError("")
+		} else if val != "" {
+			p.host.SetError("Percentile must be in (50, 100]")
 		}
 	case 5:
 		if n, err := strconv.Atoi(val); err == nil && n >= 0 {
 			p.maxSamples = n
+			p.s.MarkProjectDirty(p.host)
+			p.host.SetError("")
+		} else if val != "" {
+			p.host.SetError("Max samples must be an integer >= 0")
 		}
 	}
 }
@@ -1673,10 +1767,32 @@ func (p *QuantizePlugin) commitOvrEdit() {
 		return
 	}
 	val := strings.TrimSpace(p.ovrBuf)
+	if strings.Contains(val, ",") {
+		p.host.SetError("Override value must not contain ','")
+		p.ovrEdit = false
+		p.ovrBuf = ""
+		return
+	}
 	if p.ovrCursor == 1 {
-		p.draft.Percentile = val
+		if val == "" {
+			p.draft.Percentile = ""
+			p.host.SetError("")
+		} else if f, err := strconv.ParseFloat(val, 64); err == nil && f > 50 && f <= 100 {
+			p.draft.Percentile = val
+			p.host.SetError("")
+		} else {
+			p.host.SetError("Override percentile must be in (50, 100]")
+		}
 	} else if p.ovrCursor == 3 {
-		p.draft.FixedScale = val
+		if val == "" {
+			p.draft.FixedScale = ""
+			p.host.SetError("")
+		} else if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			p.draft.FixedScale = val
+			p.host.SetError("")
+		} else {
+			p.host.SetError("Override fixed scale must be a finite number > 0")
+		}
 	}
 	p.ovrEdit = false
 	p.ovrBuf = ""
@@ -1793,6 +1909,7 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 				if row == 0 && p.calibPath != "" && ev.LocalX >= ev.W-6 {
 					p.cfgCursor = 0
 					p.calibPath = ""
+					p.s.MarkProjectDirty(p.host)
 					return nil
 				}
 				if row == 11 {
@@ -1835,26 +1952,27 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	// Clickable top-border actions on quant_summary
 	if ev.PaneID == "quant_summary" && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && ev.LocalY == 0 {
 		loc := p.host.Loc()
+		th := p.host.Theme()
 		rx := ev.W - 3 - ev.LocalX
-		wBind := lipgloss.Width(loc.T("action.bind_compile")) + 3
-		wRep := lipgloss.Width(loc.T("action.export_report")) + 3
-		wDiff := lipgloss.Width(loc.T("action.diff")) + 3
-		wSetup := lipgloss.Width(loc.T("action.setup_view")) + 3
-		wUndo := lipgloss.Width(p.undoPillLabel()) + 3
-		wRun := lipgloss.Width(loc.T("action.run")) + 3
+		wBind := lipgloss.Width(workbench.Mnemonic(loc.T("action.bind_compile"), 'b', th, false))
+		wRep := lipgloss.Width(workbench.Mnemonic(loc.T("action.export_report"), 'e', th, false))
+		wDiff := lipgloss.Width(workbench.Mnemonic(loc.T("action.diff"), 'd', th, false))
+		wSetup := lipgloss.Width(workbench.Mnemonic(loc.T("action.setup_view"), 'o', th, false))
+		wUndo := lipgloss.Width(workbench.Mnemonic(p.undoPillLabel(), 'u', th, false))
+		wRun := lipgloss.Width(workbench.Mnemonic(loc.T("action.run"), 'r', th, false))
 		cur := 0
 		switch {
 		case rx >= cur && rx < cur+wBind:
 			p.bindToCompile()
-		case rx >= cur+wBind && rx < cur+wBind+wRep+1:
+		case rx >= cur+wBind+1 && rx < cur+wBind+1+wRep:
 			p.exportReport()
-		case rx >= cur+wBind+wRep+1 && rx < cur+wBind+wRep+1+wDiff+1:
+		case rx >= cur+wBind+1+wRep+1 && rx < cur+wBind+1+wRep+1+wDiff:
 			p.diffMode = !p.diffMode
-		case rx >= cur+wBind+wRep+1+wDiff+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1:
+		case rx >= cur+wBind+1+wRep+1+wDiff+1 && rx < cur+wBind+1+wRep+1+wDiff+1+wSetup:
 			p.toggleConfigView()
-		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1:
+		case rx >= cur+wBind+1+wRep+1+wDiff+1+wSetup+1 && rx < cur+wBind+1+wRep+1+wDiff+1+wSetup+1+wUndo:
 			return p.UndoLastStrategy()
-		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1+wRun+2:
+		case rx >= cur+wBind+1+wRep+1+wDiff+1+wSetup+1+wUndo+1 && rx < cur+wBind+1+wRep+1+wDiff+1+wSetup+1+wUndo+1+wRun:
 			return p.StartQuantize()
 		}
 		return nil
@@ -1953,29 +2071,62 @@ func (p *QuantizePlugin) commitRiskEdit() {
 	if !p.riskEdit {
 		return
 	}
-	if f, err := strconv.ParseFloat(strings.TrimSpace(p.riskBuf), 64); err == nil {
-		switch p.riskCursor {
-		case 3:
-			p.riskDraft.PassSQNR = f
-		case 4:
-			p.riskDraft.WarnSQNR = f
-		case 5:
-			if f > 0 && f <= 1 {
-				p.riskDraft.PassCos = f
-			}
-		case 6:
-			if f > 0 && f <= 1 {
-				p.riskDraft.WarnCos = f
-			}
-		case 7:
-			if f >= 0 && f <= 100 {
-				p.riskDraft.WarnClipPct = f
-			}
-		case 8:
-			if f >= 0 && f <= 100 {
-				p.riskDraft.HighClipPct = f
-			}
+	raw := strings.TrimSpace(p.riskBuf)
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		p.host.SetError("Invalid threshold number: " + raw)
+		p.riskEdit = false
+		p.riskBuf = ""
+		return
+	}
+	next := p.riskDraft
+	switch p.riskCursor {
+	case 3:
+		next.PassSQNR = f
+	case 4:
+		next.WarnSQNR = f
+	case 5:
+		if !(f > 0 && f <= 1) {
+			p.host.SetError("Pass Cosine must be in (0, 1]")
+			p.riskEdit = false
+			p.riskBuf = ""
+			return
 		}
+		next.PassCos = f
+	case 6:
+		if !(f > 0 && f <= 1) {
+			p.host.SetError("Warn Cosine must be in (0, 1]")
+			p.riskEdit = false
+			p.riskBuf = ""
+			return
+		}
+		next.WarnCos = f
+	case 7:
+		if !(f >= 0 && f <= 100) {
+			p.host.SetError("Warn Clip% must be in [0, 100]")
+			p.riskEdit = false
+			p.riskBuf = ""
+			return
+		}
+		next.WarnClipPct = f
+	case 8:
+		if !(f >= 0 && f <= 100) {
+			p.host.SetError("High Clip% must be in [0, 100]")
+			p.riskEdit = false
+			p.riskBuf = ""
+			return
+		}
+		next.HighClipPct = f
+	}
+	if next.PassSQNR < next.WarnSQNR {
+		p.host.SetError("Pass SQNR must be >= Warn SQNR")
+	} else if next.PassCos < next.WarnCos {
+		p.host.SetError("Pass Cosine must be >= Warn Cosine")
+	} else if next.WarnClipPct > next.HighClipPct {
+		p.host.SetError("Warn Clip% must be <= High Clip%")
+	} else {
+		p.riskDraft = next
+		p.host.SetError("")
 	}
 	p.riskEdit = false
 	p.riskBuf = ""
@@ -2420,6 +2571,10 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 	th := p.host.Theme()
 	loc := p.host.Loc()
 	ascii := p.host.ASCIIMode()
+	if p.report == nil {
+		meta := workbench.Mnemonic(loc.T("action.setup_view"), 'o', th, false)
+		return workbench.TitledBox(loc.T("quant.pane.telemetry"), meta, fg(th.Muted, false).Render("-"), w, h, false, th, ascii)
+	}
 	s := p.report.Summary
 
 	passCnt, warnCnt, highCnt := p.riskCounts()
@@ -2470,6 +2625,9 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 	th := p.host.Theme()
 	loc := p.host.Loc()
 	ascii := p.host.ASCIIMode()
+	if p.report == nil {
+		return workbench.TitledBox(loc.T("quant.pane.layers"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
+	}
 	layers := p.filteredLayers()
 	if p.cursor >= len(layers) && len(layers) > 0 {
 		p.cursor = len(layers) - 1
@@ -2622,6 +2780,9 @@ func (p *QuantizePlugin) renderSQNRPane(w, h int, focused bool) string {
 	th := p.host.Theme()
 	loc := p.host.Loc()
 	ascii := p.host.ASCIIMode()
+	if p.report == nil {
+		return workbench.TitledBox(loc.T("quant.pane.sqnr_curve"), "", fg(th.Muted, false).Render("-"), w, h, focused, th, ascii)
+	}
 	innerW := maxInt(8, w-4)
 	chartH := maxInt(2, h-3)
 
@@ -2696,34 +2857,43 @@ func (p *QuantizePlugin) RenderModal(w, h int) string {
 		ascii := p.host.ASCIIMode()
 		mw := minInt(76, maxInt(48, w-6))
 		innerW := mw - 4
+		totalItems := len(p.histEntries) + 1
+		listAvail := maxInt(3, h-8)
+		start := 0
+		if p.histCursor >= listAvail {
+			start = p.histCursor - listAvail + 1
+		}
+		if start+listAvail > totalItems {
+			start = maxInt(0, totalItems-listAvail)
+		}
+		end := minInt(totalItems, start+listAvail)
 		var lines []string
-		for i, e := range p.histEntries {
+		for i := start; i < end; i++ {
 			ptr := "  "
 			if p.histCursor == i {
 				ptr = "▸ "
 			}
-			txt := fmt.Sprintf("%s#%d %s · %s (%d) · Out %.2fdB · %dP/%dW/%dH",
-				ptr, i+1, e.Timestamp, e.ActMethod, e.CalibSamples, e.OutputSQNRdB,
-				e.PassCount, e.WarnCount, e.HighRiskCount)
-			if p.histCursor == i {
-				lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW)))
+			if i < len(p.histEntries) {
+				e := p.histEntries[i]
+				txt := fmt.Sprintf("%s#%d %s · %s (%d) · Out %.2fdB · %dP/%dW/%dH",
+					ptr, i+1, e.Timestamp, e.ActMethod, e.CalibSamples, e.OutputSQNRdB,
+					e.PassCount, e.WarnCount, e.HighRiskCount)
+				if p.histCursor == i {
+					lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(txt, 0, innerW), innerW)))
+				} else {
+					lines = append(lines, workbench.Truncate(txt, innerW))
+				}
 			} else {
-				lines = append(lines, workbench.Truncate(txt, innerW))
+				extTxt := ptr + loc.T("quant.history.browse_ext")
+				if p.histCursor == i {
+					lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(extTxt, 0, innerW), innerW)))
+				} else {
+					lines = append(lines, fg(th.Accent, false).Render(extTxt))
+				}
 			}
 		}
-		extIdx := len(p.histEntries)
-		ptr := "  "
-		if p.histCursor == extIdx {
-			ptr = "▸ "
-		}
-		extTxt := ptr + loc.T("quant.history.browse_ext")
-		if p.histCursor == extIdx {
-			lines = append(lines, lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(workbench.PadRight(workbench.SliceColumns(extTxt, 0, innerW), innerW)))
-		} else {
-			lines = append(lines, fg(th.Accent, false).Render(extTxt))
-		}
 		lines = append(lines, "", fg(th.Dim, false).Render(loc.T("quant.history.hint")))
-		mh := minInt(h-4, len(lines)+2)
+		mh := maxInt(5, minInt(maxInt(5, h-4), len(lines)+2))
 		return workbench.TitledBox(loc.T("quant.history.title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
 	}
 	if p.riskOpen {

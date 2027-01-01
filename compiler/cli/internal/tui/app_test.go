@@ -260,7 +260,8 @@ func TestInspectCompatibilityIssuesViewAndConsoleAuto(t *testing.T) {
 	m.WB.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m.WB.Navigate("inspect")
 
-	m.WB.BeginTask("inspect", "status.inspecting")
+	_, tid1 := m.WB.BeginTask("inspect", "status.inspecting")
+	m.inspect.activeTaskID = tid1
 	info := map[string]any{
 		"node_count":         3,
 		"parameter_count":    1024,
@@ -282,7 +283,7 @@ func TestInspectCompatibilityIssuesViewAndConsoleAuto(t *testing.T) {
 			},
 		},
 	}
-	m.Update(inspectDoneMsg{path: "bad.onnx", info: info})
+	m.Update(inspectDoneMsg{taskID: tid1, path: "bad.onnx", info: info})
 	v := m.View()
 	for _, want := range []string{"dw_conv", "group=1", "tail_softmax", "Softmax", "PS/CPU"} {
 		if !strings.Contains(v, want) {
@@ -291,8 +292,9 @@ func TestInspectCompatibilityIssuesViewAndConsoleAuto(t *testing.T) {
 	}
 
 	// Failure keeps console docked
-	m.WB.BeginTask("compile", "status.compiling")
-	m.Update(compileDoneMsg{err: errors.New("boom")})
+	_, tid2 := m.WB.BeginTask("compile", "status.compiling")
+	m.compile.activeTaskID = tid2
+	m.Update(compileDoneMsg{taskID: tid2, err: errors.New("boom")})
 	if m.compile.Status() != workbench.StatusFail {
 		t.Fatalf("expected compile status fail")
 	}
@@ -1020,10 +1022,17 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "Demo*") {
 		t.Fatalf("expected global Ctrl+S to save project and clear dirty badge")
 	}
-	// Enable Auto-Save -> next mutation auto-writes and clears '*'
+	// Enable Auto-Save -> next mutation schedules async write via Update() and clears '*'
 	m.Session.AutoSaveProject = true
 	m.Session.VerifyAfterCompile = true
 	m.Session.MarkProjectDirty(m.WB)
+	_, saveCmd := m.Update(nil)
+	if saveCmd == nil {
+		t.Fatal("expected Auto-Save to return async save command from Update()")
+	}
+	if msg := saveCmd(); msg != nil {
+		m.Update(msg)
+	}
 	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "Demo*") {
 		t.Fatal("expected Auto-Save to persist project and clear dirty badge")
 	}
@@ -1301,5 +1310,111 @@ func TestInlineEditHintsAndAutoCommitOnClick(t *testing.T) {
 	}
 	if strings.Contains(workbench.StripANSI(m.View()), "CPU 并行与 OOC 设置") {
 		t.Fatal("expected Threads/OOC modal closed after clicking Done")
+	}
+}
+
+func TestAuditConcurrencyZoomedPaneProjectResetAndDirty(t *testing.T) {
+	loc, _ := i18n.NewBundle("", "en-US")
+	m := NewModel(&coreclient.Client{CoreBin: "missing-anf-cc"}, testSchema(), loc, "a.onnx", "out_a")
+	m.WB.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// 1. Inspect stale path mismatch MUST still call FinishTask for active taskID (no spinner deadlock)
+	_, tid := m.WB.BeginTask("inspect", "status.inspecting")
+	m.inspect.activeTaskID = tid
+	m.Session.SetONNXPath("b.onnx")
+	m.Update(inspectDoneMsg{taskID: tid, path: "a.onnx", info: map[string]any{"node_count": 9}})
+	if m.Session.ModelInfo != nil {
+		t.Fatal("stale inspect result must not populate ModelInfo for b.onnx")
+	}
+	// Verify new task is not cancelled and stale quantDoneMsg cannot pollute new project
+	_, qOld := m.WB.BeginTask("quantize", "status.quantizing")
+	m.quantize.activeTaskID = qOld
+	m.Session.ProjectDir = t.TempDir()
+	m.Session.ProjectName = "proj_new"
+	m.resetSessionForProjectSwitch()
+	m.Update(quantDoneMsg{
+		taskID: qOld,
+		report: &quantreport.Report{Summary: quantreport.Summary{OutputSQNRdB: 12.3}},
+		profPath: "stale.json",
+	})
+	if m.quantize.report != nil || m.quantize.profPath != "" {
+		t.Fatal("stale quantDoneMsg after project switch polluted new project state")
+	}
+
+	// 2. zoomedPane cleared & no panic when report is cleared
+	m.SetQuantReport(&quantreport.Report{
+		Summary: quantreport.Summary{ActMethod: "minmax", OutputSQNRdB: 25.0, TotalLayers: 1},
+		Layers:  []quantreport.LayerMetrics{{OpIdx: 0, Name: "c0", OpType: "Conv", SQNRdB: 25.0, RiskLevel: "PASS"}},
+	})
+	m.WB.Navigate("quantize")
+	m.quantize.showConfig = false
+	m.WB.RefreshLayout()
+	m.Update(keyRune('z'))
+	m.quantize.report = nil
+	m.WB.RefreshLayout()
+	_ = m.View() // must NOT panic
+
+	// 3. resetSessionForProjectSwitch clears stale session fields
+	m.Session.Analysis = map[string]any{"cycles": 10}
+	m.Session.VerifyRes = map[string]any{"passed": true}
+	m.Session.LatestQuantProfile = "old.json"
+	m.resetSessionForProjectSwitch()
+	if m.Session.ONNXPath != "" || m.Session.Analysis != nil || m.Session.VerifyRes != nil || m.Session.LatestQuantProfile != "" {
+		t.Fatal("expected resetSessionForProjectSwitch to clear all stale session artifacts")
+	}
+
+	// 4. Dirty marking on Compile param toggle and Quantize setup toggle
+	m.Session.ProjectDir = t.TempDir()
+	m.Session.ProjectDirty = false
+	m.WB.Navigate("compile")
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !m.Session.ProjectDirty {
+		t.Fatal("expected Compile param toggle to mark project dirty")
+	}
+	m.Session.ProjectDirty = false
+	m.WB.Navigate("quantize")
+	m.quantize.showConfig = true
+	m.quantize.cfgCursor = 6 // bias correction toggle
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !m.Session.ProjectDirty {
+		t.Fatal("expected Quantize setup toggle to mark project dirty")
+	}
+
+	// 5. Validation on override & risk threshold edits
+	m.quantize.ovrOpen = true
+	m.quantize.ovrCursor = 1
+	m.quantize.ovrEdit = true
+	m.quantize.ovrBuf = "99.9,bad"
+	m.quantize.commitOvrEdit()
+	if m.quantize.draft.Percentile != "" {
+		t.Fatalf("expected comma-injected override rejected, got %q", m.quantize.draft.Percentile)
+	}
+	m.quantize.riskOpen = true
+	m.quantize.riskDraft = defaultRiskThresholds()
+	m.quantize.riskCursor = 3 // PassSQNR
+	m.quantize.riskEdit = true
+	m.quantize.riskBuf = "1.0" // < WarnSQNR
+	m.quantize.commitRiskEdit()
+	if m.quantize.riskDraft.PassSQNR == 1.0 {
+		t.Fatal("expected PassSQNR < WarnSQNR rejected by commitRiskEdit")
+	}
+
+	// 6. English top-bar button hitbox works via measured Mnemonic width
+	m.SetQuantReport(&quantreport.Report{
+		Summary: quantreport.Summary{ActMethod: "minmax", OutputSQNRdB: 25.0, TotalLayers: 1},
+		Layers:  []quantreport.LayerMetrics{{OpIdx: 0, Name: "c0", OpType: "Conv", SQNRdB: 25.0, RiskLevel: "PASS"}},
+	})
+	m.quantize.showConfig = false
+	m.quantize.diffMode = false
+	m.quantize.HandleMouse(workbench.PaneMouseEvent{
+		PaneID: "quant_summary",
+		W:      100,
+		H:      3,
+		LocalY: 0,
+		LocalX: 100 - 3 - lipgloss.Width(workbench.Mnemonic(loc.T("action.bind_compile"), 'b', m.WB.Theme(), false)) - 1 - lipgloss.Width(workbench.Mnemonic(loc.T("action.export_report"), 'e', m.WB.Theme(), false)) - 2,
+		Msg:    tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+	})
+	if !m.quantize.diffMode {
+		t.Fatal("expected clicking English Diff button on quant_summary top border to toggle diffMode")
 	}
 }
