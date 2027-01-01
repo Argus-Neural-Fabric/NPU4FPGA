@@ -2,6 +2,23 @@
 
 [Back to README](../../README.md) · [中文](DEVELOPMENT.zh-CN.md)
 
+## Unreleased (next) — ANF-Compiler Quantization Workbench, Project Workflow & Multi-Core OOC
+
+Major ongoing development on `next` / `feat/quant-engineering` (Refs #20, #26) turning **ANF-Compiler** into a two-stage PTQ workbench with a reusable `pkg/workbench` TUI framework, layered JSONC persistent config, project lifecycle isolation, incremental quantization caching, and bit-exact C++17 multi-core OOC parallelism.
+
+- **ANF-Compiler (`compiler/`)**:
+  - **Unified PTQ Engine & QDQ Import**: Added `minmax` / `percentile` / `entropy` (KL) / `mse` activation calibration, `per_channel_mse` WP486 `[-127,+127]` weights, per-layer overrides, Bias Correction, CLE, isolation `--sensitivity` scan, symmetric QAT/QDQ (`zero_point == 0`) import, pure-Go JPG/PNG preprocessing (`yolo` / `imagenet` / `raw-01` / `custom`), `--dump-outputs`, offline SVG `quant_report.html`, and run-vs-run Diff.
+  - **Incremental Cache & Multi-Core OOC Parallelism**: Added two-level cache (`L1` FP32 stats/histograms + `L2` cumulative prefix hash and binary checkpoints); added `ConvThreadPool` row parallelism plus opt-out OOC parallelism (`--no-ooc`, `--ooc-mem-mb`, `ANF_OOC`, `ANF_OOC_MEM_MB`, default ON, 512 MB cap with automatic low-RAM fallback in sensitivity scans and `1.25×` FP32+INT8 wave cap in evaluation). Guaranteed **`0.000E+00` bit-exact parity** (`test_ooc_bit_exact_parity()` plus real YOLOv5s checks).
+  - **Reusable TUI Workbench (`pkg/workbench`), Config & Projects**: Rebuilt `anf tui` on a pluggable `PagePlugin` / `ActionSpec` / `SplitTree` shell with 7 top-bar/contextual menus, `Ctrl+S` quick-save & `[ProjName* Ctrl+S]` dirty badge, `anf_compiler.proj.json` (`"tool": "anf-compiler"`) / `.anfc.zip` / soft-hard overwrite / rolling `.history/` Diff snapshots, layered JSONC config (`.anf/compiler_cfg.json`), `inspected_sha256` prerequisite gate, 1-step A↔B Undo/Redo (`u`), Risk Grading Thresholds, Log/Diff/Linear histograms, dedicated **CPU Threads & OOC** selector modal, content-aware inline `Enter` hints with internal form-click auto-commit, and reflection anti-drift test guards.
+  - **Local Verification (`feat/quant-engineering`, Windows x64)**:
+    - C++17 static core (`local/core_build_mt`, 0 warnings): **29/29** empty-`PATH` tests pass (incl. `test_ooc_bit_exact_parity` with `cap64=PASS`, `0.000E+000`).
+    - Go frontend: **10/10** packages pass (incl. `TestConfigSchemaReflectNoDrift`, `TestProjectManifestReflectNoDrift`, `TestAntiDriftContractsAndNewFeatures`, `TestInlineEditHintsAndAutoCommitOnClick`), `go vet` clean, `scripts/check_compat.py --strict-all` OK (`v1.1.0`).
+    - Real 85-layer YOLOv5s 640×640 OOC benchmarks (`--no-cache`, identical `quant_profile.json` SHA-256 and `0.000E+00` max diff): `--sensitivity` (`512` MB) `24.338s → 9.941s` (**`2.45×`**), `--sensitivity` (`64` MB fallback) `25.069s` (`0.97×`), 8-image `percentile + BC` (`512` MB) `30.771s → 17.071s` (**`1.80×`**).
+    - Real 8-image YOLOv5s 640×640 PTQ ablation (default thresholds, shared `--cache-dir`): `MinMax` `21.10 dB` (Cos `0.9961`, `1/11/73`), `Percentile 99.99` **`28.22 dB`** (Cos `0.9992`, Mean `17.70 dB`, Min `13.32 dB`, `11/61/13`, `fp32_hit` `6.06s`), `Entropy (KL)` `19.98 dB`, `MSE` `20.87 dB`, `Percentile 99.99 + BC` `21.50 dB`, `Percentile 99.99 + CLE + BC` `21.50 dB`.
+    - *Pending*: Three-platform CI cross-build (Windows x64, Linux x86_64/arm64 `GLIBC <= 2.17`) and cross-platform SHA-256 parity check after branch push.
+- **Documentation (`docs/`)**:
+  - Added bilingual developer architecture guide [ANF_COMPILER_ARCHITECTURE.md](../compiler/ANF_COMPILER_ARCHITECTURE.md) (`ANF_COMPILER_ARCHITECTURE.zh-CN.md`), registered it in root/module READMEs, and synced [ANF_COMPILER_MANUAL.md](../compiler/ANF_COMPILER_MANUAL.md) and [compiler/README.md](../../compiler/README.md) with all new CLI flags, TUI workflows, OOC benchmarks, and ablation data.
+
 ## v1.1.0 (2026-12-28) — 300 MHz NPU, Hardware-Assisted Detection (ST_COMPACT), Dynamic LUT Paging & Cross-Platform CI
 
 First minor feature release on **ANF-ISA v1** (PR #5–#23 since `v1.0.0`): raises KV260 NPU clock frequency to **300 MHz** (+20% theoretical peak to **`614.4 GOPS`**), refactors internal RTL buses with Vivado 2023.2-safe SystemVerilog interfaces/structs, establishes a standalone XSim UVM 1.2 verification suite, adds optional PL hardware detection head filtering (`ST_COMPACT`) with PS sparse decode/NMS, introduces 8-page Belady dynamic LUT paging and compiler fusion optimizations, ships the `compat.json` contract and 4-slot hardware fingerprint CSRs, removes the embedded Web UI (`BREAKING CHANGE`), and automates three-platform CI/release builds (`GLIBC <= 2.17`).

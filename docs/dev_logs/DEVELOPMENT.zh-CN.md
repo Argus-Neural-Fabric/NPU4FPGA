@@ -2,6 +2,23 @@
 
 [返回 README](../overview/README.zh-CN.md) · [English](DEVELOPMENT.md)
 
+## 未发布（next）— ANF-Compiler 量化工作台、工程化流程与多核 OOC 并行
+
+`next` / `feat/quant-engineering` 分支的重要演进（Refs #20、#26）：将 **ANF-Compiler** 升级为两阶段 PTQ 量化工作台，沉淀可复用的 `pkg/workbench` 终端框架，并落地分层 JSONC 持久配置、工程隔离与快照、两级增量缓存以及严格逐比特一致的多核 OOC 并行引擎。
+
+- **ANF-Compiler（`compiler/`）**：
+  - **统一 PTQ 引擎与对称 QDQ 导入**：支持 `minmax` / `percentile` / `entropy`（KL）/ `mse` 激活校准、`per_channel_mse` WP486 `[-127,+127]` 权重量化、逐层覆写、Bias Correction、CLE、`--sensitivity` 隔离敏感度扫描、对称 QAT/QDQ（`zero_point == 0`）导入、纯 Go JPG/PNG 预处理（`yolo` / `imagenet` / `raw-01` / `custom`）、`--dump-outputs`、单文件离线 SVG `quant_report.html` 与多轮 Diff 对比。
+  - **两级增量缓存与多核 OOC 并行**：新增 `L1` FP32 统计/直方图缓存 + `L2` 累积前缀哈希与二进制断点；新增 `ConvThreadPool` 卷积行并行与可选关闭的 OOC 多核并行（`--no-ooc`、`--ooc-mem-mb`、`ANF_OOC`、`ANF_OOC_MEM_MB`，默认开启，默认 512 MB 预算并在敏感度扫描超限自动回退低内存串行、在评估阶段按 `1.25×` FP32+INT8 限流）。严格保证 **`0.000E+00` 逐比特一致**（`test_ooc_bit_exact_parity()` 与真实 YOLOv5s 双基准验证）。
+  - **可复用 TUI 工作台（`pkg/workbench`）、持久配置与工程管理**：基于解耦的 `PagePlugin` / `ActionSpec` / `SplitTree` 重构 `anf tui`，提供 7 组顶栏/上下文菜单、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、`anf_compiler.proj.json`（`"tool": "anf-compiler"`）/ `.anfc.zip` / 软硬覆写保护 / `.history/` 滚动 Diff 快照、分层 JSONC 配置（`.anf/compiler_cfg.json`）、`inspected_sha256` 前置检查门禁、单步 A↔B 撤回/重做（`u`）、风险分级阈值、对数/差分/线性直方图、独立 **CPU 并行与 OOC** 选择器弹窗、内容感知内联 `Enter` 提示与表单内点击自动提交，以及反射反漂移测试护栏。
+  - **本地实测验证（`feat/quant-engineering`，Windows x64）**：
+    - C++17 静态核心（`local/core_build_mt`，0 警告）：空 `PATH` 下 **29/29** 单测全绿（含 `test_ooc_bit_exact_parity`、`cap64=PASS`、`0.000E+000`）。
+    - Go 前端：**10/10** 包单测全绿（含 `TestConfigSchemaReflectNoDrift`、`TestProjectManifestReflectNoDrift`、`TestAntiDriftContractsAndNewFeatures`、`TestInlineEditHintsAndAutoCommitOnClick`），`go vet` 0 警告，`scripts/check_compat.py --strict-all` OK（`v1.1.0`）。
+    - 真实 85 层 YOLOv5s 640×640 OOC 基准（`--no-cache`，`quant_profile.json` SHA-256 100% 一致且最大误差 `0.000E+00`）：`--sensitivity`（`512` MB）`24.338s → 9.941s`（**`2.45×`**），`--sensitivity`（`64` MB 回退）`25.069s`（`0.97×`），8 图 `percentile + BC`（`512` MB）`30.771s → 17.071s`（**`1.80×`**）。
+    - 真实 8 图 YOLOv5s 640×640 PTQ 消融（默认阈值、共享 `--cache-dir`）：`MinMax` `21.10 dB`（Cos `0.9961`，`1/11/73`），`Percentile 99.99` **`28.22 dB`**（Cos `0.9992`，Mean `17.70 dB`，Min `13.32 dB`，`11/61/13`，`fp32_hit` `6.06s`），`Entropy (KL)` `19.98 dB`，`MSE` `20.87 dB`，`Percentile 99.99 + BC` `21.50 dB`，`Percentile 99.99 + CLE + BC` `21.50 dB`。
+    - *待验证*：推送分支后的三平台 CI 交叉编译（Windows x64、Linux x86_64/arm64 `GLIBC <= 2.17`）与三平台 SHA-256 核对。
+- **文档（`docs/`）**：
+  - 新增双语开发者架构指南 [ANF_COMPILER_ARCHITECTURE.zh-CN.md](../compiler/ANF_COMPILER_ARCHITECTURE.zh-CN.md)（英文版 `ANF_COMPILER_ARCHITECTURE.md`），登记于双语根/模块 README，并同步更新 [ANF_COMPILER_MANUAL.zh-CN.md](../compiler/ANF_COMPILER_MANUAL.zh-CN.md) 与 [docs/compiler/README.zh-CN.md](../compiler/README.zh-CN.md) 中的新参数、TUI 工作流、OOC 基准与消融表。
+
 ## v1.1.0 (2026-12-28) — 300 MHz NPU、硬件检测头筛选（ST_COMPACT）、动态 LUT 换页与跨平台 CI
 
 基于 **ANF-ISA v1** 的首个次版本功能发布（自 `v1.0.0` 起包含 PR #5–#23）：将 KV260 NPU 工作频率提升至 **300 MHz**（理论峰值提升 20% 至 **`614.4 GOPS`**），以符合 Vivado 2023.2 安全子集的 SystemVerilog 接口/打包结构体重构内部总线，建成独立 XSim UVM 1.2 验证平台，新增可选的 PL 硬件检测头筛选（`ST_COMPACT`）与 PS 稀疏解码/NMS 后处理，引入 8 页 Belady 动态 LUT 换页及编译器融合优化，建立 `compat.json` 契约与四槽硬件指纹 CSR，移除内嵌 Web UI（`BREAKING CHANGE`），并实现三平台 CI 与自动发包（`GLIBC <= 2.17`）。
