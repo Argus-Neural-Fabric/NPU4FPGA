@@ -3,8 +3,10 @@ package tui
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
@@ -116,6 +118,37 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		AppName:      "ANF Compiler",
 		Loc:          loc,
 		AboutModalID: "about",
+		OnSave: func() tea.Cmd {
+			return m.SaveActiveProject()
+		},
+		ContextBadge: func(th workbench.Theme, maxW int) string {
+			base := s.ShortBase(s.ONNXPath)
+			if s.ONNXPath == "" {
+				base = ""
+			}
+			if s.ProjectName != "" {
+				if s.ProjectDirty {
+					label := "[" + s.ProjectName + "* Ctrl+S]"
+					if lipgloss.Width(label)+2 > maxW {
+						label = "[" + s.ProjectName + "*]"
+					}
+					pill := lipgloss.NewStyle().Background(th.Amber).Foreground(lipgloss.Color("#0f172a")).Bold(true).Render(" " + label + " ")
+					if base != "" && lipgloss.Width(label)+4+len(base) <= maxW+8 {
+						return pill + " " + lipgloss.NewStyle().Foreground(th.Muted).Render(workbench.Truncate(base, 18))
+					}
+					return pill
+				}
+				txt := "[" + s.ProjectName + "]"
+				if base != "" {
+					txt += " " + base
+				}
+				return lipgloss.NewStyle().Foreground(th.Muted).Render(workbench.Truncate(txt, maxW))
+			}
+			if base == "" {
+				return ""
+			}
+			return lipgloss.NewStyle().Foreground(th.Muted).Render(workbench.Truncate(base, 24))
+		},
 		ContextSummary: func() string {
 			base := s.ShortBase(s.ONNXPath)
 			if s.ONNXPath == "" {
@@ -138,7 +171,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 			return []workbench.MenuItemSpec{
 				{Key: 'n', Label: loc.T("menu.item.new_project"), Run: func() tea.Cmd { return openGlobal("new_project") }},
 				{Key: 'p', Label: loc.T("menu.item.open_project"), Run: func() tea.Cmd { return openGlobal("open_project") }},
-				{Key: 's', Label: loc.T("menu.item.save_project"), Run: func() tea.Cmd { return openGlobal("save_project") }},
+				{Key: 's', Label: loc.T("menu.item.save_project"), Detail: "Ctrl+S", Run: func() tea.Cmd { return openGlobal("save_project") }},
 				{Key: 'x', Label: loc.T("menu.item.export_project"), Run: func() tea.Cmd { return openGlobal("export_project") }},
 				{Key: 'o', Label: loc.T("menu.item.open_onnx"), Run: func() tea.Cmd { return openGlobal("onnx") }},
 				{Key: 'b', Label: loc.T("menu.item.open_bundle"), Run: func() tea.Cmd { return openGlobal("bundle") }},
@@ -199,6 +232,26 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					s.AutoSaveProject = !s.AutoSaveProject
 					return nil
 				}},
+				{Key: 'n', Label: loc.T("menu.item.cpu_threads"), Detail: func() string {
+					if s.Threads <= 0 {
+						return loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+					}
+					return loc.T("cpu.cores", map[string]any{"n": s.Threads})
+				}(), Run: func() tea.Cmd {
+					presets := []int{0, 1, 2, 4, 8, 16}
+					next := 0
+					for i, v := range presets {
+						if v == s.Threads {
+							next = presets[(i+1)%len(presets)]
+							break
+						}
+					}
+					s.Threads = next
+					if s.Client != nil {
+						s.Client.Threads = next
+					}
+					return nil
+				}},
 				{Key: 'c', Label: loc.T("menu.item.open_config_ws"), Detail: ".anf", Run: func() tea.Cmd {
 					return m.OpenConfigInEditor(false)
 				}},
@@ -229,6 +282,35 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 	m.WB.RegisterPage(m.compile)
 	m.WB.RegisterPage(m.analyze)
 	m.WB.RegisterPage(m.verify)
+
+	s.CheckPrereqInspect = func(onContinue func() tea.Cmd) bool {
+		if s.ONNXPath == "" {
+			return false
+		}
+		if s.InspectedSHA256 == "" && m.inspect.status == workbench.StatusPass {
+			m.inspect.status = workbench.StatusIdle
+		}
+		if m.inspect.Status() == workbench.StatusPass {
+			return false
+		}
+		m.openRiskModalButtons(
+			loc.T("flow.prereq_inspect_title"),
+			[]string{
+				loc.T("flow.prereq_inspect_body"),
+				"  ONNX : " + s.ONNXPath,
+			},
+			false,
+			[]riskModalButton{
+				{Label: loc.T("flow.btn_run_inspect_continue"), Run: func() tea.Cmd {
+					s.PendingAfterInspect = onContinue
+					return m.inspect.StartInspect()
+				}},
+				{Label: loc.T("project.btn_cancel")},
+			},
+		)
+		m.projState.riskCursor = 0 // Default to convenient 1-click "Run Inspect & Continue"
+		return true
+	}
 
 	m.WB.Bus().Subscribe("project.dirty", func(_ any) {
 		if m.Session.ProjectDir != "" && m.Session.AutoSaveProject {

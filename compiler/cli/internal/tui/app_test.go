@@ -1012,19 +1012,62 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 		t.Fatal("freshly saved project must not show dirty marker")
 	}
 	m.Session.MarkProjectDirty(m.WB)
-	if !strings.Contains(workbench.StripANSI(m.View()), "[Demo*]") {
-		t.Fatalf("expected dirty marker [Demo*] when Auto-Save is OFF, got:\n%s", workbench.StripANSI(m.View()))
+	if !strings.Contains(workbench.StripANSI(m.View()), "[Demo* Ctrl+S]") {
+		t.Fatalf("expected high-contrast dirty marker [Demo* Ctrl+S] when Auto-Save is OFF, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	// Global Ctrl+S clears dirty marker immediately without Auto-Save enabled
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "Demo*") {
+		t.Fatalf("expected global Ctrl+S to save project and clear dirty badge")
 	}
 	// Enable Auto-Save -> next mutation auto-writes and clears '*'
 	m.Session.AutoSaveProject = true
 	m.Session.VerifyAfterCompile = true
 	m.Session.MarkProjectDirty(m.WB)
-	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "[Demo*]") {
+	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "Demo*") {
 		t.Fatal("expected Auto-Save to persist project and clear dirty badge")
 	}
 	_, reloaded, _, err := project.LoadManifest(projDir)
 	if err != nil || !reloaded.Compile.VerifyAfterCompile {
 		t.Fatalf("expected auto-saved manifest to contain VerifyAfterCompile=true: %+v err=%v", reloaded, err)
+	}
+
+	// 4b. CPU threads setting (S -> n) cycles 0 -> 1 -> 2 -> 4 -> 8 -> 16 -> 0
+	if m.Session.Threads != 0 {
+		t.Fatalf("expected default Threads=0 (auto), got %d", m.Session.Threads)
+	}
+	m.Update(keyRune('S'))
+	m.Update(keyRune('n'))
+	if m.Session.Threads != 1 {
+		t.Fatalf("expected Threads=1 after S->n, got %d", m.Session.Threads)
+	}
+	m.Update(keyRune('S'))
+	m.Update(keyRune('n'))
+	if m.Session.Threads != 2 {
+		t.Fatalf("expected Threads=2 after second S->n, got %d", m.Session.Threads)
+	}
+
+	// 4c. Vivado prerequisite inspect gate & inspected_sha256 cache
+	fakeONNX := filepath.Join(projDir, "gate.onnx")
+	_ = os.WriteFile(fakeONNX, []byte("gate-model"), 0o644)
+	m.Session.SetONNXPath(fakeONNX)
+	m.inspect.status = workbench.StatusIdle
+	blocked := m.Session.CheckPrereqInspect(func() tea.Cmd { return nil })
+	if !blocked || !strings.Contains(workbench.StripANSI(m.View()), "前置步骤未完成") {
+		t.Fatalf("expected Vivado prerequisite inspect prompt modal, blocked=%v", blocked)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	// Save InspectedSHA256 matching fakeONNX -> reload marks inspect StatusPass (no prompt!)
+	hash, _ := project.FileSHA256(fakeONNX)
+	m.Session.InspectedSHA256 = hash
+	m.CreateOrSaveProject(projDir, "Demo", true)
+	m.inspect.status = workbench.StatusIdle
+	m.OpenProjectPath(projDir)
+	if m.inspect.Status() != workbench.StatusPass {
+		t.Fatalf("expected matching inspected_sha256 to restore Inspect StatusPass, got %v", m.inspect.Status())
+	}
+	if m.Session.CheckPrereqInspect(func() tea.Cmd { return nil }) {
+		t.Fatal("expected up-to-date inspected project to pass prerequisite gate without prompt")
 	}
 
 	// 5. 3-option .anfc.zip overwrite safeguard (timestamped new archive / overwrite+.bak / cancel)
@@ -1086,5 +1129,17 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 	if m.quantize.actMethod != "minmax" || len(m.quantize.overrides) != 0 {
 		t.Fatalf("expected Case B undo ('u') to restore Run 1 strategy (minmax, no overrides), got method=%s overrides=%+v",
 			m.quantize.actMethod, m.quantize.overrides)
+	}
+	if !m.quantize.undoIsRedo || !strings.Contains(workbench.StripANSI(m.View()), "重做(u)") {
+		t.Fatalf("expected A<->B ping-pong pill flipped to '重做(u)' after first undo")
+	}
+	// Second 'u' MUST redo back to Run 2 (percentile + override) and flip pill back to '撤回(u)'
+	m.Update(keyRune('u'))
+	if m.quantize.actMethod != "percentile" || len(m.quantize.overrides) != 1 {
+		t.Fatalf("expected second 'u' to redo Run 2 strategy, got method=%s overrides=%+v",
+			m.quantize.actMethod, m.quantize.overrides)
+	}
+	if m.quantize.undoIsRedo || !strings.Contains(workbench.StripANSI(m.View()), "撤回(u)") {
+		t.Fatalf("expected A<->B ping-pong pill flipped back to '撤回(u)' after redo")
 	}
 }

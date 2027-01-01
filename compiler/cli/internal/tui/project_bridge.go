@@ -106,6 +106,7 @@ func (m *Model) buildManifest(projectDir, name string) *project.Manifest {
 	if m.Session.ONNXPath != "" {
 		modRef.Path = project.RelOrClean(projectDir, m.Session.ONNXPath)
 		modRef.OriginalName = filepath.Base(m.Session.ONNXPath)
+		modRef.InspectedSHA256 = m.Session.InspectedSHA256
 		if h, err := project.FileSHA256(m.Session.ONNXPath); err == nil {
 			modRef.SHA256 = h
 		}
@@ -527,8 +528,16 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 		resolvedONNX := project.ResolvePath(projDir, man.Model.Path)
 		if _, err := os.Stat(resolvedONNX); err == nil {
 			m.Session.SetONNXPath(resolvedONNX)
+			m.inspect.status = workbench.StatusIdle
+			if man.Model.InspectedSHA256 != "" {
+				if curH, herr := project.FileSHA256(resolvedONNX); herr == nil && strings.EqualFold(curH, man.Model.InspectedSHA256) {
+					m.Session.InspectedSHA256 = man.Model.InspectedSHA256
+					m.inspect.status = workbench.StatusPass
+				}
+			}
 		} else {
 			m.Session.ClearONNXPath()
+			m.inspect.status = workbench.StatusIdle
 		}
 	}
 	if man.Compile.OutDir != "" {

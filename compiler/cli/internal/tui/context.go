@@ -69,12 +69,16 @@ type CompilerSession struct {
 	VerifyAfterCompile bool
 
 	// Active Project state
-	AutoSaveProject bool
-	ProjectDirty    bool
-	ProjectDir      string
-	ProjectName     string
-	ProjectManifest *project.Manifest
-	ProjectCompat   *project.CompatEval
+	AutoSaveProject     bool
+	ProjectDirty        bool
+	ProjectDir          string
+	ProjectName         string
+	ProjectManifest     *project.Manifest
+	ProjectCompat       *project.CompatEval
+	Threads             int // 0 = auto; 1..32 = explicit ANF_THREADS
+	InspectedSHA256     string
+	PendingAfterInspect func() tea.Cmd
+	CheckPrereqInspect  func(onContinue func() tea.Cmd) bool
 
 	// Modal editing state for Compat modal
 	CompatCursor int
@@ -163,6 +167,7 @@ func (s *CompilerSession) SetONNXPath(p string) {
 		s.ONNXPath = cleaned
 		s.ModelInfo = nil
 		s.CompatIssues = nil
+		s.InspectedSHA256 = ""
 	}
 	out := []string{cleaned}
 	for _, old := range s.RecentPaths {
@@ -178,6 +183,7 @@ func (s *CompilerSession) ClearONNXPath() {
 	s.ONNXPath = ""
 	s.ModelInfo = nil
 	s.CompatIssues = nil
+	s.InspectedSHA256 = ""
 }
 
 // FormatTargetLabel formats a target ID for human-readable display while preserving the raw ID.

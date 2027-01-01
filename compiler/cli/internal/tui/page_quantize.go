@@ -182,10 +182,12 @@ type QuantizePlugin struct {
 	calibCountFor  string
 	calibCountHint string
 
-	// 1-step strategy undo snapshots
+	// 1-step A<->B ping-pong strategy undo/redo snapshots
 	pendingStrategy   quantStrategySnapshot
 	committedStrategy quantStrategySnapshot
 	prevStrategy      quantStrategySnapshot
+	undoIsRedo        bool
+	pendingUndoToggle bool
 }
 
 type quantStrategySnapshot struct {
@@ -254,31 +256,65 @@ func strategyEqual(a, b quantStrategySnapshot) bool {
 	return true
 }
 
-// UndoLastStrategy performs a 1-step undo of either unrun local edits or the last completed quant strategy change,
-// immediately running an incremental re-quantize so disk quant_profile.json and Compile stay consistent.
+func (p *QuantizePlugin) canUndoOrRedo() bool {
+	if p.committedStrategy.valid && !strategyEqual(p.captureStrategy(), p.committedStrategy) {
+		return true
+	}
+	return p.prevStrategy.valid
+}
+
+func (p *QuantizePlugin) undoPillLabel() string {
+	loc := p.host.Loc()
+	if p.undoIsRedo && p.prevStrategy.valid {
+		return loc.T("action.redo_short")
+	}
+	return loc.T("action.undo_short")
+}
+
+// UndoLastStrategy performs A<->B ping-pong undo/redo of the most recent quantization strategy change
+// (or reverts unrun local edits), immediately running an incremental re-quantize so disk quant_profile.json
+// and Compile stay 100% consistent.
 func (p *QuantizePlugin) UndoLastStrategy() tea.Cmd {
+	loc := p.host.Loc()
 	// Case A: unrun local edits relative to the last completed run
 	if p.committedStrategy.valid && !strategyEqual(p.captureStrategy(), p.committedStrategy) {
 		p.applyStrategy(p.committedStrategy)
 		p.s.MarkProjectDirty(p.host)
-		p.host.Log(p.host.Loc().T("log.quant_undo_reverted"))
+		p.host.SetStatus("status.quant_undo_reverted")
+		p.host.Log(loc.T("log.quant_undo_reverted"))
 		return nil
 	}
-	// Case B: undo last completed strategy change and sync incrementally
+	// Case B: A<->B ping-pong undo/redo of the last completed strategy change
 	if p.prevStrategy.valid {
+		wasRedo := p.undoIsRedo
+		oldCommitted := p.committedStrategy
 		target := p.prevStrategy
 		p.applyStrategy(target)
-		p.prevStrategy = quantStrategySnapshot{}
-		p.pendingStrategy = target
 		p.s.MarkProjectDirty(p.host)
-		p.host.Log(p.host.Loc().T("log.quant_undo_running"))
-		if p.s != nil && p.s.Client != nil && p.s.ONNXPath != "" {
-			return p.StartQuantize()
+		if wasRedo {
+			p.host.SetStatus("status.quant_redo_running")
+			p.host.Log(loc.T("log.quant_redo_running"))
+		} else {
+			p.host.SetStatus("status.quant_undo_running")
+			p.host.Log(loc.T("log.quant_undo_running"))
 		}
+		if p.s != nil && p.s.Client != nil && p.s.ONNXPath != "" {
+			p.pendingUndoToggle = true
+			return p.startQuantizeInternal(false, true)
+		}
+		// Headless/test mode: swap A<->B immediately so repeated 'u' ping-pongs cleanly
+		p.prevStrategy = oldCommitted
 		p.committedStrategy = target
+		p.undoIsRedo = !wasRedo
+		if wasRedo {
+			p.host.SetStatus("status.quant_redo_done")
+		} else {
+			p.host.SetStatus("status.quant_undo_done")
+		}
 		return nil
 	}
-	p.host.Log(p.host.Loc().T("log.quant_undo_none"))
+	p.host.SetStatus("status.quant_undo_none")
+	p.host.Log(loc.T("log.quant_undo_none"))
 	return nil
 }
 
@@ -1028,6 +1064,10 @@ func (p *QuantizePlugin) StartQuantizeFull() tea.Cmd {
 }
 
 func (p *QuantizePlugin) startQuantize(forceFull bool) tea.Cmd {
+	return p.startQuantizeInternal(forceFull, false)
+}
+
+func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd {
 	p.cfgEdit = false
 	p.cfgBuf = ""
 	if p.s.ONNXPath == "" {
@@ -1037,6 +1077,13 @@ func (p *QuantizePlugin) startQuantize(forceFull bool) tea.Cmd {
 	if p.s.Client == nil {
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
+	}
+	if !fromUndo && p.s.CheckPrereqInspect != nil && p.s.CheckPrereqInspect(func() tea.Cmd { return p.startQuantizeInternal(forceFull, false) }) {
+		return nil
+	}
+	if !fromUndo {
+		p.pendingUndoToggle = false
+		p.undoIsRedo = false
 	}
 	if p.outDir == "" {
 		p.outDir = "./quant_out"
@@ -1272,7 +1319,17 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		} else {
 			p.status = workbench.StatusPass
 		}
-		p.host.SetStatus("status.quant_done")
+		if p.pendingUndoToggle {
+			p.undoIsRedo = !p.undoIsRedo
+			p.pendingUndoToggle = false
+			if p.undoIsRedo {
+				p.host.SetStatus("status.quant_undo_done")
+			} else {
+				p.host.SetStatus("status.quant_redo_done")
+			}
+		} else {
+			p.host.SetStatus("status.quant_done")
+		}
 		p.host.RefreshLayout()
 		p.host.FinishTask("quantize", nil, warn)
 	}
@@ -1772,6 +1829,7 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 		wRep := lipgloss.Width(loc.T("action.export_report")) + 3
 		wDiff := lipgloss.Width(loc.T("action.diff")) + 3
 		wSetup := lipgloss.Width(loc.T("action.setup_view")) + 3
+		wUndo := lipgloss.Width(p.undoPillLabel()) + 3
 		wRun := lipgloss.Width(loc.T("action.run")) + 3
 		cur := 0
 		switch {
@@ -1783,7 +1841,9 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			p.diffMode = !p.diffMode
 		case rx >= cur+wBind+wRep+1+wDiff+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1:
 			p.toggleConfigView()
-		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wRun+2:
+		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1:
+			return p.UndoLastStrategy()
+		case rx >= cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1 && rx < cur+wBind+wRep+1+wDiff+1+wSetup+1+wUndo+1+wRun+2:
 			return p.StartQuantize()
 		}
 		return nil
@@ -2371,8 +2431,13 @@ func (p *QuantizePlugin) renderSummaryStrip(w, h int) string {
 		line += " │ Δ " + fg(col, true).Render(fmt.Sprintf("%+.2fdB", d))
 	}
 
+	undoPill := workbench.MnemonicWithColors(p.undoPillLabel(), 'u', th.Dim, th.Dim, th.Dim, th.Dim, false)
+	if p.canUndoOrRedo() {
+		undoPill = workbench.Mnemonic(p.undoPillLabel(), 'u', th, p.undoIsRedo && p.prevStrategy.valid)
+	}
 	meta := strings.Join([]string{
 		workbench.Mnemonic(loc.T("action.run"), 'r', th, false),
+		undoPill,
 		workbench.Mnemonic(loc.T("action.setup_view"), 'o', th, false),
 		workbench.Mnemonic(loc.T("action.diff"), 'd', th, p.diffMode),
 		workbench.Mnemonic(loc.T("action.export_report"), 'e', th, false),

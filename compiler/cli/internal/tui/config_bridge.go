@@ -26,6 +26,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 	ascii := m.WB.ASCIIMode()
 	ign := m.Session.IgnoreCompat
 	autoSave := m.Session.AutoSaveProject
+	threads := m.Session.Threads
 	nav := m.WB.ShowNavigator()
 	logMode := workbench.ConsoleModeName(m.WB.ConsoleMode())
 	banner := m.home.BannerModeName()
@@ -47,6 +48,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 			ASCIIFallback:    &ascii,
 			IgnoreCompatGate: &ign,
 			AutoSaveProject:  &autoSave,
+			Threads:          &threads,
 		},
 		View: config.ViewConfig{
 			NavigatorPanel: &nav,
@@ -89,6 +91,12 @@ func (m *Model) ApplyPersistentConfig(res config.LoadResult) tea.Cmd {
 	}
 	if eff.Settings.AutoSaveProject != nil {
 		m.Session.AutoSaveProject = *eff.Settings.AutoSaveProject
+	}
+	if eff.Settings.Threads != nil {
+		m.Session.Threads = *eff.Settings.Threads
+		if m.Session.Client != nil {
+			m.Session.Client.Threads = *eff.Settings.Threads
+		}
 	}
 
 	if eff.View.NavigatorPanel != nil {

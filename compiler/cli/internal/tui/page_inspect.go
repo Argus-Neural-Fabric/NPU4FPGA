@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
 
@@ -104,9 +105,12 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	p.scroll = 0
 	if m.err != nil {
 		p.status = workbench.StatusFail
+		p.s.InspectedSHA256 = ""
+		p.s.PendingAfterInspect = nil
 		p.host.SetError(m.err.Error())
 		p.host.Log(p.host.Loc().T("error.generic", map[string]any{"msg": m.err.Error()}))
 		p.host.FinishTask("inspect", m.err, false)
+		p.host.Navigate("inspect")
 		return nil
 	}
 	p.s.ModelInfo = m.info
@@ -115,6 +119,8 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 	p.s.CompatIssues = issues
 	if len(issues) > 0 {
 		p.status = workbench.StatusWarn
+		p.s.InspectedSHA256 = ""
+		p.s.PendingAfterInspect = nil
 		msgStr := p.host.Loc().T("compat.fail_count", map[string]any{"count": len(issues)})
 		p.host.SetError(msgStr)
 		p.host.Log(msgStr)
@@ -126,13 +132,22 @@ func (p *InspectPlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 			}
 		}
 		p.host.FinishTask("inspect", nil, true)
+		p.host.Navigate("inspect")
 		return nil
 	}
 	p.status = workbench.StatusPass
+	if h, herr := project.FileSHA256(p.s.ONNXPath); herr == nil && h != p.s.InspectedSHA256 {
+		p.s.InspectedSHA256 = h
+		p.s.MarkProjectDirty(p.host)
+	}
 	p.host.SetStatus("status.ready")
 	p.host.SetError("")
 	p.host.Log(fmt.Sprintf("%s: %s (%v)", p.host.Loc().T("label.model_info"), p.s.ONNXPath, m.info["node_count"]))
 	p.host.FinishTask("inspect", nil, false)
+	if next := p.s.PendingAfterInspect; next != nil {
+		p.s.PendingAfterInspect = nil
+		return next()
+	}
 	return nil
 }
 
