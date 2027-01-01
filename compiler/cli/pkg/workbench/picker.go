@@ -209,18 +209,11 @@ func (p *PathPicker) geometry(viewW, viewH int) (mx, my, mw, mh, listH int) {
 	if mh < 12 {
 		mh = 12
 	}
-	listH = mh - 7
+	listH = mh - 6
 	if listH < 3 {
 		listH = 3
 	}
-	mx = (viewW - mw) / 2
-	my = (viewH - mh) / 2
-	if mx < 0 {
-		mx = 0
-	}
-	if my < 0 {
-		my = 0
-	}
+	mx, my = CenterBounds(viewW, viewH, mw, mh)
 	return
 }
 

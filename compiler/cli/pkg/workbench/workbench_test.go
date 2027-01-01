@@ -452,7 +452,7 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 			t.Fatalf("expected localized %q in PathPicker view:\n%s", want, view)
 		}
 	}
-	mx, my, mw, mh, _ := p.geometry(100, 30)
+	mx, my, mw, _, _ := p.geometry(100, 30)
 	// Click right-aligned [选择] tag on calib_imgs row -> confirms sub in ONE click!
 	subIdx := -1
 	for i, e := range p.Entries {
@@ -465,9 +465,22 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 	if !conf || sel != sub {
 		t.Fatalf("expected 1-click [选择] on directory row to confirm %q, got conf=%v sel=%q", sub, conf, sel)
 	}
-	// Click bottom [✓ 选择当前目录] button -> confirms root!
-	conf2, sel2, _ := p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: my + mh - 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
-	if !conf2 || sel2 != root {
-		t.Fatalf("expected clicking [✓ 选择当前目录] to confirm %q, got conf=%v sel=%q", root, conf2, sel2)
+	// Click bottom [✓ 选择当前目录] button at the EXACT rendered row across even (30) and odd (31) heights!
+	for _, vh := range []int{30, 31} {
+		v := StripANSI(p.View(100, vh, th, false))
+		btnRow := -1
+		for ri, ln := range strings.Split(v, "\n") {
+			if strings.Contains(ln, "[✓ 选择当前目录]") {
+				btnRow = ri
+				break
+			}
+		}
+		if btnRow < 0 {
+			t.Fatalf("H=%d: could not find rendered [✓ 选择当前目录] row:\n%s", vh, v)
+		}
+		conf2, sel2, _ := p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: btnRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, vh)
+		if !conf2 || sel2 != root {
+			t.Fatalf("H=%d: clicking exact rendered [✓ 选择当前目录] row (%d) expected %q, got conf=%v sel=%q", vh, btnRow, root, conf2, sel2)
+		}
 	}
 }
