@@ -37,6 +37,8 @@ type Config struct {
 	AboutModalID   string
 	CustomModals   []CustomModal
 	ContextSummary func() string
+	ContextBadge   func(th Theme, maxW int) string
+	OnSave         func() tea.Cmd
 }
 
 type topMenuDef struct {
@@ -180,6 +182,9 @@ func (w *Workbench) rebuildRegistry() {
 		ActionSpec{ID: "wb.toggle.ascii", Scope: "global", Key: "S->a", LabelKey: "menu.item.toggle_ascii", DescKey: "desc.toggle_ascii", Category: "settings", InHelp: true, Run: func() tea.Cmd { w.asciiMode = !w.asciiMode; return nil }},
 		ActionSpec{ID: "wb.quit", Scope: "global", Key: "Q", LabelKey: "menu.item.exit", DescKey: "desc.quit", Category: "file", InHelp: true, Run: func() tea.Cmd { w.cancelActiveTask(); return tea.Quit }},
 	)
+	if w.cfg.OnSave != nil {
+		w.reg.Add(ActionSpec{ID: "wb.save", Scope: "global", Key: "ctrl+s", LabelKey: "menu.item.save_project", DescKey: "desc.save_project", Category: "file", InHelp: true, Run: func() tea.Cmd { return w.cfg.OnSave() }})
+	}
 	for _, p := range w.plugins {
 		w.reg.Add(p.Actions()...)
 	}
@@ -853,6 +858,9 @@ func (w *Workbench) handleKey(msg tea.KeyMsg) tea.Cmd {
 		w.palette.Open()
 		return nil
 	}
+	if key == "ctrl+s" && w.cfg.OnSave != nil {
+		return w.cfg.OnSave()
+	}
 	// Check all visible top-bar menu uppercase mnemonics (including dynamic ContextMenu!)
 	if len(msg.Runes) == 1 {
 		r := msg.Runes[0]
@@ -1314,7 +1322,11 @@ func (w *Workbench) renderTopBar() string {
 		rightParts = append(rightParts, lipgloss.NewStyle().Foreground(th.Accent).Bold(true).Render(
 			fmt.Sprintf("%d %s", w.activeIdx+1, w.activePage().Title(w.cfg.Loc))))
 	}
-	if w.cfg.ContextSummary != nil {
+	if w.cfg.ContextBadge != nil {
+		if badge := strings.TrimSpace(w.cfg.ContextBadge(th, 38)); badge != "" {
+			rightParts = append(rightParts, badge)
+		}
+	} else if w.cfg.ContextSummary != nil {
 		if cs := strings.TrimSpace(w.cfg.ContextSummary()); cs != "" {
 			rightParts = append(rightParts, lipgloss.NewStyle().Foreground(th.Muted).Render(Truncate(cs, 24)))
 		}

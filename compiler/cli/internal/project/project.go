@@ -83,9 +83,10 @@ type CompilerMeta struct {
 
 // ModelRef stores a model reference (relative when possible) plus integrity hash.
 type ModelRef struct {
-	Path         string `json:"path,omitempty"`
-	SHA256       string `json:"sha256,omitempty"`
-	OriginalName string `json:"original_name,omitempty"`
+	Path            string `json:"path,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	InspectedSHA256 string `json:"inspected_sha256,omitempty"`
+	OriginalName    string `json:"original_name,omitempty"`
 }
 
 // LayerOverrideSpec mirrors one per-layer quantization override entry.
@@ -300,9 +301,10 @@ var knownProjectKeys = map[string]any{
 	},
 	"target": nil,
 	"model": map[string]any{
-		"path":          nil,
-		"sha256":        nil,
-		"original_name": nil,
+		"path":             nil,
+		"sha256":           nil,
+		"inspected_sha256": nil,
+		"original_name":    nil,
 	},
 	"quantize": map[string]any{
 		"out_dir":         nil,

@@ -117,6 +117,8 @@ func extractSubcommand(args []string) (string, []string) {
 		"-hw-manifest":           true,
 		"--param":                true,
 		"-param":                 true,
+		"--threads":              true,
+		"-threads":               true,
 	}
 
 	var flagArgs []string
@@ -235,6 +237,7 @@ func main() {
 	bundleDir := fs.String("bundle", "", "Bundle directory for analyze/verify/compat")
 	projectPath := fs.String("project", "", "Project directory, anf_compiler.proj.json, or .anfc.zip archive")
 	hwManifest := fs.String("hw-manifest", "", "Hardware fingerprint manifest (.hw_manifest.json)")
+	threadsFlag := fs.Int("threads", 0, "CPU worker threads for quantization (0=auto, 1..32)")
 	ignoreCompat := fs.Bool("ignore-compat", false, "Override compatibility gates with loud warnings")
 	asJSON := fs.Bool("json", false, "Print machine-readable JSON output")
 	showVerFlag := fs.Bool("version", false, "Print version information")
@@ -351,6 +354,13 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, loc.T("error.core_not_found"))
 		os.Exit(1)
+	}
+	if visited["threads"] {
+		if *threadsFlag >= 0 && *threadsFlag <= 32 {
+			client.Threads = *threadsFlag
+		}
+	} else if cfgRes.Effective.Settings.Threads != nil {
+		client.Threads = *cfgRes.Effective.Settings.Threads
 	}
 
 	switch sub {
@@ -744,6 +754,10 @@ func main() {
 		}
 		if visited["ascii"] {
 			model.SetASCIIMode(*asciiTUI)
+		}
+		if visited["threads"] && *threadsFlag >= 0 && *threadsFlag <= 32 {
+			model.Session.Threads = *threadsFlag
+			client.Threads = *threadsFlag
 		}
 		if *projectPath != "" {
 			_ = model.OpenProjectPath(*projectPath)

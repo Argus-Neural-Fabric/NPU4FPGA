@@ -19,6 +19,23 @@ import (
 // Client invokes the standalone native compiler core (anf-cc) via JSON/NDJSON subprocess protocol (zero CGO).
 type Client struct {
 	CoreBin string
+	Threads int // 0 = auto (hardware concurrency); 1..32 = explicit ANF_THREADS
+}
+
+func (c *Client) applyEnv(cmd *exec.Cmd) {
+	if c == nil || c.Threads <= 0 {
+		return
+	}
+	base := os.Environ()
+	env := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "ANF_THREADS=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, fmt.Sprintf("ANF_THREADS=%d", c.Threads))
+	cmd.Env = env
 }
 
 // SchemaDocument mirrors `anf-cc targets --json`.
@@ -246,6 +263,7 @@ func (c *Client) runJSON(ctx context.Context, args ...string) ([]byte, error) {
 		safeArgs[i] = sanitizeArg(a)
 	}
 	cmd := exec.CommandContext(ctx, c.CoreBin, safeArgs...)
+	c.applyEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -475,6 +493,7 @@ func (c *Client) CompileStream(ctx context.Context, req CompileRequest, onEvent 
 
 func (c *Client) runStream(ctx context.Context, args []string, onEvent func(CoreEvent)) (*CoreEvent, error) {
 	cmd := exec.CommandContext(ctx, c.CoreBin, args...)
+	c.applyEnv(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
