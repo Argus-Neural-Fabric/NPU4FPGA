@@ -238,6 +238,7 @@ func main() {
 	projectPath := fs.String("project", "", "Project directory, anf_compiler.proj.json, or .anfc.zip archive")
 	hwManifest := fs.String("hw-manifest", "", "Hardware fingerprint manifest (.hw_manifest.json)")
 	threadsFlag := fs.Int("threads", 0, "CPU worker threads for quantization (0=auto, 1..32)")
+	noOOCFlag := fs.Bool("no-ooc", false, "Disable OOC multi-core parallelism for sensitivity/multi-sample/solver stages")
 	ignoreCompat := fs.Bool("ignore-compat", false, "Override compatibility gates with loud warnings")
 	asJSON := fs.Bool("json", false, "Print machine-readable JSON output")
 	showVerFlag := fs.Bool("version", false, "Print version information")
@@ -361,6 +362,11 @@ func main() {
 		}
 	} else if cfgRes.Effective.Settings.Threads != nil {
 		client.Threads = *cfgRes.Effective.Settings.Threads
+	}
+	if visited["no-ooc"] {
+		client.OOCDisabled = *noOOCFlag
+	} else if cfgRes.Effective.Settings.OOCParallel != nil {
+		client.OOCDisabled = !*cfgRes.Effective.Settings.OOCParallel
 	}
 
 	switch sub {
@@ -758,6 +764,10 @@ func main() {
 		if visited["threads"] && *threadsFlag >= 0 && *threadsFlag <= 32 {
 			model.Session.Threads = *threadsFlag
 			client.Threads = *threadsFlag
+		}
+		if visited["no-ooc"] {
+			model.Session.OOCParallel = !*noOOCFlag
+			client.OOCDisabled = *noOOCFlag
 		}
 		if *projectPath != "" {
 			_ = model.OpenProjectPath(*projectPath)

@@ -1032,20 +1032,52 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 		t.Fatalf("expected auto-saved manifest to contain VerifyAfterCompile=true: %+v err=%v", reloaded, err)
 	}
 
-	// 4b. CPU threads setting (S -> n) cycles 0 -> 1 -> 2 -> 4 -> 8 -> 16 -> 0
-	if m.Session.Threads != 0 {
-		t.Fatalf("expected default Threads=0 (auto), got %d", m.Session.Threads)
+	// 4b. CPU threads & OOC floating modal (S -> n) opens cleanly with exact mouse hit-testing
+	if m.Session.Threads != 0 || !m.Session.OOCParallel {
+		t.Fatalf("expected default Threads=0 (auto) and OOCParallel=true, got threads=%d ooc=%v", m.Session.Threads, m.Session.OOCParallel)
 	}
-	m.Update(keyRune('S'))
-	m.Update(keyRune('n'))
-	if m.Session.Threads != 1 {
-		t.Fatalf("expected Threads=1 after S->n, got %d", m.Session.Threads)
+	for _, h := range []int{42, 43} {
+		m.Update(tea.WindowSizeMsg{Width: 120, Height: h})
+		m.Update(keyRune('S'))
+		m.Update(keyRune('n'))
+		mw, mh := threadsModalSize(120, h)
+		mx, my := workbench.CenterBounds(120, h, mw, mh)
+		if !strings.Contains(workbench.StripANSI(m.View()), "CPU 并行与 OOC 设置") {
+			t.Fatalf("H=%d: expected CPU threads & OOC modal to open", h)
+		}
+		// Click preset row 3 (4 cores) -> relY == 3
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 3, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if m.Session.Threads != 4 {
+			t.Fatalf("H=%d: expected clicking preset 4 row to set Threads=4, got %d", h, m.Session.Threads)
+		}
+		// Click OOC toggle row -> relY == 8
+		prevOOC := m.Session.OOCParallel
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if m.Session.OOCParallel == prevOOC {
+			t.Fatalf("H=%d: expected clicking OOC row to toggle OOCParallel", h)
+		}
+		// Toggle back on via keyboard 'o'
+		m.Update(keyRune('o'))
+		if m.Session.OOCParallel != prevOOC {
+			t.Fatalf("H=%d: expected 'o' to toggle OOCParallel back", h)
+		}
+		// Click custom row (relY == 6), type "12", Enter
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		m.Update(keyRune('1'))
+		m.Update(keyRune('2'))
+		m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if m.Session.Threads != 12 {
+			t.Fatalf("H=%d: expected custom input '12' to set Threads=12, got %d", h, m.Session.Threads)
+		}
+		// Click Done/Close row (relY == 10)
+		m.Update(tea.MouseMsg{X: mx + 6, Y: my + 1 + 10, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if strings.Contains(workbench.StripANSI(m.View()), "CPU 并行与 OOC 设置") {
+			t.Fatalf("H=%d: expected clicking Done row to close modal", h)
+		}
 	}
-	m.Update(keyRune('S'))
-	m.Update(keyRune('n'))
-	if m.Session.Threads != 2 {
-		t.Fatalf("expected Threads=2 after second S->n, got %d", m.Session.Threads)
-	}
+	// Restore auto (0) for subsequent checks
+	m.Session.Threads = 0
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
 
 	// 4c. Vivado prerequisite inspect gate & inspected_sha256 cache
 	fakeONNX := filepath.Join(projDir, "gate.onnx")

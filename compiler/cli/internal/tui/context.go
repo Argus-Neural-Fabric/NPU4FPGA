@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -75,7 +76,8 @@ type CompilerSession struct {
 	ProjectName         string
 	ProjectManifest     *project.Manifest
 	ProjectCompat       *project.CompatEval
-	Threads             int // 0 = auto; 1..32 = explicit ANF_THREADS
+	Threads             int  // 0 = auto; 1..32 = explicit ANF_THREADS
+	OOCParallel         bool // true (default) = ANF_OOC=1; false = ANF_OOC=0
 	InspectedSHA256     string
 	PendingAfterInspect func() tea.Cmd
 	CheckPrereqInspect  func(onContinue func() tea.Cmd) bool
@@ -84,6 +86,11 @@ type CompilerSession struct {
 	CompatCursor int
 	CompatEdit   bool
 	CompatBuf    string
+
+	// Modal editing state for CPU Threads & OOC modal
+	ThreadsCursor int
+	ThreadsEdit   bool
+	ThreadsBuf    string
 }
 
 func (s *CompilerSession) CurrentTarget() *coreclient.TargetSchema {
@@ -484,6 +491,231 @@ func (s *CompilerSession) AboutModal(host workbench.WorkbenchHost) workbench.Cus
 				fg(th.Dim, false).Render("Esc / Enter"),
 			}
 			box := workbench.TitledBox(s.Loc.T("menu.item.about"), "Esc", strings.Join(lines, "\n"), mw, len(lines)+2, true, th, ascii)
+			return workbench.CenterOverlay(box, w, h)
+		},
+	}
+}
+
+func threadsModalSize(w, h int) (mw, mh int) {
+	mw = minInt(68, maxInt(48, w-6))
+	mh = 14 // 12 body lines + 2 border rows
+	if mh > h-2 {
+		mh = maxInt(10, h-2)
+	}
+	return mw, mh
+}
+
+// ThreadsModal returns a floating selector modal for CPU worker threads and OOC parallelism.
+func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.CustomModal {
+	presets := []int{0, 1, 2, 4, 8, 16}
+	const itemCount = 9 // 0..5 presets, 6 custom, 7 OOC toggle, 8 done
+
+	syncClient := func() {
+		if s.Client != nil {
+			s.Client.Threads = s.Threads
+			s.Client.OOCDisabled = !s.OOCParallel
+		}
+	}
+	applyThreads := func(n int) {
+		if n < 0 {
+			n = 0
+		}
+		if n > 32 {
+			n = 32
+		}
+		s.Threads = n
+		syncClient()
+		if n <= 0 {
+			host.Log("CPU threads set to auto (" + strconv.Itoa(runtime.NumCPU()) + " logical cores)")
+		} else {
+			host.Log("CPU threads set to " + strconv.Itoa(n))
+		}
+	}
+	toggleOOC := func() {
+		s.OOCParallel = !s.OOCParallel
+		syncClient()
+		if s.OOCParallel {
+			host.Log("OOC multi-core parallelism: ON")
+		} else {
+			host.Log("OOC multi-core parallelism: OFF (low-RAM reference mode)")
+		}
+	}
+	activateItem := func(idx int) {
+		s.ThreadsCursor = idx
+		switch {
+		case idx >= 0 && idx < len(presets):
+			s.ThreadsEdit = false
+			applyThreads(presets[idx])
+		case idx == 6:
+			s.ThreadsEdit = true
+			s.ThreadsBuf = ""
+		case idx == 7:
+			toggleOOC()
+		case idx == 8:
+			s.ThreadsEdit = false
+			host.CloseModal()
+		}
+	}
+
+	return workbench.CustomModal{
+		ID: "threads",
+		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
+			switch msg.Button {
+			case tea.MouseButtonWheelUp:
+				if !s.ThreadsEdit && s.ThreadsCursor > 0 {
+					s.ThreadsCursor--
+				}
+				return nil
+			case tea.MouseButtonWheelDown:
+				if !s.ThreadsEdit && s.ThreadsCursor < itemCount-1 {
+					s.ThreadsCursor++
+				}
+				return nil
+			}
+			if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+				return nil
+			}
+			mw, mh := threadsModalSize(w, h)
+			mx, my := workbench.CenterBounds(w, h, mw, mh)
+			// Click outside closes modal
+			if msg.X < mx || msg.X >= mx+mw || msg.Y < my || msg.Y >= my+mh {
+				s.ThreadsEdit = false
+				host.CloseModal()
+				return nil
+			}
+			// Top-right Esc label on border row
+			if msg.Y == my && msg.X >= mx+mw-7 {
+				s.ThreadsEdit = false
+				host.CloseModal()
+				return nil
+			}
+			relY := msg.Y - (my + 1)
+			switch {
+			case relY >= 0 && relY <= 5:
+				activateItem(relY)
+			case relY == 6:
+				activateItem(6)
+			case relY == 8:
+				activateItem(7)
+			case relY == 10:
+				activateItem(8)
+			}
+			return nil
+		},
+		HandleKey: func(msg tea.KeyMsg) (bool, tea.Cmd) {
+			if s.ThreadsEdit {
+				switch msg.Type {
+				case tea.KeyEsc:
+					s.ThreadsEdit = false
+					return true, nil
+				case tea.KeyEnter:
+					raw := strings.TrimSpace(s.ThreadsBuf)
+					if raw == "0" {
+						applyThreads(0)
+					} else if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 32 {
+						applyThreads(n)
+					}
+					s.ThreadsEdit = false
+					return true, nil
+				case tea.KeyBackspace, tea.KeyDelete:
+					if len(s.ThreadsBuf) > 0 {
+						s.ThreadsBuf = s.ThreadsBuf[:len(s.ThreadsBuf)-1]
+					}
+					return true, nil
+				case tea.KeyRunes:
+					for _, r := range msg.Runes {
+						if r >= '0' && r <= '9' && len(s.ThreadsBuf) < 2 {
+							s.ThreadsBuf += string(r)
+						}
+					}
+					return true, nil
+				}
+				return true, nil
+			}
+			switch msg.String() {
+			case "esc", "q":
+				host.CloseModal()
+			case "up", "k":
+				if s.ThreadsCursor > 0 {
+					s.ThreadsCursor--
+				}
+			case "down", "j":
+				if s.ThreadsCursor < itemCount-1 {
+					s.ThreadsCursor++
+				}
+			case "enter", " ":
+				activateItem(s.ThreadsCursor)
+			case "o":
+				toggleOOC()
+			}
+			return true, nil
+		},
+		Render: func(w, h int, th workbench.Theme, ascii bool) string {
+			mw, mh := threadsModalSize(w, h)
+			innerW := mw - 4
+			selMark := func(active bool) string {
+				if active {
+					return "●"
+				}
+				return "○"
+			}
+			styleRow := func(idx int, text string, active bool) string {
+				prefix := "  "
+				if s.ThreadsCursor == idx {
+					prefix = "▸ "
+				}
+				line := workbench.PadRight(workbench.Truncate(prefix+text, innerW), innerW)
+				if s.ThreadsCursor == idx {
+					return lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(line)
+				}
+				if active {
+					return fg(th.Accent, true).Render(line)
+				}
+				return fg(th.Text, false).Render(line)
+			}
+
+			lines := make([]string, 0, 12)
+			for i, p := range presets {
+				isAct := (s.Threads == p) || (p == 0 && s.Threads <= 0)
+				label := s.Loc.T("cpu.cores", map[string]any{"n": p})
+				if p == 0 {
+					label = s.Loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+				}
+				lines = append(lines, styleRow(i, selMark(isAct)+" "+label, isAct))
+			}
+
+			customActive := s.Threads > 0 && s.Threads != 1 && s.Threads != 2 && s.Threads != 4 && s.Threads != 8 && s.Threads != 16
+			customVal := "-"
+			if s.ThreadsEdit {
+				customVal = s.ThreadsBuf + "▏"
+			} else if customActive {
+				customVal = strconv.Itoa(s.Threads)
+			}
+			customText := fmt.Sprintf("%s %s : %s", selMark(customActive), s.Loc.T("cpu.custom_label"), customVal)
+			if s.ThreadsEdit {
+				customText += "  (" + s.Loc.T("cpu.custom_hint") + ")"
+			}
+			lines = append(lines, styleRow(6, customText, customActive))
+
+			sepChar := "─"
+			if ascii {
+				sepChar = "-"
+			}
+			lines = append(lines, fg(th.Border, false).Render(strings.Repeat(sepChar, innerW)))
+
+			oocState := s.Loc.T("cpu.ooc_state_off")
+			if s.OOCParallel {
+				oocState = s.Loc.T("cpu.ooc_state_on")
+			}
+			oocLine := fmt.Sprintf("%s : %s", s.Loc.T("cpu.ooc_label"), oocState)
+			lines = append(lines, styleRow(7, oocLine, s.OOCParallel))
+			lines = append(lines, fg(th.Dim, false).Render(workbench.Truncate("  "+s.Loc.T("cpu.ooc_desc"), innerW)))
+
+			doneText := "[✓ " + s.Loc.T("cpu.btn_done") + "]"
+			lines = append(lines, styleRow(8, doneText, false))
+			lines = append(lines, fg(th.Dim, false).Render(workbench.Truncate("  "+s.Loc.T("cpu.modal_hint"), innerW)))
+
+			box := workbench.TitledBox(s.Loc.T("cpu.modal_title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
 			return workbench.CenterOverlay(box, w, h)
 		},
 	}

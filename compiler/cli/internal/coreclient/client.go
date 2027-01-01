@@ -18,23 +18,31 @@ import (
 
 // Client invokes the standalone native compiler core (anf-cc) via JSON/NDJSON subprocess protocol (zero CGO).
 type Client struct {
-	CoreBin string
-	Threads int // 0 = auto (hardware concurrency); 1..32 = explicit ANF_THREADS
+	CoreBin     string
+	Threads     int  // 0 = auto (hardware concurrency); 1..32 = explicit ANF_THREADS
+	OOCDisabled bool // false (default) = ANF_OOC=1; true = ANF_OOC=0
 }
 
 func (c *Client) applyEnv(cmd *exec.Cmd) {
-	if c == nil || c.Threads <= 0 {
+	if c == nil {
 		return
 	}
 	base := os.Environ()
-	env := make([]string, 0, len(base)+1)
+	env := make([]string, 0, len(base)+2)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "ANF_THREADS=") {
+		if strings.HasPrefix(kv, "ANF_THREADS=") || strings.HasPrefix(kv, "ANF_OOC=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, fmt.Sprintf("ANF_THREADS=%d", c.Threads))
+	if c.Threads > 0 {
+		env = append(env, fmt.Sprintf("ANF_THREADS=%d", c.Threads))
+	}
+	if c.OOCDisabled {
+		env = append(env, "ANF_OOC=0")
+	} else {
+		env = append(env, "ANF_OOC=1")
+	}
 	cmd.Env = env
 }
 

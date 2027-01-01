@@ -41,6 +41,7 @@ type SettingsConfig struct {
 	IgnoreCompatGate *bool   `json:"ignore_compat_gate"`
 	AutoSaveProject  *bool   `json:"auto_save_project"`
 	Threads          *int    `json:"threads"`
+	OOCParallel      *bool   `json:"ooc_parallel"`
 }
 
 // ViewConfig corresponds to the top-bar View menu and Home banner contextual menu.
@@ -206,6 +207,7 @@ var knownSchemaMap = map[string]any{
 		"ignore_compat_gate": nil,
 		"auto_save_project":  nil,
 		"threads":            nil,
+		"ooc_parallel":       nil,
 	},
 	"view": map[string]any{
 		"navigator_panel": nil,
@@ -356,6 +358,7 @@ func mergeConfig(dst *CompilerConfig, src *CompilerConfig) {
 	mergeBool(&dst.Settings.IgnoreCompatGate, src.Settings.IgnoreCompatGate)
 	mergeBool(&dst.Settings.AutoSaveProject, src.Settings.AutoSaveProject)
 	mergeInt(&dst.Settings.Threads, src.Settings.Threads)
+	mergeBool(&dst.Settings.OOCParallel, src.Settings.OOCParallel)
 
 	mergeBool(&dst.View.NavigatorPanel, src.View.NavigatorPanel)
 	mergeStr(&dst.View.LogDrawerMode, src.View.LogDrawerMode)
@@ -442,7 +445,8 @@ func RenderTemplate(cfg *CompilerConfig) []byte {
 	fmt.Fprintf(&b, "    \"ascii_fallback\": %s,     // ASCII 兼容模式 (ascii fallback): true | false\n", fmtBool(c.Settings.ASCIIFallback))
 	fmt.Fprintf(&b, "    \"ignore_compat_gate\": %s, // 忽略兼容门禁 (ignore compat gate): true | false\n", fmtBool(c.Settings.IgnoreCompatGate))
 	fmt.Fprintf(&b, "    \"auto_save_project\": %s,  // 自动保存工程 (auto-save project): true | false\n", fmtBool(c.Settings.AutoSaveProject))
-	fmt.Fprintf(&b, "    \"threads\": %s             // CPU 并行线程数 (threads): 0=自动 | 1..32\n", fmtInt(c.Settings.Threads))
+	fmt.Fprintf(&b, "    \"threads\": %s,            // CPU 并行线程数 (threads): 0=自动 | 1..32\n", fmtInt(c.Settings.Threads))
+	fmt.Fprintf(&b, "    \"ooc_parallel\": %s        // OOC 多核并行 (OOC parallel, 敏感度/多样本/求解器): true | false (默认 true)\n", fmtBool(c.Settings.OOCParallel))
 	b.WriteString("  },\n\n")
 
 	b.WriteString("  // 视图 (View) & 首页横幅 (Home Banner)\n")

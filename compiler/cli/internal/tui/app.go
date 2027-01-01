@@ -43,6 +43,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		OutDir:          initialOut,
 		Params:          make(map[string]any),
 		CompatBundleDir: initialOut,
+		OOCParallel:     client == nil || !client.OOCDisabled,
 	}
 	if initialONNX != "" {
 		s.SetONNXPath(initialONNX)
@@ -233,23 +234,18 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					return nil
 				}},
 				{Key: 'n', Label: loc.T("menu.item.cpu_threads"), Detail: func() string {
-					if s.Threads <= 0 {
-						return loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+					thTxt := loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+					if s.Threads > 0 {
+						thTxt = loc.T("cpu.cores", map[string]any{"n": s.Threads})
 					}
-					return loc.T("cpu.cores", map[string]any{"n": s.Threads})
+					oocTxt := loc.T("cpu.ooc_off")
+					if s.OOCParallel {
+						oocTxt = loc.T("cpu.ooc_on")
+					}
+					return thTxt + "·" + oocTxt
 				}(), Run: func() tea.Cmd {
-					presets := []int{0, 1, 2, 4, 8, 16}
-					next := 0
-					for i, v := range presets {
-						if v == s.Threads {
-							next = presets[(i+1)%len(presets)]
-							break
-						}
-					}
-					s.Threads = next
-					if s.Client != nil {
-						s.Client.Threads = next
-					}
+					s.ThreadsEdit = false
+					m.WB.OpenCustomModal("threads")
 					return nil
 				}},
 				{Key: 'c', Label: loc.T("menu.item.open_config_ws"), Detail: ".anf", Run: func() tea.Cmd {
@@ -275,6 +271,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 
 	m.WB.RegisterModal(s.CompatModal(m.WB))
 	m.WB.RegisterModal(s.AboutModal(m.WB))
+	m.WB.RegisterModal(s.ThreadsModal(m.WB))
 	m.registerProjectModals()
 	m.WB.RegisterPage(m.home)
 	m.WB.RegisterPage(m.inspect)

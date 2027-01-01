@@ -27,6 +27,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 	ign := m.Session.IgnoreCompat
 	autoSave := m.Session.AutoSaveProject
 	threads := m.Session.Threads
+	oocPar := m.Session.OOCParallel
 	nav := m.WB.ShowNavigator()
 	logMode := workbench.ConsoleModeName(m.WB.ConsoleMode())
 	banner := m.home.BannerModeName()
@@ -49,6 +50,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 			IgnoreCompatGate: &ign,
 			AutoSaveProject:  &autoSave,
 			Threads:          &threads,
+			OOCParallel:      &oocPar,
 		},
 		View: config.ViewConfig{
 			NavigatorPanel: &nav,
@@ -96,6 +98,12 @@ func (m *Model) ApplyPersistentConfig(res config.LoadResult) tea.Cmd {
 		m.Session.Threads = *eff.Settings.Threads
 		if m.Session.Client != nil {
 			m.Session.Client.Threads = *eff.Settings.Threads
+		}
+	}
+	if eff.Settings.OOCParallel != nil {
+		m.Session.OOCParallel = *eff.Settings.OOCParallel
+		if m.Session.Client != nil {
+			m.Session.Client.OOCDisabled = !*eff.Settings.OOCParallel
 		}
 	}
 
