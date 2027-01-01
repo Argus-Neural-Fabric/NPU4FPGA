@@ -112,10 +112,12 @@ func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec {
 						"Auto-bound latest quant profile for Compile: {path}",
 						map[string]any{"path": p.s.LatestQuantProfile}))
 				}
+				p.s.MarkProjectDirty(p.host)
 				return nil
 			}},
 			{Key: 'm', Label: loc.T("menu.item.profile_manual"), Checked: &isManual, Run: func() tea.Cmd {
 				p.profilePolicy = profilePolicyKeepManual
+				p.s.MarkProjectDirty(p.host)
 				return nil
 			}},
 			{Key: 'q', Label: loc.T("menu.item.profile_pick"), Run: func() tea.Cmd {
@@ -124,6 +126,7 @@ func (p *CompilePlugin) ContextMenu() *workbench.ContextMenuSpec {
 			}},
 			{Key: 'x', Label: loc.T("menu.item.profile_clear"), Run: func() tea.Cmd {
 				p.s.Params["quant_profile"] = ""
+				p.s.MarkProjectDirty(p.host)
 				return nil
 			}},
 		},
@@ -139,8 +142,8 @@ func (p *CompilePlugin) Actions() []workbench.ActionSpec {
 		{ID: "compile.onnx", Scope: "page:compile", Key: "p", MenuRune: 'p', LabelKey: "action.path", DescKey: "desc.open_onnx", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickONNX(); return nil }},
 		{ID: "compile.profile", Scope: "page:compile", Key: "q", MenuRune: 'q', LabelKey: "action.bind_compile", DescKey: "desc.compile_profile", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickProfile(); return nil }},
 		{ID: "compile.out", Scope: "page:compile", Key: "o", MenuRune: 'o', LabelKey: "label.out_dir", DescKey: "desc.compile_out", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.pickOut(); return nil }},
-		{ID: "compile.verify", Scope: "page:compile", Key: "v", MenuRune: 'v', LabelKey: "param.verify.label", DescKey: "desc.compile_verify", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile; return nil }},
-		{ID: "compile.reset", Scope: "page:compile", Key: "x", MenuRune: 'x', LabelKey: "action.reset", DescKey: "desc.compile_reset", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.ResetParamsFromSchema(); p.cursor = 0; return nil }},
+		{ID: "compile.verify", Scope: "page:compile", Key: "v", MenuRune: 'v', LabelKey: "param.verify.label", DescKey: "desc.compile_verify", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.VerifyAfterCompile = !p.s.VerifyAfterCompile; p.s.MarkProjectDirty(p.host); return nil }},
+		{ID: "compile.reset", Scope: "page:compile", Key: "x", MenuRune: 'x', LabelKey: "action.reset", DescKey: "desc.compile_reset", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.s.ResetParamsFromSchema(); p.cursor = 0; p.s.MarkProjectDirty(p.host); return nil }},
 	}
 }
 

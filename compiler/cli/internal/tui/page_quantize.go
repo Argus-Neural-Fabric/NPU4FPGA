@@ -181,6 +181,105 @@ type QuantizePlugin struct {
 	// Cached sample count label for calibPath directory
 	calibCountFor  string
 	calibCountHint string
+
+	// 1-step strategy undo snapshots
+	pendingStrategy   quantStrategySnapshot
+	committedStrategy quantStrategySnapshot
+	prevStrategy      quantStrategySnapshot
+}
+
+type quantStrategySnapshot struct {
+	valid          bool
+	actMethod      string
+	percentile     float64
+	weightMethod   string
+	maxSamples     int
+	biasCorrection bool
+	cle            bool
+	sensitivity    bool
+	overrides      map[string]layerOverrideDraft
+}
+
+func cloneOverrides(src map[string]layerOverrideDraft) map[string]layerOverrideDraft {
+	dst := make(map[string]layerOverrideDraft, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (p *QuantizePlugin) captureStrategy() quantStrategySnapshot {
+	return quantStrategySnapshot{
+		valid:          true,
+		actMethod:      p.actMethod,
+		percentile:     p.percentile,
+		weightMethod:   p.weightMethod,
+		maxSamples:     p.maxSamples,
+		biasCorrection: p.biasCorrection,
+		cle:            p.cle,
+		sensitivity:    p.sensitivity,
+		overrides:      cloneOverrides(p.overrides),
+	}
+}
+
+func (p *QuantizePlugin) applyStrategy(snap quantStrategySnapshot) {
+	p.actMethod = snap.actMethod
+	p.percentile = snap.percentile
+	p.weightMethod = snap.weightMethod
+	p.maxSamples = snap.maxSamples
+	p.biasCorrection = snap.biasCorrection
+	p.cle = snap.cle
+	p.sensitivity = snap.sensitivity
+	p.overrides = cloneOverrides(snap.overrides)
+}
+
+func strategyEqual(a, b quantStrategySnapshot) bool {
+	if a.valid != b.valid ||
+		a.actMethod != b.actMethod ||
+		a.percentile != b.percentile ||
+		a.weightMethod != b.weightMethod ||
+		a.maxSamples != b.maxSamples ||
+		a.biasCorrection != b.biasCorrection ||
+		a.cle != b.cle ||
+		a.sensitivity != b.sensitivity ||
+		len(a.overrides) != len(b.overrides) {
+		return false
+	}
+	for k, va := range a.overrides {
+		vb, ok := b.overrides[k]
+		if !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// UndoLastStrategy performs a 1-step undo of either unrun local edits or the last completed quant strategy change,
+// immediately running an incremental re-quantize so disk quant_profile.json and Compile stay consistent.
+func (p *QuantizePlugin) UndoLastStrategy() tea.Cmd {
+	// Case A: unrun local edits relative to the last completed run
+	if p.committedStrategy.valid && !strategyEqual(p.captureStrategy(), p.committedStrategy) {
+		p.applyStrategy(p.committedStrategy)
+		p.s.MarkProjectDirty(p.host)
+		p.host.Log(p.host.Loc().T("log.quant_undo_reverted"))
+		return nil
+	}
+	// Case B: undo last completed strategy change and sync incrementally
+	if p.prevStrategy.valid {
+		target := p.prevStrategy
+		p.applyStrategy(target)
+		p.prevStrategy = quantStrategySnapshot{}
+		p.pendingStrategy = target
+		p.s.MarkProjectDirty(p.host)
+		p.host.Log(p.host.Loc().T("log.quant_undo_running"))
+		if p.s != nil && p.s.Client != nil && p.s.ONNXPath != "" {
+			return p.StartQuantize()
+		}
+		p.committedStrategy = target
+		return nil
+	}
+	p.host.Log(p.host.Loc().T("log.quant_undo_none"))
+	return nil
 }
 
 type riskThresholds struct {
@@ -684,6 +783,12 @@ func (p *QuantizePlugin) ApplyProjectSpec(projectDir string, spec project.Quanti
 	if p.crossVersionBaseline {
 		p.prevReport = p.report
 	}
+	if p.report != nil {
+		p.committedStrategy = p.captureStrategy()
+	} else {
+		p.committedStrategy = quantStrategySnapshot{}
+	}
+	p.prevStrategy = quantStrategySnapshot{}
 }
 func (p *QuantizePlugin) HasBlockingInput() bool {
 	return p.ovrOpen || p.riskOpen || p.histOpen || p.searchMode || p.cfgEdit
@@ -714,6 +819,8 @@ func (p *QuantizePlugin) SetReport(rep *quantreport.Report) {
 	p.chartPan = 0
 	if rep != nil {
 		p.showConfig = false
+		p.committedStrategy = p.captureStrategy()
+		p.prevStrategy = quantStrategySnapshot{}
 		if rep.Summary.HighRiskCount > 0 {
 			p.status = workbench.StatusWarn
 		} else {
@@ -756,7 +863,8 @@ func (p *QuantizePlugin) Actions() []workbench.ActionSpec {
 		{ID: "quant.risk.thresholds", Scope: "page:quantize", Key: "t", MenuRune: 't', LabelKey: "action.risk_thresholds", DescKey: "desc.risk_thresholds", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.openRiskModal(); return nil }},
 		{ID: "quant.export", Scope: "page:quantize", Key: "e", MenuRune: 'e', LabelKey: "action.export_report", DescKey: "desc.quant_export", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.exportReport(); return nil }},
 		{ID: "quant.bind", Scope: "page:quantize", Key: "b", MenuRune: 'b', LabelKey: "action.bind_compile", DescKey: "desc.quant_bind", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.bindToCompile(); return nil }},
-		{ID: "quant.clear_ovr", Scope: "page:quantize", Key: "x", MenuRune: 'x', LabelKey: "menu.item.clear_overrides", DescKey: "desc.quant_clear_ovr", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
+		{ID: "quant.undo", Scope: "page:quantize", Key: "u", MenuRune: 'u', LabelKey: "action.undo_strategy", DescKey: "desc.quant_undo", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { return p.UndoLastStrategy() }},
+		{ID: "quant.clear_ovr", Scope: "page:quantize", Key: "x", MenuRune: 'x', LabelKey: "menu.item.clear_overrides", DescKey: "desc.quant_clear_ovr", Category: "page", InEditMenu: true, InHelp: true, Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); p.s.MarkProjectDirty(p.host); return nil }},
 		{ID: "quant.chart.zoomin", Scope: "pane:quant_sqnr", Key: "+", LabelKey: "action.chart_zoom_in", DescKey: "desc.chart_zoom", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.zoomChart(1); return nil }},
 		{ID: "quant.chart.zoomout", Scope: "pane:quant_sqnr", Key: "-", LabelKey: "action.chart_zoom_out", DescKey: "desc.chart_zoom", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.zoomChart(-1); return nil }},
 		{ID: "quant.chart.reset", Scope: "pane:quant_sqnr", Key: "0", LabelKey: "action.chart_reset", DescKey: "desc.chart_reset", Category: "chart", InHelp: true, Run: func() tea.Cmd { p.chartZoom = 1; p.chartPan = 0; return nil }},
@@ -785,7 +893,8 @@ func (p *QuantizePlugin) ContextMenu() *workbench.ContextMenuSpec {
 			{Key: 't', Label: loc.T("menu.item.risk_thresholds"), Run: func() tea.Cmd { p.openRiskModal(); return nil }},
 			{Key: 'c', Label: loc.T("menu.item.pick_baseline"), Run: func() tea.Cmd { p.pickDiffBaseline(); return nil }},
 			{Key: 'f', Label: loc.T("menu.item.force_full_quant"), Run: func() tea.Cmd { return p.StartQuantizeFull() }},
-			{Key: 'x', Label: loc.T("menu.item.clear_overrides"), Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); return nil }},
+			{Key: 'u', Label: loc.T("menu.item.undo_strategy"), Run: func() tea.Cmd { return p.UndoLastStrategy() }},
+			{Key: 'x', Label: loc.T("menu.item.clear_overrides"), Run: func() tea.Cmd { p.overrides = make(map[string]layerOverrideDraft); p.s.MarkProjectDirty(p.host); return nil }},
 		},
 	}
 }
@@ -934,6 +1043,7 @@ func (p *QuantizePlugin) startQuantize(forceFull bool) tea.Cmd {
 	}
 
 	ctx := p.host.BeginTask("quantize", "status.quantizing")
+	p.pendingStrategy = p.captureStrategy()
 	p.status = workbench.StatusRunning
 	ch := make(chan coreclient.CoreEvent, 32)
 	p.evCh = ch
@@ -1110,6 +1220,16 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.report = m.report
 		p.profPath = m.profPath
 		p.htmlPath = m.htmlPath
+		nextStrat := p.pendingStrategy
+		if !nextStrat.valid {
+			nextStrat = p.captureStrategy()
+		}
+		if p.committedStrategy.valid && !strategyEqual(p.committedStrategy, nextStrat) {
+			p.prevStrategy = p.committedStrategy
+		}
+		p.committedStrategy = nextStrat
+		p.pendingStrategy = quantStrategySnapshot{}
+		p.s.MarkProjectDirty(p.host)
 		if m.report != nil {
 			if _, herr := project.SaveLightweightHistory(p.historyBaseDir(), m.report); herr != nil {
 				p.host.Log("Save history snapshot failed: " + herr.Error())
@@ -1337,8 +1457,11 @@ func (p *QuantizePlugin) HandleKey(msg tea.KeyMsg, focusedPane string) (bool, te
 	case "b":
 		p.bindToCompile()
 		return true, nil
+	case "u":
+		return true, p.UndoLastStrategy()
 	case "x":
 		p.overrides = make(map[string]layerOverrideDraft)
+		p.s.MarkProjectDirty(p.host)
 		return true, nil
 	case "enter", " ":
 		p.openOverrideForCursor(layers)
@@ -1548,9 +1671,11 @@ func (p *QuantizePlugin) handleOverrideKey(msg tea.KeyMsg) tea.Cmd {
 			} else {
 				p.overrides[p.draft.LayerName] = p.draft
 			}
+			p.s.MarkProjectDirty(p.host)
 			p.ovrOpen = false
 		case 6:
 			delete(p.overrides, p.draft.LayerName)
+			p.s.MarkProjectDirty(p.host)
 			p.ovrOpen = false
 		}
 	}
@@ -1844,6 +1969,7 @@ func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
 			if p.report != nil && p.htmlPath != "" {
 				_ = p.writeHTMLWithThresholds(p.htmlPath)
 			}
+			p.s.MarkProjectDirty(p.host)
 			p.riskOpen = false
 		case 10:
 			p.riskThresh = defaultRiskThresholds()
@@ -1852,6 +1978,7 @@ func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
 			if p.report != nil && p.htmlPath != "" {
 				_ = p.writeHTMLWithThresholds(p.htmlPath)
 			}
+			p.s.MarkProjectDirty(p.host)
 			p.riskOpen = false
 		}
 	}

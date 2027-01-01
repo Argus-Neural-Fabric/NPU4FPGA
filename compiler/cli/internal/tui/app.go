@@ -61,9 +61,11 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 			m.WB.OpenPicker(loc.T("picker.open_onnx"), s.ONNXPath, workbench.PickerFile, []string{".onnx"}, func(sel string) tea.Cmd {
 				if sel == "" {
 					s.ClearONNXPath()
+					s.MarkProjectDirty(m.WB)
 					return nil
 				}
 				s.SetONNXPath(sel)
+				s.MarkProjectDirty(m.WB)
 				m.WB.Navigate("inspect")
 				return m.inspect.StartInspect()
 			})
@@ -120,10 +122,15 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 				base = ""
 			}
 			if s.ProjectName != "" {
-				if base != "" {
-					return "[" + s.ProjectName + "] " + base
+				tag := "[" + s.ProjectName
+				if s.ProjectDirty {
+					tag += "*"
 				}
-				return "[" + s.ProjectName + "]"
+				tag += "]"
+				if base != "" {
+					return tag + " " + base
+				}
+				return tag
 			}
 			return base
 		},
@@ -161,6 +168,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 						Run: func() tea.Cmd {
 							s.TargetIdx = idx
 							s.ResetParamsFromSchema()
+							s.MarkProjectDirty(m.WB)
 							m.WB.Log(fmt.Sprintf("Target switched to %s", s.Schema.Targets[idx].ID))
 							return nil
 						},
@@ -180,10 +188,15 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 		},
 		SettingsItems: func() []workbench.MenuItemSpec {
 			ign := s.IgnoreCompat
+			autoSave := s.AutoSaveProject
 			return []workbench.MenuItemSpec{
 				{Key: 'i', Label: loc.T("menu.item.ignore_compat"), Checked: &ign, Run: func() tea.Cmd {
 					s.IgnoreCompat = !s.IgnoreCompat
 					s.RunCompatAnalysis()
+					return nil
+				}},
+				{Key: 'p', Label: loc.T("menu.item.auto_save_project"), Checked: &autoSave, Run: func() tea.Cmd {
+					s.AutoSaveProject = !s.AutoSaveProject
 					return nil
 				}},
 				{Key: 'c', Label: loc.T("menu.item.open_config_ws"), Detail: ".anf", Run: func() tea.Cmd {
@@ -216,6 +229,12 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 	m.WB.RegisterPage(m.compile)
 	m.WB.RegisterPage(m.analyze)
 	m.WB.RegisterPage(m.verify)
+
+	m.WB.Bus().Subscribe("project.dirty", func(_ any) {
+		if m.Session.ProjectDir != "" && m.Session.AutoSaveProject {
+			m.autoSaveActiveProject()
+		}
+	})
 
 	if client != nil {
 		m.WB.Log(loc.T("log.core_found", map[string]any{"path": client.CoreBin}))

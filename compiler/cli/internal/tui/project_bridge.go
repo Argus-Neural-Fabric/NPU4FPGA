@@ -226,21 +226,54 @@ func (m *Model) promptOverwriteDir(dir string, existing *project.Manifest, onSof
 	)
 }
 
-func (m *Model) promptOverwriteZip(zipPath string, onConfirmed func() tea.Cmd) {
+func (m *Model) promptOverwriteZip(zipPath string, opts project.ExportOptions) {
 	loc := m.Session.Loc
 	lines := []string{
 		loc.TFallback("project.overwrite_zip_msg", "Archive file already exists:"),
 		"  " + zipPath,
 	}
+	if info, serr := os.Stat(zipPath); serr == nil {
+		lines = append(lines, fmt.Sprintf("  %s : %d B · %s",
+			loc.T("project.overwrite_zip_meta"), info.Size(), info.ModTime().Format("2006-01-02 15:04:05")))
+	}
 	if peek, err := project.PeekArchiveManifest(zipPath); err == nil {
-		lines = append(lines, fmt.Sprintf("  %s : %s (v%s)", loc.T("project.field_name"), peek.Name, valueOrDash(peek.CreatedBy.FrontendVersion)))
+		lines = append(lines, fmt.Sprintf("  %s : %s (model=%s, v%s)",
+			loc.T("project.field_name"), peek.Name, valueOrDash(peek.Model.OriginalName), valueOrDash(peek.CreatedBy.FrontendVersion)))
+	}
+	tsName := strings.TrimSuffix(zipPath, project.ArchiveExt)
+	if tsName == zipPath {
+		tsName = strings.TrimSuffix(zipPath, filepath.Ext(zipPath))
+	}
+	stamp := ""
+	if info, serr := os.Stat(zipPath); serr == nil {
+		stamp = info.ModTime().Format("20060102_150405")
+	}
+	if stamp == "" {
+		stamp = "copy"
+	}
+	tsZip := tsName + "_" + stamp + project.ArchiveExt
+	for i := 1; ; i++ {
+		if _, err := os.Stat(tsZip); os.IsNotExist(err) {
+			break
+		}
+		tsZip = fmt.Sprintf("%s_%s_%d%s", tsName, stamp, i, project.ArchiveExt)
 	}
 	m.openRiskModalButtons(
 		loc.TFallback("project.overwrite_title", "Overwrite Existing Archive?"),
 		lines,
 		false,
 		[]riskModalButton{
-			{Label: loc.T("project.btn_overwrite_zip"), Danger: true, Run: onConfirmed},
+			{Label: loc.T("project.btn_export_timestamped"), Run: func() tea.Cmd {
+				tsOpts := opts
+				tsOpts.OutputZipPath = tsZip
+				return m.ExecuteExportPackage(tsOpts, true)
+			}},
+			{Label: loc.T("project.btn_overwrite_zip_bak"), Danger: true, Run: func() tea.Cmd {
+				if raw, err := os.ReadFile(zipPath); err == nil {
+					_ = workbench.AtomicWriteFile(zipPath+".bak", raw, 0o644)
+				}
+				return m.ExecuteExportPackage(opts, true)
+			}},
 			{Label: loc.T("project.btn_cancel")},
 		},
 	)
@@ -299,11 +332,28 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 	m.Session.ProjectDir = dir
 	m.Session.ProjectName = man.Name
 	m.Session.ProjectManifest = man
+	m.Session.ProjectDirty = false
 	m.Session.ProjectCompat = &project.CompatEval{Overall: project.SeverityOK}
 	m.WB.SetError("")
 	m.WB.SetStatus("status.project_saved")
 	m.WB.Log(m.Session.Loc.TFallback("log.project_saved", "Project saved: {path}", map[string]any{"path": filepath.Join(dir, project.ManifestFileName)}))
 	return nil
+}
+
+func (m *Model) autoSaveActiveProject() {
+	if m.Session.ProjectDir == "" {
+		return
+	}
+	man := m.buildManifest(m.Session.ProjectDir, m.Session.ProjectName)
+	if err := project.SaveManifest(m.Session.ProjectDir, man, false); err != nil {
+		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+		return
+	}
+	m.Session.ProjectManifest = man
+	m.Session.ProjectDirty = false
+	m.WB.Log(m.Session.Loc.TFallback("log.project_autosaved", "Auto-saved project: {path}", map[string]any{
+		"path": filepath.Join(m.Session.ProjectDir, project.ManifestFileName),
+	}))
 }
 
 // SaveActiveProject saves the active project (or opens the New Project dialog if none is active).
@@ -328,9 +378,7 @@ func (m *Model) ExecuteExportPackage(opts project.ExportOptions, forceOverwrite 
 	opts.OutputZipPath = outZip
 	if !forceOverwrite {
 		if _, err := os.Stat(outZip); err == nil {
-			m.promptOverwriteZip(outZip, func() tea.Cmd {
-				return m.ExecuteExportPackage(opts, true)
-			})
+			m.promptOverwriteZip(outZip, opts)
 			return nil
 		}
 	}
@@ -459,6 +507,7 @@ func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval p
 	m.Session.ProjectDir = projDir
 	m.Session.ProjectName = man.Name
 	m.Session.ProjectManifest = man
+	m.Session.ProjectDirty = false
 	ev := eval
 	m.Session.ProjectCompat = &ev
 

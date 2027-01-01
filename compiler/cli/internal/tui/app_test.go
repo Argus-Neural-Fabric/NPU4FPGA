@@ -5,12 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/config"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
@@ -902,5 +904,187 @@ func TestProjectModalExactMouseHitsAndGlobalConfigEditor(t *testing.T) {
 		if _, err := os.Stat(expZip); err != nil {
 			t.Fatalf("H=%d: clicking exact '立即导出工程包' row (%d) did not export archive: %v", h, expRow, err)
 		}
+	}
+}
+
+func assertNoNilConfigPointers(t *testing.T, v reflect.Value, prefix string) {
+	t.Helper()
+	typ := v.Type()
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		name := typ.Field(i).Name
+		full := name
+		if prefix != "" {
+			full = prefix + "." + name
+		}
+		if f.Kind() == reflect.Struct {
+			assertNoNilConfigPointers(t, f, full)
+		} else if f.Kind() == reflect.Ptr && f.IsNil() {
+			t.Errorf("DRIFT: CapturePersistentConfig left %s nil", full)
+		}
+	}
+}
+
+func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enLoc, err := i18n.NewBundle("", "en-US")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy shortcut hint audit across both locales
+	for _, bad := range []string{"按 i 解析", "Tab → 3", "按 3 查看"} {
+		for _, k := range []string{"compat.pending", "label.see_logs_hint", "compat.more_issues"} {
+			if strings.Contains(zhLoc.T(k), bad) {
+				t.Errorf("stale zh hint in %s: %q", k, zhLoc.T(k))
+			}
+		}
+	}
+	if strings.Contains(enLoc.T("compat.pending"), "press i") || strings.Contains(enLoc.T("label.see_logs_hint"), "press 3") {
+		t.Errorf("stale en hint found: pending=%q logs=%q", enLoc.T("compat.pending"), enLoc.T("label.see_logs_hint"))
+	}
+
+	wsDir := t.TempDir()
+	m := NewModel(nil, testSchema(), zhLoc, "", filepath.Join(wsDir, "bundle_out"))
+	m.Session.WorkDir = wsDir
+	m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: 42})
+
+	// 2. CapturePersistentConfig must populate EVERY pointer field in CompilerConfig
+	captured := m.CapturePersistentConfig()
+	assertNoNilConfigPointers(t, reflect.ValueOf(captured).Elem(), "")
+	cfgPath := config.WorkspaceConfigPath(wsDir)
+	if err := config.SaveConfig(cfgPath, captured); err != nil {
+		t.Fatal(err)
+	}
+	loaded := config.LoadFromDirs("", wsDir)
+	if len(loaded.Warnings) > 0 || len(loaded.UnknownKeys) > 0 {
+		t.Fatalf("captured config reload produced warnings=%v unknown=%v", loaded.Warnings, loaded.UnknownKeys)
+	}
+
+	// 3. Exhaustive all-page top-bar & dropdown menu contract audit (zero dupes, zero j/k, zero empty labels)
+	pages := []string{"home", "inspect", "quantize", "compile", "analyze", "verify"}
+	menus := []workbench.MenuID{workbench.MenuFile, workbench.MenuEdit, workbench.MenuView, workbench.MenuTarget, workbench.MenuSettings, workbench.MenuHelp, workbench.MenuContext}
+	for _, pid := range pages {
+		m.WB.Navigate(pid)
+		if errs := m.WB.Registry().Validate(); len(errs) > 0 {
+			t.Fatalf("page %s ActionRegistry validation failed: %v", pid, errs)
+		}
+		topSeen := make(map[rune]bool)
+		for _, rk := range m.WB.TopMenuKeys() {
+			if rk == 'j' || rk == 'k' {
+				t.Errorf("page %s top menu uses reserved rune %q", pid, rk)
+			}
+			if topSeen[rk] {
+				t.Errorf("page %s duplicate top menu rune %q", pid, rk)
+			}
+			topSeen[rk] = true
+		}
+		for _, mid := range menus {
+			items := m.WB.MenuItemsSnapshot(mid)
+			seen := make(map[rune]string)
+			for _, it := range items {
+				if strings.TrimSpace(it.Label) == "" {
+					t.Errorf("page %s menu %s has empty item label", pid, mid)
+				}
+				if it.Key == 'j' || it.Key == 'k' {
+					t.Errorf("page %s menu %s item %q uses reserved rune %q", pid, mid, it.Label, it.Key)
+				}
+				if it.Key != 0 {
+					if prev, dup := seen[it.Key]; dup {
+						t.Errorf("page %s menu %s duplicate rune %q between %q and %q", pid, mid, it.Key, prev, it.Label)
+					}
+					seen[it.Key] = it.Label
+				}
+			}
+		}
+	}
+
+	// 4. Dirty badge [Demo*] + Auto-Save Project (default OFF)
+	projDir := filepath.Join(wsDir, "demo")
+	m.CreateOrSaveProject(projDir, "Demo", false)
+	if m.Session.AutoSaveProject {
+		t.Fatal("expected AutoSaveProject default OFF")
+	}
+	if strings.Contains(workbench.StripANSI(m.View()), "[Demo*]") {
+		t.Fatal("freshly saved project must not show dirty marker")
+	}
+	m.Session.MarkProjectDirty(m.WB)
+	if !strings.Contains(workbench.StripANSI(m.View()), "[Demo*]") {
+		t.Fatalf("expected dirty marker [Demo*] when Auto-Save is OFF, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	// Enable Auto-Save -> next mutation auto-writes and clears '*'
+	m.Session.AutoSaveProject = true
+	m.Session.VerifyAfterCompile = true
+	m.Session.MarkProjectDirty(m.WB)
+	if m.Session.ProjectDirty || strings.Contains(workbench.StripANSI(m.View()), "[Demo*]") {
+		t.Fatal("expected Auto-Save to persist project and clear dirty badge")
+	}
+	_, reloaded, _, err := project.LoadManifest(projDir)
+	if err != nil || !reloaded.Compile.VerifyAfterCompile {
+		t.Fatalf("expected auto-saved manifest to contain VerifyAfterCompile=true: %+v err=%v", reloaded, err)
+	}
+
+	// 5. 3-option .anfc.zip overwrite safeguard (timestamped new archive / overwrite+.bak / cancel)
+	zipPath := filepath.Join(wsDir, "pkg"+project.ArchiveExt)
+	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportLightweight, OutputZipPath: zipPath}, false)
+	origBytes, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Attempt second export -> must open 3-option modal
+	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportLightweight, OutputZipPath: zipPath}, false)
+	zv := workbench.StripANSI(m.View())
+	if !strings.Contains(zv, "另存为带时间戳的新包") || !strings.Contains(zv, "覆盖原包") {
+		t.Fatalf("expected 3-option archive overwrite modal, got:\n%s", zv)
+	}
+	// Move Cancel (2) -> Timestamped (0) and press Enter
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	matches, _ := filepath.Glob(filepath.Join(wsDir, "pkg_*"+project.ArchiveExt))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 timestamped archive created, got %v", matches)
+	}
+	stillOrig, _ := os.ReadFile(zipPath)
+	if string(stillOrig) != string(origBytes) {
+		t.Fatal("timestamped save must not modify original archive")
+	}
+	// Now test Button 1 (overwrite with .bak)
+	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportLightweight, OutputZipPath: zipPath}, false)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp}) // Cancel (2) -> Overwrite+.bak (1)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if _, err := os.Stat(zipPath + ".bak"); err != nil {
+		t.Fatalf("expected .anfc.zip.bak backup created on overwrite: %v", err)
+	}
+
+	// 6. 1-step quantization strategy undo (u): Case A (unrun edit) & Case B (completed run)
+	m.WB.Navigate("quantize")
+	m.quantize.outDir = t.TempDir()
+	m.quantize.actMethod = "minmax"
+	m.quantize.pendingStrategy = m.quantize.captureStrategy()
+	m.quantize.HandleMsg(quantDoneMsg{report: sampleReport(24.0), profPath: ""})
+
+	// Case A: unrun local override edit -> 'u' reverts without touching prevStrategy
+	m.quantize.overrides["conv_0"] = layerOverrideDraft{LayerName: "conv_0", ActMethod: "mse"}
+	m.quantize.UndoLastStrategy()
+	if len(m.quantize.overrides) != 0 {
+		t.Fatalf("expected Case A undo to revert unrun override edit, got %+v", m.quantize.overrides)
+	}
+
+	// Case B: completed strategy change (Run 2) -> 'u' rolls back to Run 1 (minmax, no overrides)
+	m.quantize.actMethod = "percentile"
+	m.quantize.overrides["conv_0"] = layerOverrideDraft{LayerName: "conv_0", ActMethod: "percentile"}
+	m.quantize.pendingStrategy = m.quantize.captureStrategy()
+	m.quantize.HandleMsg(quantDoneMsg{report: sampleReport(23.0), profPath: ""})
+	if m.quantize.actMethod != "percentile" || len(m.quantize.overrides) != 1 {
+		t.Fatal("expected Run 2 strategy active before undo")
+	}
+	m.Update(keyRune('u'))
+	if m.quantize.actMethod != "minmax" || len(m.quantize.overrides) != 0 {
+		t.Fatalf("expected Case B undo ('u') to restore Run 1 strategy (minmax, no overrides), got method=%s overrides=%+v",
+			m.quantize.actMethod, m.quantize.overrides)
 	}
 }

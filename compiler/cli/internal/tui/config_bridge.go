@@ -25,6 +25,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 	mouse := m.WB.MouseEnabled()
 	ascii := m.WB.ASCIIMode()
 	ign := m.Session.IgnoreCompat
+	autoSave := m.Session.AutoSaveProject
 	nav := m.WB.ShowNavigator()
 	logMode := workbench.ConsoleModeName(m.WB.ConsoleMode())
 	banner := m.home.BannerModeName()
@@ -45,6 +46,7 @@ func (m *Model) CapturePersistentConfig() *config.CompilerConfig {
 			MouseSupport:     &mouse,
 			ASCIIFallback:    &ascii,
 			IgnoreCompatGate: &ign,
+			AutoSaveProject:  &autoSave,
 		},
 		View: config.ViewConfig{
 			NavigatorPanel: &nav,
@@ -84,6 +86,9 @@ func (m *Model) ApplyPersistentConfig(res config.LoadResult) tea.Cmd {
 	if eff.Settings.IgnoreCompatGate != nil {
 		m.Session.IgnoreCompat = *eff.Settings.IgnoreCompatGate
 		m.Session.RunCompatAnalysis()
+	}
+	if eff.Settings.AutoSaveProject != nil {
+		m.Session.AutoSaveProject = *eff.Settings.AutoSaveProject
 	}
 
 	if eff.View.NavigatorPanel != nil {

@@ -69,6 +69,8 @@ type CompilerSession struct {
 	VerifyAfterCompile bool
 
 	// Active Project state
+	AutoSaveProject bool
+	ProjectDirty    bool
 	ProjectDir      string
 	ProjectName     string
 	ProjectManifest *project.Manifest
@@ -139,6 +141,17 @@ func (s *CompilerSession) CompileParams() map[string]any {
 		params["verify"] = true
 	}
 	return params
+}
+
+// MarkProjectDirty flags unsaved changes when a project is active and notifies Auto-Save listeners.
+func (s *CompilerSession) MarkProjectDirty(host workbench.WorkbenchHost) {
+	if s == nil || s.ProjectDir == "" {
+		return
+	}
+	s.ProjectDirty = true
+	if host != nil {
+		host.Bus().Publish("project.dirty", s.ProjectDir)
+	}
 }
 
 func (s *CompilerSession) SetONNXPath(p string) {
