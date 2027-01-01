@@ -39,6 +39,7 @@ type SettingsConfig struct {
 	MouseSupport     *bool   `json:"mouse_support"`
 	ASCIIFallback    *bool   `json:"ascii_fallback"`
 	IgnoreCompatGate *bool   `json:"ignore_compat_gate"`
+	AutoSaveProject  *bool   `json:"auto_save_project"`
 }
 
 // ViewConfig corresponds to the top-bar View menu and Home banner contextual menu.
@@ -202,6 +203,7 @@ var knownSchemaMap = map[string]any{
 		"mouse_support":      nil,
 		"ascii_fallback":     nil,
 		"ignore_compat_gate": nil,
+		"auto_save_project":  nil,
 	},
 	"view": map[string]any{
 		"navigator_panel": nil,
@@ -346,6 +348,7 @@ func mergeConfig(dst *CompilerConfig, src *CompilerConfig) {
 	mergeBool(&dst.Settings.MouseSupport, src.Settings.MouseSupport)
 	mergeBool(&dst.Settings.ASCIIFallback, src.Settings.ASCIIFallback)
 	mergeBool(&dst.Settings.IgnoreCompatGate, src.Settings.IgnoreCompatGate)
+	mergeBool(&dst.Settings.AutoSaveProject, src.Settings.AutoSaveProject)
 
 	mergeBool(&dst.View.NavigatorPanel, src.View.NavigatorPanel)
 	mergeStr(&dst.View.LogDrawerMode, src.View.LogDrawerMode)
@@ -430,7 +433,8 @@ func RenderTemplate(cfg *CompilerConfig) []byte {
 	fmt.Fprintf(&b, "    \"theme\": %s,              // 配色主题 (theme): \"slate_cyan\" | \"tokyo_night\" | \"cyberpunk\" | \"macaron\" | \"terminal_native\" | \"high_contrast\"\n", fmtStr(c.Settings.Theme))
 	fmt.Fprintf(&b, "    \"mouse_support\": %s,      // 鼠标支持 (mouse support): true | false\n", fmtBool(c.Settings.MouseSupport))
 	fmt.Fprintf(&b, "    \"ascii_fallback\": %s,     // ASCII 兼容模式 (ascii fallback): true | false\n", fmtBool(c.Settings.ASCIIFallback))
-	fmt.Fprintf(&b, "    \"ignore_compat_gate\": %s  // 忽略兼容门禁 (ignore compat gate): true | false\n", fmtBool(c.Settings.IgnoreCompatGate))
+	fmt.Fprintf(&b, "    \"ignore_compat_gate\": %s, // 忽略兼容门禁 (ignore compat gate): true | false\n", fmtBool(c.Settings.IgnoreCompatGate))
+	fmt.Fprintf(&b, "    \"auto_save_project\": %s   // 自动保存工程 (auto-save project): true | false\n", fmtBool(c.Settings.AutoSaveProject))
 	b.WriteString("  },\n\n")
 
 	b.WriteString("  // 视图 (View) & 首页横幅 (Home Banner)\n")

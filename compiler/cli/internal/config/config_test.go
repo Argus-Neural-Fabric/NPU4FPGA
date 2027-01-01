@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -177,4 +178,166 @@ func TestUnknownKeysSchemaMismatchAndSaveRoundTrip(t *testing.T) {
 	if rt.Effective.Compile.ProfilePolicy == nil || *rt.Effective.Compile.ProfilePolicy != "keep_manual" {
 		t.Fatalf("round-trip lost profile_policy: %+v", rt.Effective.Compile)
 	}
+}
+
+func jsonTagName(f reflect.StructField) string {
+	tag := f.Tag.Get("json")
+	if tag == "" || tag == "-" {
+		return ""
+	}
+	return strings.Split(tag, ",")[0]
+}
+
+func checkStructVsSchemaMap(t *testing.T, typ reflect.Type, schema map[string]any, prefix string) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		name := jsonTagName(f)
+		if name == "" {
+			continue
+		}
+		full := name
+		if prefix != "" {
+			full = prefix + "." + name
+		}
+		seen[name] = true
+		sub, ok := schema[name]
+		if !ok {
+			t.Errorf("DRIFT: struct field %q exists in CompilerConfig but is missing from knownSchemaMap", full)
+			continue
+		}
+		ft := f.Type
+		if ft.Kind() == reflect.Ptr {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			subMap, isMap := sub.(map[string]any)
+			if !isMap {
+				t.Errorf("DRIFT: %q is struct in Go but not nested map in knownSchemaMap", full)
+				continue
+			}
+			checkStructVsSchemaMap(t, ft, subMap, full)
+		} else if sub != nil {
+			t.Errorf("DRIFT: leaf field %q should have nil in knownSchemaMap", full)
+		}
+	}
+	for k := range schema {
+		if !seen[k] {
+			full := k
+			if prefix != "" {
+				full = prefix + "." + k
+			}
+			t.Errorf("DRIFT: key %q exists in knownSchemaMap but is missing from CompilerConfig struct", full)
+		}
+	}
+}
+
+func fillAllPointers(v reflect.Value, idx *int) {
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		switch f.Kind() {
+		case reflect.Struct:
+			fillAllPointers(f, idx)
+		case reflect.Ptr:
+			*idx++
+			switch f.Type().Elem().Kind() {
+			case reflect.String:
+				s := "val"
+				f.Set(reflect.ValueOf(&s))
+			case reflect.Bool:
+				b := (*idx%2 == 0)
+				f.Set(reflect.ValueOf(&b))
+			case reflect.Int:
+				n := *idx
+				f.Set(reflect.ValueOf(&n))
+			case reflect.Float64:
+				fl := float64(*idx) + 0.25
+				f.Set(reflect.ValueOf(&fl))
+			}
+		}
+	}
+}
+
+func assertAllMerged(t *testing.T, dst, src reflect.Value, prefix string) {
+	t.Helper()
+	typ := dst.Type()
+	for i := 0; i < dst.NumField(); i++ {
+		name := jsonTagName(typ.Field(i))
+		if name == "" {
+			continue
+		}
+		full := name
+		if prefix != "" {
+			full = prefix + "." + name
+		}
+		df, sf := dst.Field(i), src.Field(i)
+		if df.Kind() == reflect.Struct {
+			assertAllMerged(t, df, sf, full)
+			continue
+		}
+		if df.Kind() == reflect.Ptr {
+			if df.IsNil() {
+				t.Errorf("DRIFT: mergeConfig forgot field %q (nil after merge)", full)
+				continue
+			}
+			if !reflect.DeepEqual(df.Elem().Interface(), sf.Elem().Interface()) {
+				t.Errorf("DRIFT: mergeConfig mismatch on %q: got=%v want=%v", full, df.Elem().Interface(), sf.Elem().Interface())
+			}
+		}
+	}
+}
+
+func collectLeafKeys(typ reflect.Type) []string {
+	var out []string
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		name := jsonTagName(f)
+		if name == "" {
+			continue
+		}
+		ft := f.Type
+		if ft.Kind() == reflect.Ptr {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			out = append(out, collectLeafKeys(ft)...)
+		} else {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func TestConfigSchemaReflectNoDrift(t *testing.T) {
+	// 1. Bidirectional equality between CompilerConfig struct tags and knownSchemaMap.
+	checkStructVsSchemaMap(t, reflect.TypeOf(CompilerConfig{}), knownSchemaMap, "")
+
+	// 2. Every leaf field must appear in RenderTemplate(nil) and parse with zero warnings.
+	tpl := RenderTemplate(nil)
+	tplStr := string(tpl)
+	for _, key := range collectLeafKeys(reflect.TypeOf(CompilerConfig{})) {
+		if !strings.Contains(tplStr, `"`+key+`"`) {
+			t.Errorf("DRIFT: config key %q missing from RenderTemplate(nil)", key)
+		}
+	}
+	dir := t.TempDir()
+	wsPath := WorkspaceConfigPath(dir)
+	if err := workbench.AtomicWriteFile(wsPath, tpl, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := LoadFromDirs("", dir)
+	if len(res.Warnings) > 0 || len(res.UnknownKeys) > 0 {
+		t.Fatalf("DRIFT: RenderTemplate(nil) produced warnings=%v unknown=%v", res.Warnings, res.UnknownKeys)
+	}
+
+	// 3. mergeConfig must copy EVERY pointer field in CompilerConfig.
+	var src, dst CompilerConfig
+	seq := 0
+	fillAllPointers(reflect.ValueOf(&src).Elem(), &seq)
+	mergeConfig(&dst, &src)
+	assertAllMerged(t, reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&src).Elem(), "")
 }

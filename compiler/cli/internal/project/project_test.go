@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -273,5 +274,85 @@ func TestExportExtractLightweightAndFullPortableAndZipSlip(t *testing.T) {
 	_ = f.Close()
 	if err := ExtractPackage(evilZip, filepath.Join(t.TempDir(), "safe")); err == nil {
 		t.Fatal("expected ExtractPackage to reject Zip Slip path traversal")
+	}
+}
+
+func checkProjectStructVsMap(t *testing.T, typ reflect.Type, schema map[string]any, prefix string) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if name == "" || name == "-" {
+			continue
+		}
+		full := name
+		if prefix != "" {
+			full = prefix + "." + name
+		}
+		seen[name] = true
+		sub, ok := schema[name]
+		if !ok {
+			t.Errorf("DRIFT: Manifest field %q missing from knownProjectKeys", full)
+			continue
+		}
+		ft := f.Type
+		if ft.Kind() == reflect.Ptr {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct {
+			subMap, isMap := sub.(map[string]any)
+			if !isMap {
+				t.Errorf("DRIFT: Manifest field %q is struct but knownProjectKeys entry is not map", full)
+				continue
+			}
+			checkProjectStructVsMap(t, ft, subMap, full)
+		} else if sub != nil {
+			t.Errorf("DRIFT: Manifest leaf/map field %q should be nil in knownProjectKeys", full)
+		}
+	}
+	for k := range schema {
+		if !seen[k] {
+			full := k
+			if prefix != "" {
+				full = prefix + "." + k
+			}
+			t.Errorf("DRIFT: knownProjectKeys entry %q missing from Manifest struct", full)
+		}
+	}
+}
+
+func TestProjectManifestReflectNoDrift(t *testing.T) {
+	checkProjectStructVsMap(t, reflect.TypeOf(Manifest{}), knownProjectKeys, "")
+
+	dir := t.TempDir()
+	m := &Manifest{
+		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
+		Name:                 "reflect_check",
+		CreatedBy:            CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1", HWAbi: "1.0.0..1.1.999", GitCommit: "abc"},
+		Target:               "kv260",
+		Model:                ModelRef{Path: "m.onnx", SHA256: "00", OriginalName: "m.onnx"},
+		Quantize: QuantizeSpec{
+			OutDir:    "quant_out",
+			CalibPath: "calib",
+			Overrides: map[string]LayerOverrideSpec{"c0": {LayerName: "c0", ActMethod: "mse"}},
+			Snapshot:  QuantSnapshotRef{ProfilePath: "quant_out/quant_profile.json", ReportPath: "quant_out/quant_report.json", HTMLPath: "quant_out/quant_report.html", GeneratedByCoreVersion: "1.1.0"},
+		},
+		Compile: CompileSpec{OutDir: "bundle_out", ProfilePolicy: "auto_latest", Params: map[string]any{"pipeline": "auto"}},
+	}
+	if err := SaveManifest(dir, m, false); err != nil {
+		t.Fatal(err)
+	}
+	_, _, unk, err := LoadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unk) > 0 {
+		t.Fatalf("DRIFT: populated Manifest reported unknown keys on reload: %v", unk)
 	}
 }

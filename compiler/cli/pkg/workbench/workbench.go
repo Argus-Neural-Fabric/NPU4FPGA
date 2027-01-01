@@ -145,6 +145,21 @@ func (w *Workbench) Registry() *Registry {
 	return w.reg
 }
 
+// MenuItemsSnapshot returns the current dropdown items for id (read-only contract inspection).
+func (w *Workbench) MenuItemsSnapshot(id MenuID) []MenuItemSpec {
+	return w.menuItems(id)
+}
+
+// TopMenuKeys returns all currently visible top-bar menu hotkey runes on the active page.
+func (w *Workbench) TopMenuKeys() []rune {
+	defs, _ := w.topMenus()
+	keys := make([]rune, len(defs))
+	for i, d := range defs {
+		keys[i] = d.key
+	}
+	return keys
+}
+
 func (w *Workbench) rebuildRegistry() {
 	w.reg.Clear()
 	w.reg.Add(
