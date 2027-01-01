@@ -607,6 +607,7 @@ func TestRiskHintAndCompileProfileBindingPolicy(t *testing.T) {
 	}
 
 	m := NewModel(nil, testSchema(), zhLoc, "det.onnx", "out_dir")
+	m.quantize.outDir = t.TempDir()
 	m.WB.Update(tea.WindowSizeMsg{Width: 130, Height: 42})
 
 	if errs := m.WB.Registry().Validate(); len(errs) > 0 {
