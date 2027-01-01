@@ -7,13 +7,19 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace anf {
 
@@ -54,14 +60,155 @@ bool wildcard_match(const std::string& pat, const std::string& str) {
     return p == pat.size();
 }
 
-void emit_q_progress(const EventCallback& cb, const std::string& stage, int pct, const std::string& msg_key) {
+void emit_q_progress(const EventCallback& cb,
+                     const std::string& stage,
+                     int pct,
+                     const std::string& msg_key,
+                     const std::string& detail = "") {
     if (!cb) return;
     JsonValue p = JsonValue::object();
     p.set("stage", stage);
     p.set("percent", pct);
     p.set("i18n_key", msg_key);
+    if (!detail.empty()) {
+        p.set("message", detail);
+    }
     cb("progress", p);
 }
+
+// Persistent zero-dependency C++17 row-parallel pool.
+// Every output row/pixel computes independently in the exact same accumulation order
+// as single-threaded execution, guaranteeing 0.000E+000 bit-exact determinism.
+class ConvThreadPool {
+public:
+    static ConvThreadPool& instance() {
+        static ConvThreadPool pool;
+        return pool;
+    }
+
+    int thread_count() const { return num_threads_; }
+
+    void parallel_for_rows(int rows, uint64_t est_macs, const std::function<void(int, int)>& fn) {
+        if (num_threads_ <= 1 || rows < 4 || est_macs < 200000ULL) {
+            fn(0, rows);
+            return;
+        }
+        int chunks = std::min(num_threads_, rows);
+        if (chunks <= 1) {
+            fn(0, rows);
+            return;
+        }
+
+        std::lock_guard<std::mutex> api_lk(api_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            current_fn_ = &fn;
+            total_rows_ = rows;
+            chunks_ = chunks;
+            remaining_ = chunks - 1;
+            first_err_ = nullptr;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+
+        // Execute the last chunk on the caller thread.
+        int r0 = (chunks - 1) * rows / chunks;
+        int r1 = rows;
+        try {
+            fn(r0, r1);
+        } catch (...) {
+            std::lock_guard<std::mutex> elk(err_mu_);
+            if (!first_err_) first_err_ = std::current_exception();
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() { return remaining_ == 0; });
+        }
+        std::exception_ptr err = first_err_;
+        current_fn_ = nullptr;
+        if (err) std::rethrow_exception(err);
+    }
+
+    ~ConvThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    ConvThreadPool() {
+        int n = 1;
+        const char* env_t = std::getenv("ANF_THREADS");
+        if (env_t && env_t[0] != '\0') {
+            int parsed = std::atoi(env_t);
+            if (parsed >= 1 && parsed <= 32) {
+                n = parsed;
+            }
+        } else {
+            unsigned hw = std::thread::hardware_concurrency();
+            if (hw > 1) n = static_cast<int>(std::min<unsigned>(16u, hw));
+        }
+        num_threads_ = n;
+        for (int wi = 0; wi < num_threads_ - 1; ++wi) {
+            workers_.emplace_back([this, wi]() { worker_loop(wi); });
+        }
+    }
+
+    void worker_loop(int worker_idx) {
+        uint64_t seen = 0;
+        for (;;) {
+            const std::function<void(int, int)>* fn = nullptr;
+            int rows = 0;
+            int chunks = 1;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen; });
+                if (stop_) return;
+                seen = epoch_;
+                if (worker_idx >= chunks_ - 1 || !current_fn_) continue;
+                fn = current_fn_;
+                rows = total_rows_;
+                chunks = chunks_;
+            }
+            int r0 = worker_idx * rows / chunks;
+            int r1 = (worker_idx + 1) * rows / chunks;
+            try {
+                if (r1 > r0) (*fn)(r0, r1);
+            } catch (...) {
+                std::lock_guard<std::mutex> elk(err_mu_);
+                if (!first_err_) first_err_ = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int num_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex api_mu_;
+    std::mutex mu_;
+    std::mutex err_mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+    const std::function<void(int, int)>* current_fn_ = nullptr;
+    int total_rows_ = 0;
+    int chunks_ = 1;
+    int remaining_ = 0;
+    std::exception_ptr first_err_;
+};
 
 inline int8_t clamp_i8_val(int64_t v, bool relu = false) {
     int64_t lo = relu ? 0 : -128;
@@ -186,6 +333,7 @@ TensorI8 apply_d2s_i8(const TensorI8& in, int block) {
 }
 
 // Compute FP32 convolution (returns pre-activation tensor and post-activation tensor).
+// Bit-exact parallelized over output rows with 1x1 fast path and 4-way oc unrolling.
 std::pair<TensorF32, TensorF32> eval_fp32_conv(const TensorF32& x,
                                                const QuantGraphOp& op,
                                                const std::vector<double>& w_ohwi) {
@@ -202,6 +350,7 @@ std::pair<TensorF32, TensorF32> eval_fp32_conv(const TensorF32& x,
     int sw = fw.sw;
     int pt = fw.pads[0];
     int pl = fw.pads[1];
+    const size_t w_stride = static_cast<size_t>(kh) * kw * ci;
 
     TensorF32 pre;
     pre.h = h_out;
@@ -209,34 +358,123 @@ std::pair<TensorF32, TensorF32> eval_fp32_conv(const TensorF32& x,
     pre.c = co;
     pre.data.resize(static_cast<size_t>(h_out) * w_out * co);
 
-    for (int oy = 0; oy < h_out; ++oy) {
-        for (int ox = 0; ox < w_out; ++ox) {
-            float* dst = pre.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
-            for (int oc = 0; oc < co; ++oc) {
-                double acc = fw.b[oc];
-                const double* w_oc = w_ohwi.data() + static_cast<size_t>(oc) * kh * kw * ci;
-                for (int ky = 0; ky < kh; ++ky) {
-                    int iy = oy * sh + ky - pt;
-                    if (iy < 0 || iy >= x.h) continue;
-                    for (int kx = 0; kx < kw; ++kx) {
-                        int ix = ox * sw + kx - pl;
-                        if (ix < 0 || ix >= x.w) continue;
-                        const float* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
-                        const double* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+    const uint64_t est_macs = static_cast<uint64_t>(h_out) * w_out * co * kh * kw * ci;
+    ConvThreadPool::instance().parallel_for_rows(h_out, est_macs, [&](int oy0, int oy1) {
+        if (kh == 1 && kw == 1) {
+            for (int oy = oy0; oy < oy1; ++oy) {
+                int iy = oy * sh - pt;
+                bool y_ok = (iy >= 0 && iy < x.h);
+                for (int ox = 0; ox < w_out; ++ox) {
+                    float* dst = pre.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
+                    int ix = ox * sw - pl;
+                    if (!y_ok || ix < 0 || ix >= x.w) {
+                        for (int oc = 0; oc < co; ++oc) dst[oc] = static_cast<float>(fw.b[oc]);
+                        continue;
+                    }
+                    const float* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                    int oc = 0;
+                    for (; oc + 3 < co; oc += 4) {
+                        double a0 = fw.b[oc], a1 = fw.b[oc + 1], a2 = fw.b[oc + 2], a3 = fw.b[oc + 3];
+                        const double* w0 = w_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        const double* w1 = w0 + ci;
+                        const double* w2 = w1 + ci;
+                        const double* w3 = w2 + ci;
                         for (int ic = 0; ic < ci; ++ic) {
-                            acc += static_cast<double>(xp[ic]) * wp[ic];
+                            double xv = static_cast<double>(xp[ic]);
+                            a0 += xv * w0[ic];
+                            a1 += xv * w1[ic];
+                            a2 += xv * w2[ic];
+                            a3 += xv * w3[ic];
                         }
+                        dst[oc] = static_cast<float>(a0);
+                        dst[oc + 1] = static_cast<float>(a1);
+                        dst[oc + 2] = static_cast<float>(a2);
+                        dst[oc + 3] = static_cast<float>(a3);
+                    }
+                    for (; oc < co; ++oc) {
+                        double acc = fw.b[oc];
+                        const double* w0 = w_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        for (int ic = 0; ic < ci; ++ic) acc += static_cast<double>(xp[ic]) * w0[ic];
+                        dst[oc] = static_cast<float>(acc);
                     }
                 }
-                dst[oc] = static_cast<float>(acc);
+            }
+            return;
+        }
+        for (int oy = oy0; oy < oy1; ++oy) {
+            for (int ox = 0; ox < w_out; ++ox) {
+                float* dst = pre.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
+                int oc = 0;
+                for (; oc + 3 < co; oc += 4) {
+                    double a0 = fw.b[oc], a1 = fw.b[oc + 1], a2 = fw.b[oc + 2], a3 = fw.b[oc + 3];
+                    const double* w0_base = w_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                    const double* w1_base = w0_base + w_stride;
+                    const double* w2_base = w1_base + w_stride;
+                    const double* w3_base = w2_base + w_stride;
+                    for (int ky = 0; ky < kh; ++ky) {
+                        int iy = oy * sh + ky - pt;
+                        if (iy < 0 || iy >= x.h) continue;
+                        for (int kx = 0; kx < kw; ++kx) {
+                            int ix = ox * sw + kx - pl;
+                            if (ix < 0 || ix >= x.w) continue;
+                            size_t koff = (static_cast<size_t>(ky) * kw + kx) * ci;
+                            const float* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                            const double* w0 = w0_base + koff;
+                            const double* w1 = w1_base + koff;
+                            const double* w2 = w2_base + koff;
+                            const double* w3 = w3_base + koff;
+                            for (int ic = 0; ic < ci; ++ic) {
+                                double xv = static_cast<double>(xp[ic]);
+                                a0 += xv * w0[ic];
+                                a1 += xv * w1[ic];
+                                a2 += xv * w2[ic];
+                                a3 += xv * w3[ic];
+                            }
+                        }
+                    }
+                    dst[oc] = static_cast<float>(a0);
+                    dst[oc + 1] = static_cast<float>(a1);
+                    dst[oc + 2] = static_cast<float>(a2);
+                    dst[oc + 3] = static_cast<float>(a3);
+                }
+                for (; oc < co; ++oc) {
+                    double acc = fw.b[oc];
+                    const double* w_oc = w_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                    for (int ky = 0; ky < kh; ++ky) {
+                        int iy = oy * sh + ky - pt;
+                        if (iy < 0 || iy >= x.h) continue;
+                        for (int kx = 0; kx < kw; ++kx) {
+                            int ix = ox * sw + kx - pl;
+                            if (ix < 0 || ix >= x.w) continue;
+                            const float* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                            const double* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+                            for (int ic = 0; ic < ci; ++ic) {
+                                acc += static_cast<double>(xp[ic]) * wp[ic];
+                            }
+                        }
+                    }
+                    dst[oc] = static_cast<float>(acc);
+                }
             }
         }
-    }
+    });
 
     TensorF32 post = pre;
     if (op.has_act) {
-        for (float& v : post.data) {
-            v = static_cast<float>(eval_act_fp(op.act_kind, static_cast<double>(v), op.act_alpha));
+        size_t total = post.data.size();
+        if (total >= 65536 && h_out >= 4) {
+            size_t row_elems = static_cast<size_t>(w_out) * co;
+            ConvThreadPool::instance().parallel_for_rows(h_out, total * 4, [&](int oy0, int oy1) {
+                size_t b = static_cast<size_t>(oy0) * row_elems;
+                size_t e = static_cast<size_t>(oy1) * row_elems;
+                for (size_t i = b; i < e; ++i) {
+                    post.data[i] = static_cast<float>(eval_act_fp(op.act_kind, static_cast<double>(post.data[i]), op.act_alpha));
+                }
+            });
+        } else {
+            for (float& v : post.data) {
+                v = static_cast<float>(eval_act_fp(op.act_kind, static_cast<double>(v), op.act_alpha));
+            }
         }
     }
     if (fw.block > 1) {
@@ -472,6 +710,7 @@ double solve_weight_channel_scale_mse(const double* w_oc, size_t n, double w_ama
 }
 
 // Execute hardware-exact INT8 per-channel convolution (with optional ReLU / LUT / D2S).
+// Bit-exact parallelized over output rows with 1x1 fast path and 4-way oc unrolling.
 TensorI8 exec_hw_conv_per_ch(const TensorI8& x,
                              const std::vector<int8_t>& qw_ohwi,
                              const std::vector<int32_t>& bias_i32,
@@ -493,6 +732,8 @@ TensorI8 exec_hw_conv_per_ch(const TensorI8& x,
     int sw = fw.sw;
     int pt = fw.pads[0];
     int pl = fw.pads[1];
+    const size_t w_stride = static_cast<size_t>(kh) * kw * ci;
+    const int64_t round_add = (shift > 0) ? (1LL << (shift - 1)) : 0;
 
     TensorI8 out;
     out.h = h_out;
@@ -500,35 +741,114 @@ TensorI8 exec_hw_conv_per_ch(const TensorI8& x,
     out.c = co;
     out.data.resize(static_cast<size_t>(h_out) * w_out * co);
 
-    for (int oy = 0; oy < h_out; ++oy) {
-        for (int ox = 0; ox < w_out; ++ox) {
-            int8_t* dst = out.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
-            for (int oc = 0; oc < co; ++oc) {
-                int64_t acc = static_cast<int64_t>(bias_i32[oc]);
-                const int8_t* w_oc = qw_ohwi.data() + static_cast<size_t>(oc) * kh * kw * ci;
-                for (int ky = 0; ky < kh; ++ky) {
-                    int iy = oy * sh + ky - pt;
-                    if (iy < 0 || iy >= x.h) continue;
-                    for (int kx = 0; kx < kw; ++kx) {
-                        int ix = ox * sw + kx - pl;
-                        if (ix < 0 || ix >= x.w) continue;
-                        const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
-                        const int8_t* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+    auto emit_q = [&](int64_t acc, int oc) -> int8_t {
+        int64_t val = acc * static_cast<int64_t>(scales_u8[oc]);
+        if (shift > 0) val = (val + round_add) >> shift;
+        int8_t q = clamp_i8_val(val, relu);
+        if (use_lut) q = lut[static_cast<uint8_t>(q)];
+        return q;
+    };
+
+    const uint64_t est_macs = static_cast<uint64_t>(h_out) * w_out * co * kh * kw * ci;
+    ConvThreadPool::instance().parallel_for_rows(h_out, est_macs, [&](int oy0, int oy1) {
+        if (kh == 1 && kw == 1) {
+            for (int oy = oy0; oy < oy1; ++oy) {
+                int iy = oy * sh - pt;
+                bool y_ok = (iy >= 0 && iy < x.h);
+                for (int ox = 0; ox < w_out; ++ox) {
+                    int8_t* dst = out.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
+                    int ix = ox * sw - pl;
+                    if (!y_ok || ix < 0 || ix >= x.w) {
+                        for (int oc = 0; oc < co; ++oc) dst[oc] = emit_q(static_cast<int64_t>(bias_i32[oc]), oc);
+                        continue;
+                    }
+                    const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                    int oc = 0;
+                    for (; oc + 3 < co; oc += 4) {
+                        int64_t a0 = bias_i32[oc], a1 = bias_i32[oc + 1], a2 = bias_i32[oc + 2], a3 = bias_i32[oc + 3];
+                        const int8_t* w0 = qw_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        const int8_t* w1 = w0 + ci;
+                        const int8_t* w2 = w1 + ci;
+                        const int8_t* w3 = w2 + ci;
                         for (int ic = 0; ic < ci; ++ic) {
-                            acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(wp[ic]);
+                            int64_t xv = static_cast<int64_t>(xp[ic]);
+                            a0 += xv * static_cast<int64_t>(w0[ic]);
+                            a1 += xv * static_cast<int64_t>(w1[ic]);
+                            a2 += xv * static_cast<int64_t>(w2[ic]);
+                            a3 += xv * static_cast<int64_t>(w3[ic]);
                         }
+                        dst[oc] = emit_q(a0, oc);
+                        dst[oc + 1] = emit_q(a1, oc + 1);
+                        dst[oc + 2] = emit_q(a2, oc + 2);
+                        dst[oc + 3] = emit_q(a3, oc + 3);
+                    }
+                    for (; oc < co; ++oc) {
+                        int64_t acc = static_cast<int64_t>(bias_i32[oc]);
+                        const int8_t* w0 = qw_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        for (int ic = 0; ic < ci; ++ic) acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(w0[ic]);
+                        dst[oc] = emit_q(acc, oc);
                     }
                 }
-                int64_t val = acc * static_cast<int64_t>(scales_u8[oc]);
-                if (shift > 0) {
-                    val = (val + (1LL << (shift - 1))) >> shift;
+            }
+            return;
+        }
+        for (int oy = oy0; oy < oy1; ++oy) {
+            for (int ox = 0; ox < w_out; ++ox) {
+                int8_t* dst = out.data.data() + (static_cast<size_t>(oy) * w_out + ox) * co;
+                int oc = 0;
+                for (; oc + 3 < co; oc += 4) {
+                    int64_t a0 = bias_i32[oc], a1 = bias_i32[oc + 1], a2 = bias_i32[oc + 2], a3 = bias_i32[oc + 3];
+                    const int8_t* w0_base = qw_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                    const int8_t* w1_base = w0_base + w_stride;
+                    const int8_t* w2_base = w1_base + w_stride;
+                    const int8_t* w3_base = w2_base + w_stride;
+                    for (int ky = 0; ky < kh; ++ky) {
+                        int iy = oy * sh + ky - pt;
+                        if (iy < 0 || iy >= x.h) continue;
+                        for (int kx = 0; kx < kw; ++kx) {
+                            int ix = ox * sw + kx - pl;
+                            if (ix < 0 || ix >= x.w) continue;
+                            size_t koff = (static_cast<size_t>(ky) * kw + kx) * ci;
+                            const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                            const int8_t* w0 = w0_base + koff;
+                            const int8_t* w1 = w1_base + koff;
+                            const int8_t* w2 = w2_base + koff;
+                            const int8_t* w3 = w3_base + koff;
+                            for (int ic = 0; ic < ci; ++ic) {
+                                int64_t xv = static_cast<int64_t>(xp[ic]);
+                                a0 += xv * static_cast<int64_t>(w0[ic]);
+                                a1 += xv * static_cast<int64_t>(w1[ic]);
+                                a2 += xv * static_cast<int64_t>(w2[ic]);
+                                a3 += xv * static_cast<int64_t>(w3[ic]);
+                            }
+                        }
+                    }
+                    dst[oc] = emit_q(a0, oc);
+                    dst[oc + 1] = emit_q(a1, oc + 1);
+                    dst[oc + 2] = emit_q(a2, oc + 2);
+                    dst[oc + 3] = emit_q(a3, oc + 3);
                 }
-                int8_t q = clamp_i8_val(val, relu);
-                if (use_lut) q = lut[static_cast<uint8_t>(q)];
-                dst[oc] = q;
+                for (; oc < co; ++oc) {
+                    int64_t acc = static_cast<int64_t>(bias_i32[oc]);
+                    const int8_t* w_oc = qw_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                    for (int ky = 0; ky < kh; ++ky) {
+                        int iy = oy * sh + ky - pt;
+                        if (iy < 0 || iy >= x.h) continue;
+                        for (int kx = 0; kx < kw; ++kx) {
+                            int ix = ox * sw + kx - pl;
+                            if (ix < 0 || ix >= x.w) continue;
+                            const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                            const int8_t* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+                            for (int ic = 0; ic < ci; ++ic) {
+                                acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(wp[ic]);
+                            }
+                        }
+                    }
+                    dst[oc] = emit_q(acc, oc);
+                }
             }
         }
-    }
+    });
 
     if (fw.block > 1) {
         out = apply_d2s_i8(out, fw.block);
@@ -537,6 +857,7 @@ TensorI8 exec_hw_conv_per_ch(const TensorI8& x,
 }
 
 // Compute exact integer accumulator peak on a single INT8 input tensor (preserves v1.1.0 single-sample MinMax parity).
+// Parallelized with per-row-chunk local min/max reductions merged deterministically.
 double compute_acc_peak_scale(const TensorI8& x,
                               double x_scale,
                               const std::vector<int8_t>& qw_ohwi,
@@ -556,33 +877,121 @@ double compute_acc_peak_scale(const TensorI8& x,
     int sw = fw.sw;
     int pt = fw.pads[0];
     int pl = fw.pads[1];
+    const size_t w_stride = static_cast<size_t>(kh) * kw * ci;
 
     std::vector<int64_t> max_acc(co, std::numeric_limits<int64_t>::min());
     std::vector<int64_t> min_acc(co, std::numeric_limits<int64_t>::max());
+    std::mutex merge_mu;
 
-    for (int oy = 0; oy < h_out; ++oy) {
-        for (int ox = 0; ox < w_out; ++ox) {
-            for (int oc = 0; oc < co; ++oc) {
-                int64_t acc = static_cast<int64_t>(bias_i32[oc]);
-                const int8_t* w_oc = qw_ohwi.data() + static_cast<size_t>(oc) * kh * kw * ci;
-                for (int ky = 0; ky < kh; ++ky) {
-                    int iy = oy * sh + ky - pt;
-                    if (iy < 0 || iy >= x.h) continue;
-                    for (int kx = 0; kx < kw; ++kx) {
-                        int ix = ox * sw + kx - pl;
-                        if (ix < 0 || ix >= x.w) continue;
-                        const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
-                        const int8_t* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+    const uint64_t est_macs = static_cast<uint64_t>(h_out) * w_out * co * kh * kw * ci;
+    ConvThreadPool::instance().parallel_for_rows(h_out, est_macs, [&](int oy0, int oy1) {
+        std::vector<int64_t> lmax(co, std::numeric_limits<int64_t>::min());
+        std::vector<int64_t> lmin(co, std::numeric_limits<int64_t>::max());
+        auto upd = [&](int oc, int64_t v) {
+            if (v > lmax[oc]) lmax[oc] = v;
+            if (v < lmin[oc]) lmin[oc] = v;
+        };
+        if (kh == 1 && kw == 1) {
+            for (int oy = oy0; oy < oy1; ++oy) {
+                int iy = oy * sh - pt;
+                bool y_ok = (iy >= 0 && iy < x.h);
+                for (int ox = 0; ox < w_out; ++ox) {
+                    int ix = ox * sw - pl;
+                    if (!y_ok || ix < 0 || ix >= x.w) {
+                        for (int oc = 0; oc < co; ++oc) upd(oc, static_cast<int64_t>(bias_i32[oc]));
+                        continue;
+                    }
+                    const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                    int oc = 0;
+                    for (; oc + 3 < co; oc += 4) {
+                        int64_t a0 = bias_i32[oc], a1 = bias_i32[oc + 1], a2 = bias_i32[oc + 2], a3 = bias_i32[oc + 3];
+                        const int8_t* w0 = qw_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        const int8_t* w1 = w0 + ci;
+                        const int8_t* w2 = w1 + ci;
+                        const int8_t* w3 = w2 + ci;
                         for (int ic = 0; ic < ci; ++ic) {
-                            acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(wp[ic]);
+                            int64_t xv = static_cast<int64_t>(xp[ic]);
+                            a0 += xv * static_cast<int64_t>(w0[ic]);
+                            a1 += xv * static_cast<int64_t>(w1[ic]);
+                            a2 += xv * static_cast<int64_t>(w2[ic]);
+                            a3 += xv * static_cast<int64_t>(w3[ic]);
                         }
+                        upd(oc, a0);
+                        upd(oc + 1, a1);
+                        upd(oc + 2, a2);
+                        upd(oc + 3, a3);
+                    }
+                    for (; oc < co; ++oc) {
+                        int64_t acc = static_cast<int64_t>(bias_i32[oc]);
+                        const int8_t* w0 = qw_ohwi.data() + static_cast<size_t>(oc) * ci;
+                        for (int ic = 0; ic < ci; ++ic) acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(w0[ic]);
+                        upd(oc, acc);
                     }
                 }
-                if (acc > max_acc[oc]) max_acc[oc] = acc;
-                if (acc < min_acc[oc]) min_acc[oc] = acc;
+            }
+        } else {
+            for (int oy = oy0; oy < oy1; ++oy) {
+                for (int ox = 0; ox < w_out; ++ox) {
+                    int oc = 0;
+                    for (; oc + 3 < co; oc += 4) {
+                        int64_t a0 = bias_i32[oc], a1 = bias_i32[oc + 1], a2 = bias_i32[oc + 2], a3 = bias_i32[oc + 3];
+                        const int8_t* w0_base = qw_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                        const int8_t* w1_base = w0_base + w_stride;
+                        const int8_t* w2_base = w1_base + w_stride;
+                        const int8_t* w3_base = w2_base + w_stride;
+                        for (int ky = 0; ky < kh; ++ky) {
+                            int iy = oy * sh + ky - pt;
+                            if (iy < 0 || iy >= x.h) continue;
+                            for (int kx = 0; kx < kw; ++kx) {
+                                int ix = ox * sw + kx - pl;
+                                if (ix < 0 || ix >= x.w) continue;
+                                size_t koff = (static_cast<size_t>(ky) * kw + kx) * ci;
+                                const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                                const int8_t* w0 = w0_base + koff;
+                                const int8_t* w1 = w1_base + koff;
+                                const int8_t* w2 = w2_base + koff;
+                                const int8_t* w3 = w3_base + koff;
+                                for (int ic = 0; ic < ci; ++ic) {
+                                    int64_t xv = static_cast<int64_t>(xp[ic]);
+                                    a0 += xv * static_cast<int64_t>(w0[ic]);
+                                    a1 += xv * static_cast<int64_t>(w1[ic]);
+                                    a2 += xv * static_cast<int64_t>(w2[ic]);
+                                    a3 += xv * static_cast<int64_t>(w3[ic]);
+                                }
+                            }
+                        }
+                        upd(oc, a0);
+                        upd(oc + 1, a1);
+                        upd(oc + 2, a2);
+                        upd(oc + 3, a3);
+                    }
+                    for (; oc < co; ++oc) {
+                        int64_t acc = static_cast<int64_t>(bias_i32[oc]);
+                        const int8_t* w_oc = qw_ohwi.data() + static_cast<size_t>(oc) * w_stride;
+                        for (int ky = 0; ky < kh; ++ky) {
+                            int iy = oy * sh + ky - pt;
+                            if (iy < 0 || iy >= x.h) continue;
+                            for (int kx = 0; kx < kw; ++kx) {
+                                int ix = ox * sw + kx - pl;
+                                if (ix < 0 || ix >= x.w) continue;
+                                const int8_t* xp = x.data.data() + (static_cast<size_t>(iy) * x.w + ix) * ci;
+                                const int8_t* wp = w_oc + (static_cast<size_t>(ky) * kw + kx) * ci;
+                                for (int ic = 0; ic < ci; ++ic) {
+                                    acc += static_cast<int64_t>(xp[ic]) * static_cast<int64_t>(wp[ic]);
+                                }
+                            }
+                        }
+                        upd(oc, acc);
+                    }
+                }
             }
         }
-    }
+        std::lock_guard<std::mutex> lk(merge_mu);
+        for (int oc = 0; oc < co; ++oc) {
+            if (lmax[oc] > max_acc[oc]) max_acc[oc] = lmax[oc];
+            if (lmin[oc] < min_acc[oc]) min_acc[oc] = lmin[oc];
+        }
+    });
 
     double peak_max = 0.0;
     for (int oc = 0; oc < co; ++oc) {
@@ -2419,6 +2828,11 @@ QuantExecutionResult run_quantization(
     } else {
         emit_q_progress(on_event, "calibrate_range", 15, "log.stage.quantize");
         for (size_t s = 0; s < n_samples; ++s) {
+            if (n_samples > 1) {
+                int pct = 15 + static_cast<int>((s * 18) / n_samples);
+                emit_q_progress(on_event, "calibrate_range", pct, "log.stage.quantize",
+                                "FP32 range sample " + std::to_string(s + 1) + "/" + std::to_string(n_samples));
+            }
             run_fp32_sample(
                 s,
                 [&](const TensorF32& x0) { input_stats.observe_range(x0.data.data(), x0.data.size()); },
@@ -2437,6 +2851,11 @@ QuantExecutionResult run_quantization(
                 post_stats[i].init_hist(hbins);
             }
             for (size_t s = 0; s < n_samples; ++s) {
+                if (n_samples > 1) {
+                    int pct = 35 + static_cast<int>((s * 15) / n_samples);
+                    emit_q_progress(on_event, "calibrate_hist", pct, "log.stage.quantize",
+                                    "FP32 hist sample " + std::to_string(s + 1) + "/" + std::to_string(n_samples));
+                }
                 run_fp32_sample(
                     s,
                     [&](const TensorF32& x0) { input_stats.observe_hist(x0.data.data(), x0.data.size()); },
@@ -3083,6 +3502,11 @@ QuantExecutionResult run_quantization(
         }
 
         for (size_t s = 0; s < bc_samples; ++s) {
+            if (bc_samples > 1) {
+                int pct = 65 + static_cast<int>((s * 8) / bc_samples);
+                emit_q_progress(on_event, "bias_correction", pct, "log.stage.quantize",
+                                "Bias correction sample " + std::to_string(s + 1) + "/" + std::to_string(bc_samples));
+            }
             std::map<std::string, TensorF32> fp_live;
             if (ckpt_k > 0) {
                 if (s == 0) {
@@ -3227,6 +3651,11 @@ QuantExecutionResult run_quantization(
     std::map<size_t, std::unique_ptr<BoundaryCheckpointWriter>> active_writers;
 
     for (size_t s = 0; s < n_samples; ++s) {
+        if (n_samples > 1) {
+            int pct = 75 + static_cast<int>((s * 18) / n_samples);
+            emit_q_progress(on_event, "quantize_eval", pct, "log.stage.quantize",
+                            "Eval sample " + std::to_string(s + 1) + "/" + std::to_string(n_samples));
+        }
         std::map<std::string, TensorF32> fp_live;
         std::map<std::string, TensorI8> q_live;
         if (ckpt_k > 0) {
