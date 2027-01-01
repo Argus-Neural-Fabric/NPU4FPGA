@@ -269,6 +269,15 @@ func main() {
 	if !visited["lang"] && cfgRes.Effective.Settings.Language != nil && *cfgRes.Effective.Settings.Language != "" {
 		preferredLang = *cfgRes.Effective.Settings.Language
 	}
+	effIgnoreCompat := *ignoreCompat
+	if !visited["ignore-compat"] && cfgRes.Effective.Settings.IgnoreCompatGate != nil {
+		effIgnoreCompat = *cfgRes.Effective.Settings.IgnoreCompatGate
+	}
+	if sub != "tui" {
+		for _, w := range cfgRes.Warnings {
+			fmt.Fprintf(os.Stderr, "[config] %s\n", w)
+		}
+	}
 
 	loc, err := i18n.NewBundle(*localesDir, preferredLang)
 	if err != nil {
@@ -298,7 +307,7 @@ func main() {
 		rep := compat.Analyze(compat.AnalyzeInput{
 			CoreBin:      corePath,
 			Schema:       schema,
-			IgnoreCompat: *ignoreCompat,
+			IgnoreCompat: effIgnoreCompat,
 		})
 		if *asJSON {
 			printJSON(map[string]any{
@@ -359,24 +368,33 @@ func main() {
 		fmt.Fprintln(os.Stderr, loc.T("error.core_not_found"))
 		os.Exit(1)
 	}
+	// Config < Env < CLI precedence for threads / OOC flags.
 	if visited["threads"] {
-		if *threadsFlag >= 0 && *threadsFlag <= 32 {
-			client.Threads = *threadsFlag
+		if *threadsFlag < 0 || *threadsFlag > 32 {
+			fatal(loc, fmt.Errorf("--threads must be in [0, 32], got %d", *threadsFlag))
 		}
-	} else if cfgRes.Effective.Settings.Threads != nil {
+		client.Threads = *threadsFlag
+		client.ThreadsSet = *threadsFlag > 0
+	} else if os.Getenv("ANF_THREADS") == "" && cfgRes.Effective.Settings.Threads != nil && *cfgRes.Effective.Settings.Threads > 0 {
 		client.Threads = *cfgRes.Effective.Settings.Threads
+		client.ThreadsSet = true
 	}
 	if visited["no-ooc"] {
 		client.OOCDisabled = *noOOCFlag
-	} else if cfgRes.Effective.Settings.OOCParallel != nil {
+		client.OOCSet = true
+	} else if os.Getenv("ANF_OOC") == "" && cfgRes.Effective.Settings.OOCParallel != nil {
 		client.OOCDisabled = !*cfgRes.Effective.Settings.OOCParallel
+		client.OOCSet = true
 	}
 	if visited["ooc-mem-mb"] {
-		if *oocMemMBFlag == 0 || (*oocMemMBFlag >= 64 && *oocMemMBFlag <= 8192) {
-			client.OOCMemMB = *oocMemMBFlag
+		if *oocMemMBFlag != 0 && (*oocMemMBFlag < 64 || *oocMemMBFlag > 8192) {
+			fatal(loc, fmt.Errorf("--ooc-mem-mb must be 0 or in [64, 8192], got %d", *oocMemMBFlag))
 		}
-	} else if cfgRes.Effective.Settings.OOCMemMB != nil {
+		client.OOCMemMB = *oocMemMBFlag
+		client.OOCMemSet = *oocMemMBFlag > 0
+	} else if os.Getenv("ANF_OOC_MEM_MB") == "" && cfgRes.Effective.Settings.OOCMemMB != nil && *cfgRes.Effective.Settings.OOCMemMB >= 64 {
 		client.OOCMemMB = *cfgRes.Effective.Settings.OOCMemMB
+		client.OOCMemSet = true
 	}
 
 	switch sub {
@@ -397,7 +415,7 @@ func main() {
 			Schema:         schema,
 			BundleDir:      *bundleDir,
 			HWManifestPath: *hwManifest,
-			IgnoreCompat:   *ignoreCompat,
+			IgnoreCompat:   effIgnoreCompat,
 		})
 		if *asJSON {
 			printJSON(rep)
@@ -432,25 +450,35 @@ func main() {
 		if effCalib == "" {
 			effCalib = *samplePath
 		}
-		effPreset := *calibPreset
-		if *calibPresetAlias != "" {
-			effPreset = *calibPresetAlias
-		}
 		effMethod := *quantMethod
 		if *quantMethodAlias != "" {
 			effMethod = *quantMethodAlias
+		} else if !visited["method"] && !visited["quant-method"] && cfgRes.Effective.Quantize.ActivationMethod != nil {
+			effMethod = *cfgRes.Effective.Quantize.ActivationMethod
 		}
 		effPct := *quantPercentile
 		if *quantPercentileAlias > 0 {
 			effPct = *quantPercentileAlias
+		} else if !visited["percentile"] && !visited["quant-percentile"] && cfgRes.Effective.Quantize.Percentile != nil {
+			effPct = *cfgRes.Effective.Quantize.Percentile
 		}
 		effWMethod := *quantWeightMethod
 		if *quantWeightMethodAlias != "" {
 			effWMethod = *quantWeightMethodAlias
+		} else if !visited["weight-method"] && !visited["quant-weight-method"] && cfgRes.Effective.Quantize.WeightMethod != nil {
+			effWMethod = *cfgRes.Effective.Quantize.WeightMethod
 		}
 		effMax := *maxSamples
 		if *maxSamplesAlias > 0 {
 			effMax = *maxSamplesAlias
+		} else if !visited["max-samples"] && !visited["calib-max-samples"] && cfgRes.Effective.Quantize.MaxSamples != nil {
+			effMax = *cfgRes.Effective.Quantize.MaxSamples
+		}
+		effPreset := *calibPreset
+		if *calibPresetAlias != "" {
+			effPreset = *calibPresetAlias
+		} else if !visited["calib-preset"] && !visited["preprocess"] && cfgRes.Effective.Quantize.ImagePreset != nil {
+			effPreset = *cfgRes.Effective.Quantize.ImagePreset
 		}
 		effProfile := *quantProfile
 		if effProfile == "" {
@@ -613,7 +641,7 @@ func main() {
 		rep := compat.Analyze(compat.AnalyzeInput{
 			CoreBin:      client.CoreBin,
 			Schema:       schema,
-			IgnoreCompat: *ignoreCompat,
+			IgnoreCompat: effIgnoreCompat,
 		})
 		if rep.HasFailure {
 			printCompatReport(loc, rep)
@@ -622,6 +650,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, "[COMPAT WARNING --ignore-compat] Proceeding despite core compatibility warnings.")
 		}
 
+		effCompileMax := *maxSamples
+		if *maxSamplesAlias > 0 {
+			effCompileMax = *maxSamplesAlias
+		} else if !visited["max-samples"] && !visited["calib-max-samples"] && cfgRes.Effective.Quantize.MaxSamples != nil {
+			effCompileMax = *cfgRes.Effective.Quantize.MaxSamples
+		}
 		effSample := *samplePath
 		if effSample == "" {
 			effSample = *calibPath
@@ -636,31 +670,39 @@ func main() {
 			effPreset := *calibPreset
 			if *calibPresetAlias != "" {
 				effPreset = *calibPresetAlias
+			} else if !visited["calib-preset"] && !visited["preprocess"] && cfgRes.Effective.Quantize.ImagePreset != nil {
+				effPreset = *cfgRes.Effective.Quantize.ImagePreset
 			}
-			if pcfg, perr := calibprep.ResolvePreset(effPreset, effPipeForPreset); perr == nil {
-				if prep, perr2 := calibprep.Prepare(effSample, inShape, pcfg, *maxSamples); perr2 == nil {
-					cleanupCompileCalib = prep.Cleanup
-					effSample = prep.Path
-				}
+			pcfg, perr := calibprep.ResolvePreset(effPreset, effPipeForPreset)
+			if perr != nil {
+				fatal(loc, perr)
 			}
+			prep, perr2 := calibprep.Prepare(effSample, inShape, pcfg, effCompileMax)
+			if perr2 != nil {
+				fatal(loc, perr2)
+			}
+			cleanupCompileCalib = prep.Cleanup
+			effSample = prep.Path
 		}
 		defer cleanupCompileCalib()
 
 		effCompileMethod := *quantMethod
 		if *quantMethodAlias != "" {
 			effCompileMethod = *quantMethodAlias
+		} else if !visited["method"] && !visited["quant-method"] && cfgRes.Effective.Quantize.ActivationMethod != nil {
+			effCompileMethod = *cfgRes.Effective.Quantize.ActivationMethod
 		}
 		effCompilePct := *quantPercentile
 		if *quantPercentileAlias > 0 {
 			effCompilePct = *quantPercentileAlias
+		} else if !visited["percentile"] && !visited["quant-percentile"] && cfgRes.Effective.Quantize.Percentile != nil {
+			effCompilePct = *cfgRes.Effective.Quantize.Percentile
 		}
 		effCompileWM := *quantWeightMethod
 		if *quantWeightMethodAlias != "" {
 			effCompileWM = *quantWeightMethodAlias
-		}
-		effCompileMax := *maxSamples
-		if *maxSamplesAlias > 0 {
-			effCompileMax = *maxSamplesAlias
+		} else if !visited["weight-method"] && !visited["quant-weight-method"] && cfgRes.Effective.Quantize.WeightMethod != nil {
+			effCompileWM = *cfgRes.Effective.Quantize.WeightMethod
 		}
 		effCompileProf := *quantProfile
 		if effCompileProf == "" {
@@ -695,6 +737,9 @@ func main() {
 		if threshold != nil {
 			params["nms_threshold"] = *threshold
 		}
+		if len(layerOverrides) > 0 {
+			params["layer_override"] = []string(layerOverrides)
+		}
 		overrides, perr := parseParamOverrides(extraParams)
 		if perr != nil {
 			fatal(loc, perr)
@@ -714,9 +759,9 @@ func main() {
 			ONNXPath:     *onnxPath,
 			OutDir:       *outDir,
 			Params:       params,
-			IgnoreCompat: *ignoreCompat,
+			IgnoreCompat: effIgnoreCompat,
 		}
-		if _, verr := coreclient.BuildCompileArgsWithSchema(req, tgtSchema, *ignoreCompat); verr != nil {
+		if _, verr := coreclient.BuildCompileArgsWithSchema(req, tgtSchema, effIgnoreCompat); verr != nil {
 			fatal(loc, verr)
 		}
 
@@ -730,7 +775,7 @@ func main() {
 		}
 		printJSON(res.Raw)
 
-	case "tui":
+		case "tui":
 		schema, err := client.GetTargets(ctx)
 		if err != nil {
 			fatal(loc, err)
@@ -738,7 +783,7 @@ func main() {
 		rep := compat.Analyze(compat.AnalyzeInput{
 			CoreBin:      client.CoreBin,
 			Schema:       schema,
-			IgnoreCompat: *ignoreCompat,
+			IgnoreCompat: effIgnoreCompat,
 		})
 		if rep.HasFailure {
 			printCompatReport(loc, rep)

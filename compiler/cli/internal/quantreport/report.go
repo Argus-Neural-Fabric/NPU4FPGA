@@ -108,7 +108,7 @@ type DiffReport struct {
 	Layers          []LayerDiff `json:"layers"`
 }
 
-// LoadReport reads a quant_report.json file from disk.
+// LoadReport reads and schema-validates a quant_report.json file from disk.
 func LoadReport(path string) (*Report, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -117,6 +117,9 @@ func LoadReport(path string) (*Report, error) {
 	var rep Report
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		return nil, fmt.Errorf("invalid quant_report.json: %w", err)
+	}
+	if rep.QuantReportSchema != 0 && (rep.QuantReportSchema < 1 || rep.QuantReportSchema > 1) {
+		return nil, fmt.Errorf("unsupported quant_report_schema=%d (expected 1)", rep.QuantReportSchema)
 	}
 	return &rep, nil
 }
@@ -149,7 +152,9 @@ func CompareReports(base, cur *Report, baseLabel, curLabel string) *DiffReport {
 	}
 	byName := make(map[string]LayerMetrics, len(base.Layers))
 	for _, bl := range base.Layers {
-		byName[bl.OutName] = bl
+		if bl.OutName != "" {
+			byName[bl.OutName] = bl
+		}
 	}
 	for _, cl := range cur.Layers {
 		bl, ok := byName[cl.OutName]

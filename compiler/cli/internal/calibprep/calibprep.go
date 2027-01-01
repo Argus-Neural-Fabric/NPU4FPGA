@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -102,10 +104,23 @@ func isImageExt(ext string) bool {
 	}
 }
 
-// Prepare inspects calibPath; if it points to images (single JPG/PNG, directory of images,
-// or text list of image paths) or a DEFLATE-compressed .npz, it deterministically converts
-// them into an uncompressed ZIP_STORED .npz for zero-dependency anf-cc.
+const maxNPZDecompressBytes = int64(1) << 30 // 1 GiB cap
+
+// Prepare inspects calibPath without cancellation context.
 func Prepare(calibPath string, targetShape []int64, cfg PreprocessConfig, maxSamples int) (*PreparedSource, error) {
+	return PrepareContext(context.Background(), calibPath, targetShape, cfg, maxSamples)
+}
+
+// PrepareContext inspects calibPath; if it points to images (single JPG/PNG, directory of images,
+// or text list of image paths) or a DEFLATE-compressed .npz, it deterministically converts
+// them into an uncompressed ZIP_STORED .npz for zero-dependency anf-cc, honoring ctx cancellation.
+func PrepareContext(ctx context.Context, calibPath string, targetShape []int64, cfg PreprocessConfig, maxSamples int) (*PreparedSource, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(calibPath) == "" {
 		return &PreparedSource{Path: "", SourceKind: "passthrough", Cleanup: func() {}}, nil
 	}
@@ -123,7 +138,7 @@ func Prepare(calibPath string, targetShape []int64, cfg PreprocessConfig, maxSam
 		if !needsUnpack {
 			return &PreparedSource{Path: calibPath, SourceKind: "passthrough", Cleanup: func() {}}, nil
 		}
-		tmpFile, n, derr := decompressNPZToStored(calibPath, maxSamples)
+		tmpFile, n, derr := decompressNPZToStored(ctx, calibPath, maxSamples)
 		if derr != nil {
 			return nil, derr
 		}
@@ -197,6 +212,9 @@ func Prepare(calibPath string, targetShape []int64, cfg PreprocessConfig, maxSam
 		return nil, fmt.Errorf("image calibration requires static [1,C,H,W] model input shape, got %v", targetShape)
 	}
 	c, h, w := int(targetShape[1]), int(targetShape[2]), int(targetShape[3])
+	if h <= 0 || w <= 0 {
+		return nil, fmt.Errorf("image calibration requires positive H,W dimensions, got %v", targetShape)
+	}
 	if c != 3 && c != 1 {
 		return nil, fmt.Errorf("image calibration supports 1 or 3 input channels, model expects C=%d", c)
 	}
@@ -212,6 +230,12 @@ func Prepare(calibPath string, targetShape []int64, cfg PreprocessConfig, maxSam
 	zw := zip.NewWriter(tmpF)
 
 	for idx, ip := range imgPaths {
+		if err := ctx.Err(); err != nil {
+			_ = zw.Close()
+			_ = tmpF.Close()
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
 		tensor, perr := loadAndPreprocessImage(ip, c, h, w, cfg)
 		if perr != nil {
 			_ = zw.Close()
@@ -308,7 +332,7 @@ func npzHasCompression(path string) (bool, error) {
 	return false, nil
 }
 
-func decompressNPZToStored(path string, maxSamples int) (string, int, error) {
+func decompressNPZToStored(ctx context.Context, path string, maxSamples int) (string, int, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return "", 0, err
@@ -332,8 +356,15 @@ func decompressNPZToStored(path string, maxSamples int) (string, int, error) {
 	}
 	tmpPath := tmpF.Name()
 	zw := zip.NewWriter(tmpF)
+	var totalBytes int64
 
 	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			_ = zw.Close()
+			_ = tmpF.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, err
+		}
 		rc, oerr := f.Open()
 		if oerr != nil {
 			_ = zw.Close()
@@ -341,8 +372,24 @@ func decompressNPZToStored(path string, maxSamples int) (string, int, error) {
 			_ = os.Remove(tmpPath)
 			return "", 0, oerr
 		}
-		var buf bytes.Buffer
-		_, cerr := buf.ReadFrom(rc)
+		// Normalize extension to lowercase .npy so zero-dependency anf-cc always recognizes it.
+		entryName := f.Name
+		if len(entryName) >= 4 && strings.EqualFold(entryName[len(entryName)-4:], ".npy") {
+			entryName = entryName[:len(entryName)-4] + ".npy"
+		}
+		wtr, herr := zw.CreateHeader(&zip.FileHeader{Name: entryName, Method: zip.Store})
+		if herr != nil {
+			_ = rc.Close()
+			_ = zw.Close()
+			_ = tmpF.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, herr
+		}
+		remain := maxNPZDecompressBytes - totalBytes
+		if remain < 0 {
+			remain = 0
+		}
+		n, cerr := io.Copy(wtr, io.LimitReader(rc, remain+1))
 		_ = rc.Close()
 		if cerr != nil {
 			_ = zw.Close()
@@ -350,18 +397,12 @@ func decompressNPZToStored(path string, maxSamples int) (string, int, error) {
 			_ = os.Remove(tmpPath)
 			return "", 0, cerr
 		}
-		wtr, herr := zw.CreateHeader(&zip.FileHeader{Name: f.Name, Method: zip.Store})
-		if herr != nil {
+		totalBytes += n
+		if totalBytes > maxNPZDecompressBytes {
 			_ = zw.Close()
 			_ = tmpF.Close()
 			_ = os.Remove(tmpPath)
-			return "", 0, herr
-		}
-		if _, werr := wtr.Write(buf.Bytes()); werr != nil {
-			_ = zw.Close()
-			_ = tmpF.Close()
-			_ = os.Remove(tmpPath)
-			return "", 0, werr
+			return "", 0, fmt.Errorf("compressed .npz exceeds %d bytes safety cap", maxNPZDecompressBytes)
 		}
 	}
 	if err := zw.Close(); err != nil {
@@ -369,7 +410,10 @@ func decompressNPZToStored(path string, maxSamples int) (string, int, error) {
 		_ = os.Remove(tmpPath)
 		return "", 0, err
 	}
-	_ = tmpF.Close()
+	if err := tmpF.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, err
+	}
 	return tmpPath, len(files), nil
 }
 

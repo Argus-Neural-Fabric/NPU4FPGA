@@ -19,32 +19,46 @@ import (
 // Client invokes the standalone native compiler core (anf-cc) via JSON/NDJSON subprocess protocol (zero CGO).
 type Client struct {
 	CoreBin     string
-	Threads     int  // 0 = auto (hardware concurrency); 1..32 = explicit ANF_THREADS
-	OOCDisabled bool // false (default) = ANF_OOC=1; true = ANF_OOC=0
+	Threads     int  // 0 = auto / inherit env unless ThreadsSet; 1..32 = explicit ANF_THREADS
+	ThreadsSet  bool // true when Threads was explicitly configured (config or CLI/TUI)
+	OOCDisabled bool // true = explicit ANF_OOC=0
+	OOCSet      bool // true when OOCDisabled was explicitly configured (config or CLI/TUI); false preserves host ANF_OOC
 	OOCMemMB    int  // 0 = default (512 MB); 64..8192 = explicit ANF_OOC_MEM_MB
+	OOCMemSet   bool // true when OOCMemMB was explicitly configured
 }
 
 func (c *Client) applyEnv(cmd *exec.Cmd) {
 	if c == nil {
 		return
 	}
+	stripThreads := c.ThreadsSet || c.Threads > 0
+	stripOOC := c.OOCSet || c.OOCDisabled
+	stripOOCMem := c.OOCMemSet || (c.OOCMemMB >= 64 && c.OOCMemMB <= 8192)
 	base := os.Environ()
 	env := make([]string, 0, len(base)+3)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "ANF_THREADS=") || strings.HasPrefix(kv, "ANF_OOC=") || strings.HasPrefix(kv, "ANF_OOC_MEM_MB=") {
+		if stripThreads && strings.HasPrefix(kv, "ANF_THREADS=") {
+			continue
+		}
+		if stripOOC && strings.HasPrefix(kv, "ANF_OOC=") {
+			continue
+		}
+		if stripOOCMem && strings.HasPrefix(kv, "ANF_OOC_MEM_MB=") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	if c.Threads > 0 {
+	if stripThreads && c.Threads > 0 {
 		env = append(env, fmt.Sprintf("ANF_THREADS=%d", c.Threads))
 	}
-	if c.OOCDisabled {
-		env = append(env, "ANF_OOC=0")
-	} else {
-		env = append(env, "ANF_OOC=1")
+	if stripOOC {
+		if c.OOCDisabled {
+			env = append(env, "ANF_OOC=0")
+		} else {
+			env = append(env, "ANF_OOC=1")
+		}
 	}
-	if c.OOCMemMB >= 64 && c.OOCMemMB <= 8192 {
+	if stripOOCMem && c.OOCMemMB >= 64 && c.OOCMemMB <= 8192 {
 		env = append(env, fmt.Sprintf("ANF_OOC_MEM_MB=%d", c.OOCMemMB))
 	}
 	cmd.Env = env
@@ -406,6 +420,14 @@ func BuildCompileArgs(req CompileRequest) []string {
 		}
 		var formatted string
 		switch x := v.(type) {
+		case []string:
+			for _, item := range x {
+				item = strings.TrimSpace(sanitizeArg(item))
+				if item != "" {
+					args = append(args, "--param", sanitizeArg(k)+"="+item)
+				}
+			}
+			continue
 		case bool:
 			formatted = strconv.FormatBool(x)
 		case string:
@@ -544,7 +566,12 @@ func (c *Client) runStream(ctx context.Context, args []string, onEvent func(Core
 			errEvent = &cp
 		}
 	}
+	scanErr := scanner.Err()
 	waitErr := cmd.Wait()
+	label := "command"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		label = args[0]
+	}
 	if errEvent != nil {
 		return nil, &CoreError{
 			Code:    errEvent.Code,
@@ -552,11 +579,14 @@ func (c *Client) runStream(ctx context.Context, args []string, onEvent func(Core
 			Issues:  errEvent.Issues,
 		}
 	}
+	if scanErr != nil {
+		return nil, fmt.Errorf("anf-cc %s stdout read error: %w", label, scanErr)
+	}
 	if waitErr != nil {
-		return nil, fmt.Errorf("anf-cc compile failed: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("anf-cc %s failed: %w: %s", label, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	if result == nil {
-		return nil, errors.New("anf-cc exited without result event")
+		return nil, fmt.Errorf("anf-cc %s exited without result event", label)
 	}
 	return result, nil
 }

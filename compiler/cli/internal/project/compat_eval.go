@@ -88,7 +88,13 @@ func compareVersionPair(label, saved, current string, eval *CompatEval) {
 			fmt.Sprintf("%s version differs (project=%s, current=%s); quantization/fusion output may differ.", label, saved, current))
 		eval.RecommendRebuild = true
 		eval.EnableDiffBaseline = true
+		return
 	}
+	// Exact string differs while numeric M.m.p matches -> prerelease/build metadata differs.
+	eval.add(SeverityWarn, "VERSION_PRERELEASE_DIFF_"+strings.ToUpper(label),
+		fmt.Sprintf("%s prerelease/build suffix differs (project=%s, current=%s); behavior may vary.", label, saved, current))
+	eval.RecommendRebuild = true
+	eval.EnableDiffBaseline = true
 }
 
 // EvaluateCompat evaluates schema, unknown fields, compiler/ISA versions, and asset integrity.
@@ -152,6 +158,36 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 				m.CreatedBy.ISA, cur.ISA))
 		eval.RecommendRebuild = true
 	}
+	if m.CreatedBy.HWAbi != "" && cur.HWAbi != "" && m.CreatedBy.HWAbi != cur.HWAbi {
+		eval.add(SeverityWarn, "HW_ABI_DIFF",
+			fmt.Sprintf("HW ABI range differs (project=%s, current=%s).",
+				m.CreatedBy.HWAbi, cur.HWAbi))
+		eval.RecommendRebuild = true
+	}
+	if m.Quantize.Snapshot.GeneratedByCoreVersion != "" && cur.CoreVersion != "" &&
+		m.Quantize.Snapshot.GeneratedByCoreVersion != cur.CoreVersion {
+		compareVersionPair("snapshot_core", m.Quantize.Snapshot.GeneratedByCoreVersion, cur.CoreVersion, &eval)
+	}
+	checkSnapHash := func(label, relPath, expected string) {
+		if strings.TrimSpace(relPath) == "" || strings.TrimSpace(expected) == "" {
+			return
+		}
+		resolved := ResolvePath(projectDir, relPath)
+		if info, err := os.Stat(resolved); err != nil || info.IsDir() {
+			return
+		}
+		got, err := FileSHA256(resolved)
+		if err != nil {
+			eval.add(SeverityWarn, label+"_HASH_ERR", fmt.Sprintf("Failed to hash %s (%s): %v", label, resolved, err))
+		} else if !strings.EqualFold(got, expected) {
+			eval.add(SeverityWarn, label+"_SHA256_MISMATCH",
+				fmt.Sprintf("%s SHA-256 mismatch for %s (expected %.12s..., got %.12s...); snapshot may be stale or modified.",
+					label, resolved, expected, got))
+			eval.EnableDiffBaseline = true
+		}
+	}
+	checkSnapHash("PROFILE", m.Quantize.Snapshot.ProfilePath, m.Quantize.Snapshot.ProfileSHA256)
+	checkSnapHash("REPORT", m.Quantize.Snapshot.ReportPath, m.Quantize.Snapshot.ReportSHA256)
 
 	// Verify ONNX presence and integrity (SHA-256).
 	if strings.TrimSpace(m.Model.Path) != "" {

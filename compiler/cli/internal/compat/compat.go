@@ -269,6 +269,33 @@ func Analyze(in AnalyzeInput) Report {
 				SuggestionKey: sug,
 			})
 		}
+
+		// Quantization profile & report schema handshake (catches pre-quant legacy v1.1.0 anf-cc).
+		checkQuantSchema := func(id, titleKey string, got, lo, hi int) {
+			if got < lo || got > hi {
+				rep.add(CheckItem{
+					ID:            id,
+					Status:        StatusFail,
+					TitleKey:      titleKey,
+					Actual:        fmt.Sprintf("v%d", got),
+					Expected:      fmt.Sprintf("v%d..v%d", lo, hi),
+					Detail:        "core quantization schema version missing or outside frontend range",
+					SuggestionKey: "compat.suggest.align_core_cli",
+				})
+			} else {
+				rep.add(CheckItem{
+					ID:       id,
+					Status:   StatusPass,
+					TitleKey: titleKey,
+					Actual:   fmt.Sprintf("v%d", got),
+					Expected: fmt.Sprintf("v%d..v%d", lo, hi),
+				})
+			}
+		}
+		checkQuantSchema("quant_profile_schema", "compat.check.quant_profile_schema",
+			in.Schema.QuantProfileSchemaVersion, QuantProfileSchemaMin, QuantProfileSchemaMax)
+		checkQuantSchema("quant_report_schema", "compat.check.quant_report_schema",
+			in.Schema.QuantReportSchemaVersion, QuantReportSchemaMin, QuantReportSchemaMax)
 	}
 
 	// 2. Optional bundle manifest analysis

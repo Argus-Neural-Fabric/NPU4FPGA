@@ -3,6 +3,7 @@ package project
 import (
 	"archive/zip"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -354,5 +355,86 @@ func TestProjectManifestReflectNoDrift(t *testing.T) {
 	}
 	if len(unk) > 0 {
 		t.Fatalf("DRIFT: populated Manifest reported unknown keys on reload: %v", unk)
+	}
+}
+
+func TestExtractPackageSafeMergeAndSecurity(t *testing.T) {
+	// 1. Create a valid source project archive
+	src := t.TempDir()
+	m := &Manifest{
+		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
+		Name:                 "merge_src",
+		Target:               "kv260",
+	}
+	if err := SaveManifest(src, m, false); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "merge_src"+ArchiveExt)
+	if _, err := ExportPackage(src, m, ExportOptions{Mode: ExportLightweight, OutputZipPath: zipPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Existing project dir: safe merge preserves bundle_out/, .history/, .anf_quant_cache/, user file, and writes .bak
+	dstProj := t.TempDir()
+	if err := SaveManifest(dstProj, &Manifest{ProjectSchemaVersion: ProjectSchemaVersion, Tool: ToolName, Name: "old_name"}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Join(dstProj, "bundle_out"), 0o755)
+	_ = os.WriteFile(filepath.Join(dstProj, "bundle_out", "keep.bin"), []byte("bundle"), 0o644)
+	_ = os.MkdirAll(filepath.Join(dstProj, ".anf_quant_cache"), 0o755)
+	_ = os.WriteFile(filepath.Join(dstProj, ".anf_quant_cache", "cache.bin"), []byte("cache"), 0o644)
+	_ = os.WriteFile(filepath.Join(dstProj, "user_notes.txt"), []byte("do not wipe"), 0o644)
+
+	if err := ExtractPackage(zipPath, dstProj); err != nil {
+		t.Fatalf("safe merge ExtractPackage failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstProj, ManifestFileName+".bak")); err != nil {
+		t.Fatalf("expected manifest backup after safe merge: %v", err)
+	}
+	for _, keep := range []string{
+		filepath.Join(dstProj, "bundle_out", "keep.bin"),
+		filepath.Join(dstProj, ".anf_quant_cache", "cache.bin"),
+		filepath.Join(dstProj, "user_notes.txt"),
+	} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected %s preserved on safe merge: %v", keep, err)
+		}
+	}
+
+	// 3. Existing non-empty NON-project dir MUST be rejected (never silently wiped)
+	nonProj := t.TempDir()
+	_ = os.WriteFile(filepath.Join(nonProj, "important.txt"), []byte("keep"), 0o644)
+	err := ExtractPackage(zipPath, nonProj)
+	if !errors.Is(err, ErrDestNotEmptyNonProject) {
+		t.Fatalf("expected ErrDestNotEmptyNonProject, got %v", err)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(nonProj, "important.txt")); rerr != nil || string(got) != "keep" {
+		t.Fatalf("non-project file was harmed: %v %q", rerr, string(got))
+	}
+
+	// 4. Reject ADS ':', Windows drive letter, and symlink entry
+	for _, bad := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"foo:stream.txt", 0o644},
+		{`C:\evil.txt`, 0o644},
+		{"/abs.txt", 0o644},
+		{"link", os.ModeSymlink | 0o777},
+	} {
+		badZip := filepath.Join(t.TempDir(), "bad.anfc.zip")
+		f, _ := os.Create(badZip)
+		zw := zip.NewWriter(f)
+		fh := &zip.FileHeader{Name: bad.name, Method: zip.Deflate}
+		fh.SetMode(bad.mode)
+		w, _ := zw.CreateHeader(fh)
+		_, _ = w.Write([]byte("x"))
+		_ = zw.Close()
+		_ = f.Close()
+
+		if err := ExtractPackage(badZip, filepath.Join(t.TempDir(), "out")); err == nil {
+			t.Fatalf("expected error for malicious entry %q (mode=%v)", bad.name, bad.mode)
+		}
 	}
 }

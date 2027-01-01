@@ -176,9 +176,16 @@ func LoadFromDirs(homeDir, workDir string) LoadResult {
 		return &cfg, true
 	}
 
-	// Avoid loading the exact same file twice if workDir == homeDir.
+	// Avoid loading the exact same file twice if workDir == homeDir (handles symlinks / case-insensitive FS).
 	sameFile := res.GlobalPath != "" && res.WorkspacePath != "" &&
 		filepath.Clean(res.GlobalPath) == filepath.Clean(res.WorkspacePath)
+	if !sameFile && res.GlobalPath != "" && res.WorkspacePath != "" {
+		if gi, gerr := os.Stat(res.GlobalPath); gerr == nil {
+			if wi, werr := os.Stat(res.WorkspacePath); werr == nil && os.SameFile(gi, wi) {
+				sameFile = true
+			}
+		}
+	}
 
 	if !sameFile {
 		if gcfg, ok := loadOne(res.GlobalPath, "global"); ok {
@@ -326,6 +333,30 @@ func validateConfig(cfg *CompilerConfig, label, path string, warnings *[]string)
 	if cfg.Settings.OOCMemMB != nil && *cfg.Settings.OOCMemMB != 0 && (*cfg.Settings.OOCMemMB < 64 || *cfg.Settings.OOCMemMB > 8192) {
 		*warnings = append(*warnings, fmt.Sprintf("%s config invalid settings.ooc_mem_mb=%d (%s); must be 0 or in [64, 8192] (ignored)", label, *cfg.Settings.OOCMemMB, path))
 		cfg.Settings.OOCMemMB = nil
+	}
+	rt := &cfg.Quantize.RiskThresholds
+	if rt.PassSQNRdB != nil && rt.WarnSQNRdB != nil && *rt.PassSQNRdB < *rt.WarnSQNRdB {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid quantize.risk_thresholds: pass_sqnr_db (%v) < warn_sqnr_db (%v) (ignored)", label, *rt.PassSQNRdB, *rt.WarnSQNRdB))
+		rt.PassSQNRdB = nil
+		rt.WarnSQNRdB = nil
+	}
+	if rt.PassCosine != nil && (*rt.PassCosine < -1 || *rt.PassCosine > 1) {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid quantize.risk_thresholds.pass_cosine=%v (ignored)", label, *rt.PassCosine))
+		rt.PassCosine = nil
+	}
+	if rt.WarnCosine != nil && (*rt.WarnCosine < -1 || *rt.WarnCosine > 1) {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid quantize.risk_thresholds.warn_cosine=%v (ignored)", label, *rt.WarnCosine))
+		rt.WarnCosine = nil
+	}
+	if rt.PassCosine != nil && rt.WarnCosine != nil && *rt.PassCosine < *rt.WarnCosine {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid quantize.risk_thresholds: pass_cosine (%v) < warn_cosine (%v) (ignored)", label, *rt.PassCosine, *rt.WarnCosine))
+		rt.PassCosine = nil
+		rt.WarnCosine = nil
+	}
+	if rt.WarnClipPct != nil && rt.HighClipPct != nil && *rt.WarnClipPct > *rt.HighClipPct {
+		*warnings = append(*warnings, fmt.Sprintf("%s config invalid quantize.risk_thresholds: warn_clip_pct (%v) > high_clip_pct (%v) (ignored)", label, *rt.WarnClipPct, *rt.HighClipPct))
+		rt.WarnClipPct = nil
+		rt.HighClipPct = nil
 	}
 }
 

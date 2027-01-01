@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
@@ -74,9 +75,12 @@ func SaveLightweightHistory(baseDir string, rep *quantreport.Report) (string, er
 		slim.Layers[i] = l
 	}
 
-	now := time.Now()
+var historySeq atomic.Uint64
+
+	now := time.Now().UTC()
+	seq := historySeq.Add(1)
 	methodTag := sanitizeTag(rep.Summary.ActMethod)
-	name := fmt.Sprintf("run_%s_%03d_%s.json", now.Format("20060102_150405"), now.Nanosecond()/1e6, methodTag)
+	name := fmt.Sprintf("run_%s_%09d_%03d_%s.json", now.Format("20060102_150405"), now.Nanosecond(), seq%1000, methodTag)
 	fullPath := filepath.Join(histDir, name)
 
 	data, err := json.Marshal(&slim)

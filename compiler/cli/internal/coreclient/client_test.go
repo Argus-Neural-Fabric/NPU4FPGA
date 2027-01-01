@@ -2,6 +2,7 @@ package coreclient
 
 import (
 	"context"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -136,5 +137,49 @@ func TestBuildQuantizeArgsCacheFlags(t *testing.T) {
 	joined := strings.Join(got, " ")
 	if !strings.Contains(joined, `--cache-dir D:\cache\.anf_quant_cache`) || !strings.Contains(joined, "--no-cache") {
 		t.Fatalf("expected cache flags in quantize args, got: %s", joined)
+	}
+}
+
+func TestApplyEnvPassthroughAndOverride(t *testing.T) {
+	t.Setenv("ANF_OOC", "0")
+	t.Setenv("ANF_THREADS", "4")
+	t.Setenv("ANF_OOC_MEM_MB", "256")
+
+	// Unset client fields MUST preserve host env vars (H1 fix)
+	c := &Client{}
+	cmd := exec.Command("noop")
+	c.applyEnv(cmd)
+	envMap := func(env []string) map[string]string {
+		m := make(map[string]string)
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	m1 := envMap(cmd.Env)
+	if m1["ANF_OOC"] != "0" || m1["ANF_THREADS"] != "4" || m1["ANF_OOC_MEM_MB"] != "256" {
+		t.Fatalf("expected host env passthrough, got OOC=%q THREADS=%q MEM=%q", m1["ANF_OOC"], m1["ANF_THREADS"], m1["ANF_OOC_MEM_MB"])
+	}
+
+	// Explicit overrides replace host env vars
+	c2 := &Client{Threads: 8, ThreadsSet: true, OOCDisabled: false, OOCSet: true, OOCMemMB: 1024, OOCMemSet: true}
+	cmd2 := exec.Command("noop")
+	c2.applyEnv(cmd2)
+	m2 := envMap(cmd2.Env)
+	if m2["ANF_OOC"] != "1" || m2["ANF_THREADS"] != "8" || m2["ANF_OOC_MEM_MB"] != "1024" {
+		t.Fatalf("expected explicit override, got OOC=%q THREADS=%q MEM=%q", m2["ANF_OOC"], m2["ANF_THREADS"], m2["ANF_OOC_MEM_MB"])
+	}
+
+	// Repeatable layer_override slice
+	args := BuildCompileArgs(CompileRequest{
+		ONNXPath: "m.onnx",
+		OutDir:   "out",
+		Params:   map[string]any{"layer_override": []string{"c0:method=mse", "c1:method=minmax"}},
+	})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--param layer_override=c0:method=mse --param layer_override=c1:method=minmax") {
+		t.Fatalf("expected repeatable layer_override params, got: %s", joined)
 	}
 }

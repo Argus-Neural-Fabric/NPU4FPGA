@@ -10,13 +10,15 @@ import (
 
 func validSchema() *coreclient.SchemaDocument {
 	return &coreclient.SchemaDocument{
-		SchemaVersion:       1,
-		BundleSchemaVersion: 1,
-		CoreVersion:         "1.1.0",
-		MinHWABI:            "1.0.0",
-		MaxHWABI:            "1.1.999",
-		ISAMajor:            1,
-		ISAMinor:            0,
+		SchemaVersion:             1,
+		BundleSchemaVersion:       1,
+		QuantProfileSchemaVersion: 1,
+		QuantReportSchemaVersion:  1,
+		CoreVersion:               "1.1.0",
+		MinHWABI:                  "1.0.0",
+		MaxHWABI:                  "1.1.999",
+		ISAMajor:                  1,
+		ISAMinor:                  0,
 	}
 }
 
@@ -37,6 +39,15 @@ func TestAnalyzeCoreHandshake(t *testing.T) {
 	repIgnored := Analyze(AnalyzeInput{Schema: bad, IgnoreCompat: true})
 	if repIgnored.Overall != StatusWarn || repIgnored.HasFailure {
 		t.Fatalf("expected WARN with IgnoreCompat=true, got %+v", repIgnored)
+	}
+
+	// Legacy v1.1.0 core without quant schema fields (0) MUST fail handshake
+	legacy := validSchema()
+	legacy.QuantProfileSchemaVersion = 0
+	legacy.QuantReportSchemaVersion = 0
+	repLegacy := Analyze(AnalyzeInput{Schema: legacy})
+	if repLegacy.Overall != StatusFail || !repLegacy.HasFailure {
+		t.Fatalf("expected FAIL for legacy core missing quant schemas, got %+v", repLegacy)
 	}
 }
 

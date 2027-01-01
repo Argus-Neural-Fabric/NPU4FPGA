@@ -53,14 +53,14 @@ func ListManagedEntries(projectDir string) []string {
 }
 
 // CleanManagedEntries removes ONLY whitelisted ANF-managed entries inside projectDir.
-// Unrelated user files in projectDir are strictly preserved.
+// Unrelated user files in projectDir are strictly preserved. Uses Lstat so dangling symlinks are handled cleanly.
 func CleanManagedEntries(projectDir string) error {
 	if strings.TrimSpace(projectDir) == "" {
 		return fmt.Errorf("project directory is empty")
 	}
 	for _, rel := range ManagedSubpaths {
 		target := filepath.Join(projectDir, rel)
-		if _, err := os.Stat(target); err != nil {
+		if _, err := os.Lstat(target); err != nil {
 			continue
 		}
 		if err := os.RemoveAll(target); err != nil {

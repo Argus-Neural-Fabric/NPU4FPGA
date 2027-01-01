@@ -4,9 +4,55 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"os"
+	"math"
 	"strings"
+
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
+
+func sanitizeFloatForJSON(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func sanitizeReportForJSON(rep *Report) Report {
+	cp := *rep
+	cp.Summary.MeanSQNRdB = sanitizeFloatForJSON(cp.Summary.MeanSQNRdB)
+	cp.Summary.MinSQNRdB = sanitizeFloatForJSON(cp.Summary.MinSQNRdB)
+	cp.Summary.MeanCosineSim = sanitizeFloatForJSON(cp.Summary.MeanCosineSim)
+	cp.Summary.MinCosineSim = sanitizeFloatForJSON(cp.Summary.MinCosineSim)
+	cp.Summary.OutputSQNRdB = sanitizeFloatForJSON(cp.Summary.OutputSQNRdB)
+	cp.Summary.OutputCosineSim = sanitizeFloatForJSON(cp.Summary.OutputCosineSim)
+	cp.Layers = make([]LayerMetrics, len(rep.Layers))
+	for i, l := range rep.Layers {
+		l.SQNRdB = sanitizeFloatForJSON(l.SQNRdB)
+		l.CosineSim = sanitizeFloatForJSON(l.CosineSim)
+		l.MSE = sanitizeFloatForJSON(l.MSE)
+		l.MAE = sanitizeFloatForJSON(l.MAE)
+		l.MaxAbsErr = sanitizeFloatForJSON(l.MaxAbsErr)
+		l.ClipRate = sanitizeFloatForJSON(l.ClipRate)
+		l.SaturationRate = sanitizeFloatForJSON(l.SaturationRate)
+		l.DynamicRangeUtil = sanitizeFloatForJSON(l.DynamicRangeUtil)
+		l.OutScale = sanitizeFloatForJSON(l.OutScale)
+		l.FP32Min = sanitizeFloatForJSON(l.FP32Min)
+		l.FP32Max = sanitizeFloatForJSON(l.FP32Max)
+		l.FP32AbsMax = sanitizeFloatForJSON(l.FP32AbsMax)
+		l.HistLo = sanitizeFloatForJSON(l.HistLo)
+		l.HistHi = sanitizeFloatForJSON(l.HistHi)
+		if l.SensitivitySQNRdB != nil {
+			v := sanitizeFloatForJSON(*l.SensitivitySQNRdB)
+			l.SensitivitySQNRdB = &v
+		}
+		if l.SensitivityCosine != nil {
+			v := sanitizeFloatForJSON(*l.SensitivityCosine)
+			l.SensitivityCosine = &v
+		}
+		cp.Layers[i] = l
+	}
+	return cp
+}
 
 // RenderHTML generates a self-contained single-file offline HTML quantization report
 // styled as a flat, crisp, light classic EDA sign-off report with full offline interactivity
@@ -17,9 +63,10 @@ func RenderHTML(rep *Report) string {
 		return "<!DOCTYPE html><html><body><p>Empty report</p></body></html>"
 	}
 	s := rep.Summary
-	rawJSON, err := json.Marshal(rep)
+	san := sanitizeReportForJSON(rep)
+	rawJSON, err := json.Marshal(&san)
 	if err != nil {
-		rawJSON = []byte("{}")
+		rawJSON = []byte(`{"layers":[]}`)
 	}
 	// Prevent accidental script-tag termination inside embedded JSON.
 	safeJSON := strings.ReplaceAll(string(rawJSON), "</", `<\/`)
@@ -225,7 +272,7 @@ table.data tr.selected{background:var(--blue-soft)}
 	b.WriteString(`<script>
 const REPORT = JSON.parse(document.getElementById("report-data").textContent);
 const LAYERS = REPORT.layers || [];
-let state = { zoom: 1, pan: 0, risk: "ALL", query: "", sortCol: "op_idx", sortAsc: true, selectedIdx: LAYERS.length ? 0 : -1, histsBuilt: false };
+let state = { zoom: 1, pan: 0, risk: "ALL", query: "", sortCol: "op_idx", sortAsc: true, selectedIdx: LAYERS.length ? LAYERS[0].op_idx : -1, histsBuilt: false };
 
 const COLS = [
   ["op_idx","#",false],
@@ -240,7 +287,7 @@ const COLS = [
   ["risk_level","Risk",true]
 ];
 
-function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function esc(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
 function riskColor(r){return r==="HIGH_RISK"?"#cf222e":r==="WARN"?"#9a6700":"#1a7f37";}
 function fmtNum(v,d){return Number.isFinite(v)?v.toFixed(d):"-";}
 function fmtSci(v){return Number.isFinite(v)?v.toExponential(2):"-";}
@@ -476,9 +523,14 @@ function exportCSV(){
   const rows=getFiltered();
   const hdr=["op_idx","name","op_type","method_used","overridden","out_scale","shift","sqnr_db","cosine_sim","mse","max_abs_err","clip_rate","dynamic_range_util","risk_level"];
   const lines=[hdr.join(",")];
-  rows.forEach(l=>lines.push(hdr.map(k=>JSON.stringify(l[k]??"")).join(",")));
+  rows.forEach(l=>lines.push(hdr.map(k=>{
+    const s=String(l[k]??"");
+    return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;
+  }).join(",")));
   const blob=new Blob([lines.join("\n")],{type:"text/csv;charset=utf-8"});
-  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="quant_report.csv"; a.click();
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a"); a.href=url; a.download="quant_report.csv"; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 renderHead(); renderTable(); renderSQNRChart(); renderInspector(); renderSensitivity();
@@ -487,9 +539,9 @@ renderHead(); renderTable(); renderSQNRChart(); renderInspector(); renderSensiti
 	return b.String()
 }
 
-// WriteHTML writes RenderHTML(rep) to path.
+// WriteHTML writes RenderHTML(rep) to path atomically.
 func WriteHTML(rep *Report, path string) error {
-	return os.WriteFile(path, []byte(RenderHTML(rep)), 0o644)
+	return workbench.AtomicWriteFile(path, []byte(RenderHTML(rep)), 0o644)
 }
 
 func writeKCell(b *strings.Builder, label, val, cls string) {
