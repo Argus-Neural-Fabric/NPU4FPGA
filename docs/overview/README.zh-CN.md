@@ -209,7 +209,7 @@ python3 runtime/detection.py --bit hw/anf_npu_dualhp_300mhz.bit --model runtime/
 | [`docs/arch/`](../arch) | 硬件与系统架构图及 SVG 源文件 |
 | [`docs/rtl/`](../rtl) | 中文版 RTL 架构指南 |
 | [`docs/verif/`](../verif) | 中文版 UVM 1.2 验证套件指南 |
-| [`docs/compiler/`](../compiler) | 中文版编译器 README 与中英文 `ANF_COMPILER_MANUAL` 用户使用手册 |
+| [`docs/compiler/`](../compiler) | 中文版编译器 README、中英文[用户使用手册](../compiler/ANF_COMPILER_MANUAL.zh-CN.md)与[开发者架构指南](../compiler/ANF_COMPILER_ARCHITECTURE.zh-CN.md) |
 | [`docs/dev_logs/`](../dev_logs) | 中英文孪生开发日志（从 `v1.0.0` 起） |
 | [`docs/assets/`](../assets) | 横幅、图例与徽章 |
 

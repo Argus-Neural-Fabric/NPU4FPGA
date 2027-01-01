@@ -208,7 +208,7 @@ The [vector engine](hw/rtl/postproc/nhwc_vec_engine.sv) and [repack engine](hw/r
 | [`docs/arch/`](docs/arch) | Hardware and system diagrams in SVG |
 | [`docs/rtl/`](docs/rtl) | Chinese RTL architecture guide |
 | [`docs/verif/`](docs/verif) | Chinese UVM 1.2 verification suite guide |
-| [`docs/compiler/`](docs/compiler) | Chinese compiler README and bilingual user manuals |
+| [`docs/compiler/`](docs/compiler) | Chinese compiler README, bilingual [user manual](docs/compiler/ANF_COMPILER_MANUAL.md), and bilingual [developer architecture guide](docs/compiler/ANF_COMPILER_ARCHITECTURE.md) |
 | [`docs/dev_logs/`](docs/dev_logs) | Bilingual development logs starting with v1.0.0 |
 | [`docs/assets/`](docs/assets) | Banner, legends and badges |
 

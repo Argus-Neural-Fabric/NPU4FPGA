@@ -1,13 +1,13 @@
 # ANF-Compiler (`compiler`)
 
-**English** · [简体中文](../docs/compiler/README.zh-CN.md) · **[Full User Manual](../docs/compiler/ANF_COMPILER_MANUAL.md)**
+**English** · [简体中文](../docs/compiler/README.zh-CN.md) · **[User Manual](../docs/compiler/ANF_COMPILER_MANUAL.md)** · **[Architecture Guide](../docs/compiler/ANF_COMPILER_ARCHITECTURE.md)**
 
 This directory contains the native **ANF-Compiler** toolchain for `ANF-ISA v1`:
 
-- **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool`, `Reshape`, and symmetric QDQ `QuantizeLinear`/`DequantizeLinear` import, full-graph operator compatibility preflight with actionable modification hints, unified quantization engine with multi-sample `.npy`/`.npz`/dir/manifest calibration, PTQ solvers `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + per-layer overrides + isolation sensitivity scan, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
+- **`core/` (`anf-cc`)** — Zero-external-dependency C++17 compiler core (ONNX Protobuf wire parser, static shape inference including `AveragePool`, `Reshape`, and symmetric QDQ `QuantizeLinear`/`DequantizeLinear` import, full-graph operator compatibility preflight with actionable modification hints, unified quantization engine with multi-sample `.npy`/`.npz`/dir/manifest calibration, two-level incremental cache with prefix hashing and binary checkpoints, bit-exact multi-threaded conv & OOC parallelism for sensitivity/multi-sample/solver stages, PTQ solvers `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + per-layer overrides + isolation sensitivity scan, IEEE-754 round-half-to-even quantization matching NumPy, WP486 `[-127, +127]` packing, graph fusion, 48-URAM dual-bank allocation, ANF-ISA v1 scheduler, workload/DDR/URAM/DAE-latency analyzer, and built-in functional VM verifier).
 - **`cli/` (`anf`)** — Pure Go (`CGO_ENABLED=0`) unified frontend providing:
-  - Scriptable CLI (`anf quantize`, `compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`), pure-Go JPG/PNG calibration preprocessing (`yolo`/`imagenet`/`raw-01`/`custom`), and single-file offline SVG `quant_report.html` + run-vs-run Diff
-  - SSH-friendly full-viewport interactive TUI (`anf tui`, BubbleTea + LipGloss) with top dropdown menus (`File`/`View`/`Target`/`Help`), a 6-step Flow Navigator (`Home` / `Inspect` / `Quantize` / `Compile` / `Analyze` / `Verify`), Home-only centered ASCII banner, collapsible Log drawer, 6 built-in themes, mouse support, built-in path picker, and case-sensitive inline hotkey highlighting
+  - Scriptable CLI (`anf quantize`, `compile`, `inspect`, `analyze`, `verify`, `targets`, `version`, `compat`) with `--threads`, `--no-ooc`, `--ooc-mem-mb`, `--project`, `--cache-dir`, `--no-cache`, `--compare`, `--no-html`, pure-Go JPG/PNG calibration preprocessing (`yolo`/`imagenet`/`raw-01`/`custom`), and single-file offline SVG `quant_report.html` + run-vs-run Diff
+  - SSH-friendly full-viewport interactive TUI (`anf tui`, BubbleTea + LipGloss) on top of the reusable `pkg/workbench` framework: top dropdown menus (`File`/`Edit`/`View`/`Target`/`Settings`/`Help` + contextual accent menus), 6-step Flow Navigator (`Home` / `Inspect` / `Quantize` / `Compile` / `Analyze` / `Verify`), layered JSONC persistent config (`.anf/compiler_cfg.json`), project lifecycle (`anf_compiler.proj.json` / `.anfc.zip` / `.history/` / `Ctrl+S` / auto-save), prerequisite inspect gate, 1-step A↔B Undo/Redo (`u`), CPU threads & OOC selector modal, Risk Grading Thresholds, Log/Diff/Linear histograms, inline `Enter` hints with form-click auto-commit, 6 themes, and full mouse support
   - Decoupled multi-language JSON catalogs (`locales/zh-CN.json`, `locales/en-US.json`, plus runtime `--locales-dir` override)
   - *(Breaking change in v1.1.0: the embedded Web UI was removed; `anf web` prints a migration notice to `anf tui` and exits with code 2.)*
 
@@ -68,8 +68,10 @@ anf version                                              # Show frontend, core, 
 anf compat --bundle bundle_dir --hw-manifest hw.json     # Analyze bundle/hardware ABI compatibility
 anf targets                                              # Inspect hardware backend & parameter schema
 anf inspect --onnx model.onnx                            # Show graph summary, shapes, opset, and compatibility report
-anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --out ./q_out
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --cache-dir ./.anf_quant_cache --out ./q_out
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --sensitivity --ooc-mem-mb 512 --out ./q_sens
 anf compile --onnx det.onnx --quant-profile ./q_out/quant_profile.json --out bundle_dir --verify
+anf tui --project ./my_proj                               # Resume an anf_compiler.proj.json / .anfc.zip project
 anf compile --onnx model.onnx --out bundle_dir --verify  # One-shot compatibility check, unified quantize, compile, and VM verify
 anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # MACs, DDR traffic, URAM/LUT peaks, 4-queue DAE latency

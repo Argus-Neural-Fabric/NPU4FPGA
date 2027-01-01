@@ -1,6 +1,6 @@
 # ANF-Compiler 用户使用手册（ANF-ISA v1）
 
-[English](ANF_COMPILER_MANUAL.md) · **简体中文** · [返回仓库 README](../overview/README.zh-CN.md) · [编译器开发说明](README.zh-CN.md)
+[English](ANF_COMPILER_MANUAL.md) · **简体中文** · [返回仓库 README](../overview/README.zh-CN.md) · [编译器开发说明](README.zh-CN.md) · [开发者架构指南](ANF_COMPILER_ARCHITECTURE.zh-CN.md)
 
 **ANF-Compiler** 是面向 AMD Kria KV260（`ANF-ISA v1`）NPU 加速器的原生主机编译器工具链。它将静态 ONNX 模型编译为逐字节兼容的 ANF 部署包（`manifest.json`、`program.bin`、`ddr_image.bin`、`golden*`），**运行期无需安装 Python、NumPy 或 ONNX 环境**。
 
@@ -173,6 +173,12 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--sensitivity` | `false` | 执行逐层隔离敏感度扫描并输出 Top-K 调优建议 |
 | `--dump-outputs <npz>` | *（无）* | 导出反量化与 FP32 参考输出 `.npz`，便于外部脚本评估 Top-1 / mAP |
 | `--compare <report.json>` | *（无）* | 与基线 `quant_report.json` 输出全局与逐层 ΔSQNR / ΔCosine / ΔRisk 对比 |
+| `--cache-dir <dir>` | *（自动）* | 持久化两级增量量化缓存目录 |
+| `--no-cache` | `false` | 跳过缓存读取，强制全量重算 |
+| `--threads <n>` | `0` | CPU 并行线程数（`0` = 自动硬件并发，`1..32` 显式指定；亦可设 `ANF_THREADS`） |
+| `--no-ooc` | `false` | 关闭敏感度扫描、多样本校准与求解器的 OOC 多核并行（亦可设 `ANF_OOC=0`） |
+| `--ooc-mem-mb <mb>` | `0` | OOC 内存预算上限 MB（`0` = 默认 `512` MB，`64..8192`；亦可设 `ANF_OOC_MEM_MB`） |
+| `--project <path>` | *（无）* | 在 `anf tui` 启动时直接打开工程目录、`anf_compiler.proj.json` 或 `.anfc.zip` |
 | `--no-html` | `false` | 跳过生成单文件离线 SVG `quant_report.html`（纯静态文件，不启动任何 Web 服务） |
 
 > **外部对称 QAT / QDQ ONNX 导入：** 原生支持导入 PyTorch QAT 或 ONNX Runtime 导出的 `QuantizeLinear`/`DequantizeLinear` 节点（须满足 `ANF-ISA v1` 对称约束 `zero_point == 0`）；若存在非零 `zero_point`，预检阶段会给出带节点定位的 `ANF_E_QDQ_ASYMMETRIC` 报错与重导出建议。
@@ -231,7 +237,9 @@ anf tui --onnx model.onnx --out ./bundle_out
 ```
 
 - **全视口工作台框架：**
-  - **顶栏下拉菜单（`F` / `E` / `V` / `T` / `S` / `H` + 上下文强调色菜单）：** 大写菜单支持连按两次关闭及 `←`/`→` 横滑切换。**编辑**汇总当前页全部操作；**视图**专注窗口与窗格布局；**设置**集中管理主题、语言、鼠标与 ASCII 偏好；上下文菜单（如量化页的 **`量化工具(X)`**）仅在对应页面亮起。
+  - **顶栏下拉菜单（`F` / `E` / `V` / `T` / `S` / `H` + 上下文强调色菜单）：** 大写菜单支持连按两次关闭及 `←`/`→` 横滑切换。**编辑**汇总当前页全部操作；**视图**专注窗口与窗格布局；**设置**集中管理主题、语言、鼠标、ASCII、自动保存工程、**CPU 并行与 OOC（`n`）** 独立选择器弹窗以及工作区/全局 `.anf/compiler_cfg.json` 配置；上下文菜单（如量化页的 **`量化工具(X)`**）仅在对应页面亮起。
+  - **持久配置与工程化工作流：** 支持分层 JSONC 持久偏好（`~/.anf/compiler_cfg.json` 与 `./.anf/compiler_cfg.json`，`null` 表示继承默认）。工程（`anf_compiler.proj.json` / `.anfc.zip`）将产物隔离在 `quant_out/`、`bundle_out/` 与 `.anf_quant_cache/` 下，提供软/硬/取消三选一新建覆写与 `.anfc.zip` 撞名保护、`.history/` 滚动历史快照 Diff、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、默认关闭的自动保存、`inspected_sha256` 前置检查门禁，以及量化策略单步 A↔B 撤回/重做（`u`）。
+  - **一致的输入交互：** 所有文本/数值输入框均配备内容感知的 `(Enter 确认)` 提示（窄列长路径优先保留文件名尾部）；在同一表单/弹窗内未按 `Enter` 直接点击其他行或确认/应用/创建/导出/完成按钮时自动提交缓冲（`Esc` 或点外部取消）。
   - **可复用插件化壳层（`pkg/workbench`）：** 基于解耦的 `PagePlugin` 契约、`EventBus`、`SplitTree` 自适应磁贴布局（鼠标拖分割线/双击复原、`[` `]` / `Alt+方向键`、`z` 最大化窗格）、临时目录原子提交与可取消子进程上下文，供 ANF SDK 后续工具复用。
   - **一站式帮助与命令面板（`?` / `Ctrl+P`）：** 由 `ActionSpec` 单一真源自动生成，支持实时关键词搜索并按 `Enter` 直接执行。
   - **左侧流程导航（`1`–`6`）：** 按典型开发流程排列，并实时显示状态徽章（`○` 未开始 / `◐` 运行中 / `✓` 通过 / `!` 警告 / `✗` 失败）。选定的 ONNX、`quant_profile.json` 与部署包目录自动向下游步骤传递。
@@ -240,7 +248,7 @@ anf tui --onnx model.onnx --out ./bundle_out
 - **六个流程页面：**
   1. **首页**：唯一居中展示 `ANF / Compiler` ASCII 横幅的页面，下方展示**快速开始**（最近文件与当前工作区）与**环境与兼容性**摘要卡。
   2. **模型检查**：展示 ONNX 元信息、输入输出形状、算子分布条图与全图兼容性预检及改图建议。
-  3. **量化校准**：顶部摘要指标条、可排序/过滤/搜索的逐层诊断表（`Enter` 弹出单层覆写、`o` 弹出校准选项、`c` 选校准集、`d` 与上一轮对比、`e` 导出离线 HTML 并绑定 `quant_profile.json`），右侧可隐藏的详情卡与按 `g` 切换的 Braille/ASCII SQNR 曲线及 FP32/INT8 双分布直方图。
+  3. **量化校准**：顶部摘要指标条、可排序/过滤/搜索的逐层诊断表（`Enter` 弹出单层覆写、`o` 弹出校准选项、`c` 选校准集、`d` 打开 `.history/` Diff 基线选择器、`u` 单步 A↔B 撤回/重做、`e` 报告另存为、`t` 自定义风险分级阈值），右侧可隐藏的详情卡与按 `g` 切换的 Braille/ASCII SQNR 曲线及 FP32/INT8 双分布直方图（`对数/差分/线性`）。
   4. **编译部署**：合并输入输出绑定（ONNX、`quant_profile.json`、校准样本、部署包目录、编译后自动校验开关）与可滚动的 Schema 驱动目标参数列表。
   5. **性能分析**：展示时延/吞吐/DDR 指标条、URAM/WGT/LUT 水位条、队列完成周期与可排序算子指令分布。
   6. **仿真校验**：醒目的虚拟机校验 `PASS`/`FAIL` 状态条、指令数与校验字节数，以及逐输出张量不匹配明细表。
@@ -271,6 +279,8 @@ anf compile --onnx yolov5s_crowdhuman_best.onnx --pipeline detection --compact-h
 | `p` / `b` / `c` / `q` | 打开路径选择器（ONNX / 部署包 / 校准集 / 量化档案） |
 | `r` / `o` / `s` / `f` / `/` / `g` / `d` / `e` | 页内操作键（行内直接高亮） |
 | `?` | 打开快捷键说明弹窗 |
+| `Ctrl+S` | 快捷保存当前工程（`anf_compiler.proj.json`） |
+| `u` | 最近一次量化策略改动的单步 A↔B 撤回/重做 |
 | `Q` / `Ctrl+C` | 退出工作台 |
 
 ---
@@ -380,3 +390,28 @@ ResNet-18 的 `program.bin`、`ddr_image.bin` 和 `golden.bin` 在 Windows x64�
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | ResNet-18 | SERIAL | **0** | 12.345 | 12.880 | 77.64 | 3,086,023 |
 | ResNet-18 | OVERLAP | **0** | 9.590 | 10.148 | 98.54 | 2,397,411 |
+
+#### 多核 OOC 加速比与逐比特一致性（YOLOv5s 640×640，Windows x64）
+
+在真实 85 层 YOLOv5s 640×640 校准图上实测（`--no-cache`，均已叠加此前卷积行并行优化）：
+
+| 对比组 | `--no-ooc` | 候选耗时 | 加速比 | `quant_profile.json` SHA-256 | 最大误差 (`SQNR/Cos/MSE/Sens`) |
+| --- | ---: | ---: | ---: | --- | --- |
+| `--sensitivity`（1 图，`--ooc-mem-mb 512`） | `24.338s` | `9.941s` | **2.45×** | 一致 (`23836bb82010`) | **`0.000E+00`** |
+| `--sensitivity`（1 图，`--ooc-mem-mb 64` 回退） | `24.338s` | `25.069s` | `0.97×` | 一致 (`23836bb82010`) | **`0.000E+00`** |
+| 8 图多样本（`percentile + BC`，`--ooc-mem-mb 512`） | `30.771s` | `17.071s` | **1.80×** | 一致 (`25a3b5de3924`) | **`0.000E+00`** |
+
+#### PTQ 校准算法消融实测（YOLOv5s 640×640，8 张真实校准图）
+
+采用默认风险阈值（`PASS >= 22 dB`、`WARN >= 15 dB`）并共享同一增量缓存目录（`--cache-dir`）：
+
+| 配置方案 | 输出 SQNR (dB) | 输出 Cosine | 平均 SQNR (dB) | 最小 SQNR (dB) | PASS / WARN / HIGH | 缓存状态 | 内核耗时 (s) |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| MinMax | 21.10 | 0.9961 | 9.95 | 4.50 | 1 / 11 / 73 | `miss` | 11.40 |
+| Percentile 99.99 | **28.22** | **0.9992** | **17.70** | **13.32** | **11 / 61 / 13** | `fp32_hit` | 6.06 |
+| Entropy (KL) | 19.98 | 0.9950 | 9.83 | 4.87 | 0 / 15 / 70 | `fp32_hit` | 6.05 |
+| MSE | 20.87 | 0.9960 | 10.80 | 4.28 | 2 / 21 / 62 | `fp32_hit` | 6.03 |
+| Percentile 99.99 + BC | 21.50 | 0.9964 | 12.21 | 6.40 | 4 / 23 / 58 | `fp32_hit` | 11.05 |
+| Percentile 99.99 + CLE + BC | 21.50 | 0.9964 | 12.21 | 6.40 | 4 / 23 / 58 | `miss` | 15.76 |
+
+*注：在该 SiLU 结构的 YOLOv5s 上，CLE 跳过非 ReLU 层故结果与 `Percentile 99.99 + BC` 完全相同；Bias Correction 反而低于纯 `Percentile 99.99`，实际调优请结合消融表与 Diff 对比按需开启。*

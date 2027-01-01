@@ -1,13 +1,13 @@
 # ANF-Compiler (`compiler`)
 
-[English](../../compiler/README.md) · **简体中文** · **[完整用户使用手册](ANF_COMPILER_MANUAL.zh-CN.md)**
+[English](../../compiler/README.md) · **简体中文** · **[用户使用手册](ANF_COMPILER_MANUAL.zh-CN.md)** · **[开发者架构指南](ANF_COMPILER_ARCHITECTURE.zh-CN.md)**
 
 本目录包含面向 `ANF-ISA v1` 的原生 **ANF-Compiler** 工具链：
 
-- **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 及对称 QDQ `QuantizeLinear`/`DequantizeLinear` 导入的静态形状推导、全图算子兼容性体检与修改建议、统一量化引擎与多样本 `.npy`/`.npz`/目录/清单校准、PTQ 算法族 `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + 逐层覆写 + 隔离敏感度扫描、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
+- **`core/`（`anf-cc`）**：零外部依赖的 C++17 编译器核心（ONNX Protobuf 线协议解析、含 `AveragePool`/`Reshape` 及对称 QDQ `QuantizeLinear`/`DequantizeLinear` 导入的静态形状推导、全图算子兼容性体检与修改建议、统一量化引擎与多样本 `.npy`/`.npz`/目录/清单校准、两级前缀哈希增量缓存与二进制断点、支持逐比特一致的多线程卷积与 OOC 并行（敏感度/多样本/求解器）、PTQ 算法族 `minmax`/`percentile`/`entropy`/`mse` + `per_channel_mse` + CLE + Bias Correction + 逐层覆写 + 隔离敏感度扫描、匹配 NumPy 的 IEEE-754 偶舍入对称量化、WP486 `[-127, +127]` 权重打包、算子与条带融合、48-URAM 双 Bank 分配、ANF-ISA v1 向量时钟调度、算力/DDR/URAM/4-Queue DAE 延时分析器，以及内置 ANF-ISA 虚拟机校验器）。
 - **`cli/`（`anf`）**：纯 Go（`CGO_ENABLED=0`）统一前端，单二进制同时提供：
-  - 脚本化 CLI（`anf quantize`、`compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`），内置纯 Go JPG/PNG 图片校准预处理（`yolo`/`imagenet`/`raw-01`/`custom`）、单文件离线 SVG `quant_report.html` 与多轮 Diff 对比
-  - 适配 SSH 的全视口交互式终端界面（`anf tui`，BubbleTea + LipGloss），采用顶栏下拉菜单（`File`/`View`/`Target`/`Help`）+ 6 步左侧流程导航（`首页` / `模型检查` / `量化校准` / `编译部署` / `性能分析` / `仿真校验`）+ 仅首页居中的 ASCII 横幅 + 可折叠日志抽屉 + 6 套内置配色主题 + 鼠标点击/滚轮 + 内置文件浏览器 + 大小写区分的行内快捷键高亮
+  - 脚本化 CLI（`anf quantize`、`compile`、`inspect`、`analyze`、`verify`、`targets`、`version`、`compat`），支持 `--threads`、`--no-ooc`、`--ooc-mem-mb`、`--project`、`--cache-dir`、`--no-cache`、`--compare`、`--no-html`，内置纯 Go JPG/PNG 图片校准预处理（`yolo`/`imagenet`/`raw-01`/`custom`）、单文件离线 SVG `quant_report.html` 与多轮 Diff 对比
+  - 适配 SSH 的全视口交互式终端界面（`anf tui`，基于可复用 `pkg/workbench` 插件框架）：顶栏下拉菜单（`File`/`Edit`/`View`/`Target`/`Settings`/`Help` + 强调色上下文菜单）、6 步左侧流程导航（`首页` / `模型检查` / `量化校准` / `编译部署` / `性能分析` / `仿真校验`）、分层 JSONC 持久配置（`.anf/compiler_cfg.json`）、工程管理（`anf_compiler.proj.json` / `.anfc.zip` / `.history/` / `Ctrl+S` / 自动保存）、前置检查门禁、单步 A↔B 撤回/重做（`u`）、CPU 并行与 OOC 弹窗、风险分级阈值、对数/差分/线性直方图、内容感知 `Enter` 输入提示与表单点击自动提交、6 套配色主题与全局鼠标支持
   - 解耦的多语言 JSON 词典（内置 `locales/zh-CN.json`、`locales/en-US.json`，支持运行时 `--locales-dir` 外部覆盖与扩展）
   - *（v1.1.0 破坏性变更：已移除内嵌 Web UI；执行 `anf web` 将提示迁移至 `anf tui` 并以退出码 2 退出。）*
 
@@ -68,8 +68,10 @@ anf version                                              # 查看前端、核心
 anf compat --bundle bundle_dir --hw-manifest hw.json     # 分析部署包与硬件指纹清单的兼容性
 anf targets                                              # 查看硬件后端与自描述参数 Schema
 anf inspect --onnx model.onnx                            # 解析 ONNX 模型摘要、形状、Opset 与算子兼容性体检报告
-anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --out ./q_out
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --method percentile --percentile 99.99 --bias-correction --cache-dir ./.anf_quant_cache --out ./q_out
+anf quantize --onnx det.onnx --calib ./calib_imgs --preset yolo --sensitivity --ooc-mem-mb 512 --out ./q_sens
 anf compile --onnx det.onnx --quant-profile ./q_out/quant_profile.json --out bundle_dir --verify
+anf tui --project ./my_proj                               # 直接打开 anf_compiler.proj.json 或 .anfc.zip 工程
 anf compile --onnx model.onnx --out bundle_dir --verify  # 一键兼容体检、统一量化、生成部署包并执行内置虚拟机校验
 anf compile --onnx det.onnx --sample input.npy --out out --pipeline detection --single-bank --lut-prefetch auto --verify
 anf analyze --bundle bundle_dir --freq 250               # 计算量、DDR 流量、URAM/LUT 峰值与 4 队列延时分析
