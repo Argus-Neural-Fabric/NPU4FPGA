@@ -484,3 +484,33 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 		}
 	}
 }
+
+func TestInlineEditValueHintFallbacks(t *testing.T) {
+	wide := InlineEditValue("abc", 40, "Enter 确认")
+	if !strings.Contains(wide, "abc█  (Enter 确认)") {
+		t.Fatalf("expected full inline hint on wide width, got %q", wide)
+	}
+	mid := InlineEditValue("abc", 14, "Enter to confirm")
+	if !strings.Contains(mid, "abc█ (Enter)") {
+		t.Fatalf("expected compact (Enter) fallback on medium width, got %q", mid)
+	}
+	narrow := InlineEditValue("abcdef", 6, "Enter to confirm")
+	if !strings.HasSuffix(narrow, "█") || strings.Contains(narrow, "Enter") {
+		t.Fatalf("expected cursor-only fallback on narrow width, got %q", narrow)
+	}
+	// Content-aware: long path in 27-col field preserves tail; short value in 27-col field shows full hint
+	longPath := InlineEditValue(`D:\workspace\very\deep\nested\datasets\calibration\tail_target_file.npy`, 27, "Enter 确认")
+	if !strings.Contains(longPath, "tail_target_file.npy█") {
+		t.Fatalf("expected long path in 27-col field to preserve filename tail, got %q", longPath)
+	}
+	shortVal := InlineEditValue("abc", 27, "Enter 确认")
+	if !strings.Contains(shortVal, "abc█  (Enter 确认)") {
+		t.Fatalf("expected short value in 27-col field to show full inline hint, got %q", shortVal)
+	}
+	// Active cursor line with ▏ must not marquee-scroll
+	SetRenderTick(45)
+	box := StripANSI(TitledBox("Threads", "", "Custom: 12▏  (Enter 确认)", 24, 3, false, ThemeByID("slate_cyan"), false))
+	if !strings.Contains(box, "Custom:") {
+		t.Fatalf("expected ▏ cursor line to stay un-scrolled, got %q", box)
+	}
+}

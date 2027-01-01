@@ -253,6 +253,20 @@ func (s *CompilerSession) ShortBase(p string) string {
 }
 
 func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.CustomModal {
+	commitCompatEdit := func() {
+		if !s.CompatEdit {
+			return
+		}
+		val := coreclient.SanitizeInputPath(s.CompatBuf)
+		if s.CompatCursor == 0 {
+			s.CompatBundleDir = val
+		} else if s.CompatCursor == 1 {
+			s.CompatHWManifest = val
+		}
+		s.CompatEdit = false
+		s.CompatBuf = ""
+		s.RunCompatAnalysis()
+	}
 	return workbench.CustomModal{
 		ID: "compat",
 		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
@@ -289,6 +303,9 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 			}
 			row := localY - 1
 			if row >= 0 && row <= 3 {
+				if s.CompatEdit && row != s.CompatCursor {
+					commitCompatEdit()
+				}
 				s.CompatEdit = false
 				s.CompatBuf = ""
 				s.CompatCursor = row
@@ -316,14 +333,7 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 					s.CompatEdit = false
 					s.CompatBuf = ""
 				case "enter":
-					val := coreclient.SanitizeInputPath(s.CompatBuf)
-					if s.CompatCursor == 0 {
-						s.CompatBundleDir = val
-					} else if s.CompatCursor == 1 {
-						s.CompatHWManifest = val
-					}
-					s.CompatEdit = false
-					s.RunCompatAnalysis()
+					commitCompatEdit()
 				case "backspace":
 					r := []rune(s.CompatBuf)
 					if len(r) > 0 {
@@ -390,7 +400,7 @@ func (s *CompilerSession) CompatModal(host workbench.WorkbenchHost) workbench.Cu
 					ptr = "▸ "
 				}
 				if s.CompatCursor == idx && s.CompatEdit && (idx == 0 || idx == 1) {
-					val = workbench.TailFit(s.CompatBuf, maxInt(4, valAvail-1)) + "█"
+					val = workbench.InlineEditValue(s.CompatBuf, valAvail, s.Loc.T("input.enter_confirm"))
 				} else if (idx == 0 || idx == 1) && val != "-" {
 					val = workbench.TailFit(val, valAvail)
 				}
@@ -556,28 +566,72 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 			host.Log("OOC multi-core parallelism: OFF (low-RAM reference mode)")
 		}
 	}
+	commitThreadsEdit := func() {
+		if !s.ThreadsEdit {
+			return
+		}
+		raw := strings.TrimSpace(s.ThreadsBuf)
+		if raw == "0" {
+			applyThreads(0)
+		} else if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 32 {
+			applyThreads(n)
+		}
+		s.ThreadsEdit = false
+		s.ThreadsBuf = ""
+	}
+	commitOOCMemEdit := func() {
+		if !s.OOCMemEdit {
+			return
+		}
+		raw := strings.TrimSpace(s.OOCMemBuf)
+		if raw == "0" {
+			applyOOCMem(0)
+		} else if mb, err := strconv.Atoi(raw); err == nil && mb >= 64 && mb <= 8192 {
+			applyOOCMem(mb)
+		}
+		s.OOCMemEdit = false
+		s.OOCMemBuf = ""
+	}
 	activateItem := func(idx int) {
-		s.ThreadsCursor = idx
-		switch {
-		case idx >= 0 && idx < len(presets):
+		if idx >= 0 && idx < len(presets) {
+			commitOOCMemEdit()
 			s.ThreadsEdit = false
-			s.OOCMemEdit = false
-			applyThreads(presets[idx])
-		case idx == 6:
-			s.OOCMemEdit = false
-			s.ThreadsEdit = true
 			s.ThreadsBuf = ""
-		case idx == 7:
-			s.ThreadsEdit = false
-			s.OOCMemEdit = false
+			s.ThreadsCursor = idx
+			applyThreads(presets[idx])
+			return
+		}
+		if idx == 6 {
+			if s.OOCMemEdit {
+				commitOOCMemEdit()
+			}
+			if !s.ThreadsEdit {
+				s.ThreadsCursor = idx
+				s.ThreadsEdit = true
+				s.ThreadsBuf = ""
+			}
+			return
+		}
+		if idx == 7 {
+			commitThreadsEdit()
+			commitOOCMemEdit()
+			s.ThreadsCursor = idx
 			toggleOOC()
-		case idx == 8:
-			s.ThreadsEdit = false
-			s.OOCMemEdit = true
-			s.OOCMemBuf = ""
-		case idx == 9:
-			s.ThreadsEdit = false
-			s.OOCMemEdit = false
+			return
+		}
+		if idx == 8 {
+			commitThreadsEdit()
+			if !s.OOCMemEdit {
+				s.ThreadsCursor = idx
+				s.OOCMemEdit = true
+				s.OOCMemBuf = ""
+			}
+			return
+		}
+		if idx == 9 {
+			commitThreadsEdit()
+			commitOOCMemEdit()
+			s.ThreadsCursor = idx
 			host.CloseModal()
 		}
 	}
@@ -638,13 +692,7 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 					s.ThreadsEdit = false
 					return true, nil
 				case tea.KeyEnter:
-					raw := strings.TrimSpace(s.ThreadsBuf)
-					if raw == "0" {
-						applyThreads(0)
-					} else if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 32 {
-						applyThreads(n)
-					}
-					s.ThreadsEdit = false
+					commitThreadsEdit()
 					return true, nil
 				case tea.KeyBackspace, tea.KeyDelete:
 					if len(s.ThreadsBuf) > 0 {
@@ -667,13 +715,7 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 					s.OOCMemEdit = false
 					return true, nil
 				case tea.KeyEnter:
-					raw := strings.TrimSpace(s.OOCMemBuf)
-					if raw == "0" {
-						applyOOCMem(0)
-					} else if mb, err := strconv.Atoi(raw); err == nil && mb >= 64 && mb <= 8192 {
-						applyOOCMem(mb)
-					}
-					s.OOCMemEdit = false
+					commitOOCMemEdit()
 					return true, nil
 				case tea.KeyBackspace, tea.KeyDelete:
 					if len(s.OOCMemBuf) > 0 {

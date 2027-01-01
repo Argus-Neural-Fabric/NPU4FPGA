@@ -440,6 +440,9 @@ func (p *CompilePlugin) commitParamEdit() {
 func (p *CompilePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	msg := ev.Msg
 	if msg.Action == tea.MouseActionPress {
+		if p.edit {
+			p.commitParamEdit()
+		}
 		p.edit = false
 		p.editBuf = ""
 	}
@@ -634,7 +637,7 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 		label := loc.TFallback(pr.LabelKey, pr.DefaultLabel)
 		var val string
 		if i == p.cursor && p.edit && (pr.Type == "number" || pr.Type == "path") {
-			val = workbench.TailFit(p.editBuf, maxInt(4, valAvail-1)) + "█"
+			val = workbench.InlineEditValue(p.editBuf, valAvail, loc.T("input.enter_confirm"))
 		} else {
 			switch pr.Type {
 			case "bool":
@@ -681,11 +684,20 @@ func (p *CompilePlugin) RenderPane(paneID string, w, h int, focused bool) string
 	sel := params[p.cursor]
 	desc := workbench.WrapDisplay(loc.TFallback(sel.DescKey, sel.DefaultDesc), innerW)
 	lines = append(lines, fg(th.Dim, false).Render(strings.Repeat(divCh, innerW)))
-	for i := 0; i < 2; i++ {
-		if i < len(desc) {
-			lines = append(lines, fg(th.Muted, false).Render(desc[i]))
+	if p.edit {
+		lines = append(lines, fg(th.Accent, false).Render(loc.T("input.enter_confirm")+" · Esc"))
+		if len(desc) > 0 {
+			lines = append(lines, fg(th.Muted, false).Render(desc[0]))
 		} else {
 			lines = append(lines, "")
+		}
+	} else {
+		for i := 0; i < 2; i++ {
+			if i < len(desc) {
+				lines = append(lines, fg(th.Muted, false).Render(desc[i]))
+			} else {
+				lines = append(lines, "")
+			}
 		}
 	}
 	return workbench.TitledBox(loc.T("compile.pane.params"), fmt.Sprintf("%d/%d", p.cursor+1, len(params)), strings.Join(lines, "\n"), w, h, focused, th, ascii)

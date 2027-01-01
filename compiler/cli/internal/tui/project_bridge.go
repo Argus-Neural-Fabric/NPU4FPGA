@@ -626,6 +626,24 @@ func (m *Model) projectRiskBodyAndBox(w, h int) (body []string, mw, mh int) {
 }
 
 func (m *Model) registerProjectModals() {
+	commitNewProjectEdit := func() {
+		if !m.projState.newEdit {
+			return
+		}
+		if m.projState.newCursor == 0 {
+			m.projState.newName = strings.TrimSpace(m.projState.newBuf)
+		} else if m.projState.newCursor == 1 {
+			m.projState.newParentDir = coreclient.SanitizeInputPath(m.projState.newBuf)
+		}
+		m.projState.newEdit = false
+	}
+	commitExportProjectEdit := func() {
+		if !m.projState.expEdit {
+			return
+		}
+		m.projState.expOutZip = coreclient.SanitizeInputPath(m.projState.expBuf)
+		m.projState.expEdit = false
+	}
 	m.WB.RegisterModal(workbench.CustomModal{
 		ID: "project_new",
 		HandleMouse: func(msg tea.MouseMsg, w, h int) tea.Cmd {
@@ -644,7 +662,9 @@ func (m *Model) registerProjectModals() {
 				return nil
 			}
 			// Inner rows: 1=name(cur0), 2=parent(cur1), 3=subdir(cur2), 4=preview(ro), 5=create(cur3), 6=cancel(cur4)
-			m.projState.newEdit = false
+			if m.projState.newEdit {
+				commitNewProjectEdit()
+			}
 			switch ly {
 			case 1:
 				m.projState.newCursor = 0
@@ -679,12 +699,7 @@ func (m *Model) registerProjectModals() {
 				case "esc":
 					m.projState.newEdit = false
 				case "enter":
-					if m.projState.newCursor == 0 {
-						m.projState.newName = strings.TrimSpace(m.projState.newBuf)
-					} else if m.projState.newCursor == 1 {
-						m.projState.newParentDir = coreclient.SanitizeInputPath(m.projState.newBuf)
-					}
-					m.projState.newEdit = false
+					commitNewProjectEdit()
 				case "backspace":
 					r := []rune(m.projState.newBuf)
 					if len(r) > 0 {
@@ -767,7 +782,7 @@ func (m *Model) registerProjectModals() {
 				}
 				valAvail := maxInt(10, innerW-pw)
 				if m.projState.newCursor == idx && m.projState.newEdit {
-					val = workbench.TailFit(m.projState.newBuf, maxInt(4, valAvail-1)) + "█"
+					val = workbench.InlineEditValue(m.projState.newBuf, valAvail, loc.T("input.enter_confirm"))
 				}
 				txt := prefix + val
 				if m.projState.newCursor == idx {
@@ -816,8 +831,10 @@ func (m *Model) registerProjectModals() {
 			}
 			row := ly - 1
 			if row >= 0 && row <= 4 {
+				if m.projState.expEdit {
+					commitExportProjectEdit()
+				}
 				m.projState.expCursor = row
-				m.projState.expEdit = false
 				switch row {
 				case 0:
 					if m.projState.expMode == project.ExportLightweight {
@@ -858,8 +875,7 @@ func (m *Model) registerProjectModals() {
 				case "esc":
 					m.projState.expEdit = false
 				case "enter":
-					m.projState.expOutZip = coreclient.SanitizeInputPath(m.projState.expBuf)
-					m.projState.expEdit = false
+					commitExportProjectEdit()
 				case "backspace":
 					r := []rune(m.projState.expBuf)
 					if len(r) > 0 {
@@ -957,7 +973,7 @@ func (m *Model) registerProjectModals() {
 				}
 				valAvail := maxInt(10, innerW-pw)
 				if m.projState.expCursor == idx && m.projState.expEdit {
-					val = workbench.TailFit(m.projState.expBuf, maxInt(4, valAvail-1)) + "█"
+					val = workbench.InlineEditValue(m.projState.expBuf, valAvail, loc.T("input.enter_confirm"))
 				}
 				txt := prefix + val
 				if m.projState.expCursor == idx {

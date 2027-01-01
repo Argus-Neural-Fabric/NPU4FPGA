@@ -1668,6 +1668,20 @@ func (p *QuantizePlugin) openOverrideForCursor(layers []quantreport.LayerMetrics
 	p.ovrEdit = false
 }
 
+func (p *QuantizePlugin) commitOvrEdit() {
+	if !p.ovrEdit {
+		return
+	}
+	val := strings.TrimSpace(p.ovrBuf)
+	if p.ovrCursor == 1 {
+		p.draft.Percentile = val
+	} else if p.ovrCursor == 3 {
+		p.draft.FixedScale = val
+	}
+	p.ovrEdit = false
+	p.ovrBuf = ""
+}
+
 func (p *QuantizePlugin) handleOverrideKey(msg tea.KeyMsg) tea.Cmd {
 	key := msg.String()
 	if p.ovrEdit {
@@ -1676,13 +1690,7 @@ func (p *QuantizePlugin) handleOverrideKey(msg tea.KeyMsg) tea.Cmd {
 			p.ovrEdit = false
 			p.ovrBuf = ""
 		case "enter":
-			val := strings.TrimSpace(p.ovrBuf)
-			if p.ovrCursor == 1 {
-				p.draft.Percentile = val
-			} else if p.ovrCursor == 3 {
-				p.draft.FixedScale = val
-			}
-			p.ovrEdit = false
+			p.commitOvrEdit()
 		case "backspace":
 			r := []rune(p.ovrBuf)
 			if len(r) > 0 {
@@ -1774,6 +1782,9 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 			return nil
 		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if p.cfgEdit {
+				p.commitSetupEdit()
+			}
 			p.cfgEdit = false
 			p.cfgBuf = ""
 			// Rows start at LocalY=4 inside setup card
@@ -1938,6 +1949,38 @@ func (p *QuantizePlugin) HandleMouse(ev workbench.PaneMouseEvent) tea.Cmd {
 	return nil
 }
 
+func (p *QuantizePlugin) commitRiskEdit() {
+	if !p.riskEdit {
+		return
+	}
+	if f, err := strconv.ParseFloat(strings.TrimSpace(p.riskBuf), 64); err == nil {
+		switch p.riskCursor {
+		case 3:
+			p.riskDraft.PassSQNR = f
+		case 4:
+			p.riskDraft.WarnSQNR = f
+		case 5:
+			if f > 0 && f <= 1 {
+				p.riskDraft.PassCos = f
+			}
+		case 6:
+			if f > 0 && f <= 1 {
+				p.riskDraft.WarnCos = f
+			}
+		case 7:
+			if f >= 0 && f <= 100 {
+				p.riskDraft.WarnClipPct = f
+			}
+		case 8:
+			if f >= 0 && f <= 100 {
+				p.riskDraft.HighClipPct = f
+			}
+		}
+	}
+	p.riskEdit = false
+	p.riskBuf = ""
+}
+
 func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
 	key := msg.String()
 	if p.riskEdit {
@@ -1946,32 +1989,7 @@ func (p *QuantizePlugin) handleRiskKey(msg tea.KeyMsg) tea.Cmd {
 			p.riskEdit = false
 			p.riskBuf = ""
 		case "enter":
-			if f, err := strconv.ParseFloat(strings.TrimSpace(p.riskBuf), 64); err == nil {
-				switch p.riskCursor {
-				case 3:
-					p.riskDraft.PassSQNR = f
-				case 4:
-					p.riskDraft.WarnSQNR = f
-				case 5:
-					if f > 0 && f <= 1 {
-						p.riskDraft.PassCos = f
-					}
-				case 6:
-					if f > 0 && f <= 1 {
-						p.riskDraft.WarnCos = f
-					}
-				case 7:
-					if f >= 0 && f <= 100 {
-						p.riskDraft.WarnClipPct = f
-					}
-				case 8:
-					if f >= 0 && f <= 100 {
-						p.riskDraft.HighClipPct = f
-					}
-				}
-			}
-			p.riskEdit = false
-			p.riskBuf = ""
+			p.commitRiskEdit()
 		case "backspace":
 			r := []rune(p.riskBuf)
 			if len(r) > 0 {
@@ -2156,8 +2174,9 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 			mapped = 10
 		}
 		if mapped >= 0 {
-			p.riskEdit = false
-			p.riskBuf = ""
+			if p.riskEdit {
+				p.commitRiskEdit()
+			}
 			p.riskCursor = mapped
 			p.handleRiskKey(tea.KeyMsg{Type: tea.KeyEnter})
 		}
@@ -2211,8 +2230,9 @@ func (p *QuantizePlugin) HandleModalMouse(msg tea.MouseMsg, w, h int) tea.Cmd {
 		mapped = 6
 	}
 	if mapped >= 0 {
-		p.ovrEdit = false
-		p.ovrBuf = ""
+		if p.ovrEdit {
+			p.commitOvrEdit()
+		}
 		p.ovrCursor = mapped
 		p.handleOverrideKey(tea.KeyMsg{Type: tea.KeyEnter})
 	}
@@ -2346,7 +2366,7 @@ func (p *QuantizePlugin) renderSetupPane(w, h int, focused bool) string {
 			ptr = "▸ "
 		}
 		if p.cfgCursor == idx && p.cfgEdit && (idx == 3 || idx == 5) {
-			val = workbench.TailFit(p.cfgBuf, maxInt(4, valAvail-1)) + "█"
+			val = workbench.InlineEditValue(p.cfgBuf, valAvail, loc.T("input.enter_confirm"))
 		}
 		dispLbl := workbench.PadRight(workbench.Truncate(label, lw), lw)
 		if p.cfgCursor == idx && lipgloss.Width(label) > lw {
@@ -2480,11 +2500,11 @@ func (p *QuantizePlugin) renderTablePane(w, h int, focused bool) string {
 
 	var lines []string
 	if p.searchMode || p.searchQuery != "" {
-		cur := ""
 		if p.searchMode {
-			cur = "█"
+			lines = append(lines, fg(th.Accent, true).Render("/")+" "+workbench.InlineEditValue(p.searchQuery, maxInt(4, innerW-2), loc.T("input.enter_confirm")))
+		} else {
+			lines = append(lines, fg(th.Accent, true).Render("/")+" "+workbench.TailFit(p.searchQuery, maxInt(4, innerW-4)))
 		}
-		lines = append(lines, fg(th.Accent, true).Render("/")+" "+workbench.TailFit(p.searchQuery, maxInt(4, innerW-4))+cur)
 	}
 
 	nameW := maxInt(10, innerW-40)
@@ -2723,7 +2743,7 @@ func (p *QuantizePlugin) RenderModal(w, h int) string {
 				ptr = "▸ "
 			}
 			if p.riskCursor == idx && p.riskEdit && idx >= 3 && idx <= 8 {
-				val = workbench.TailFit(p.riskBuf, maxInt(4, valAvail-1)) + "█"
+				val = workbench.InlineEditValue(p.riskBuf, valAvail, loc.T("input.enter_confirm"))
 			}
 			txt := ptr + workbench.PadRight(label, 24) + " : " + val
 			if val == "" {
@@ -2778,7 +2798,7 @@ func (p *QuantizePlugin) RenderModal(w, h int) string {
 			ptr = "▸ "
 		}
 		if p.ovrCursor == idx && p.ovrEdit && (idx == 1 || idx == 3) {
-			val = workbench.TailFit(p.ovrBuf, maxInt(4, valAvail-1)) + "█"
+			val = workbench.InlineEditValue(p.ovrBuf, valAvail, loc.T("input.enter_confirm"))
 		}
 		txt := ptr + workbench.PadRight(label, 22) + " : " + val
 		if p.ovrCursor == idx {

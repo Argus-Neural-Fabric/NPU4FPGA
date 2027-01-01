@@ -1189,3 +1189,117 @@ func TestAntiDriftContractsAndNewFeatures(t *testing.T) {
 		t.Fatalf("expected A<->B ping-pong pill flipped back to '撤回(u)' after redo")
 	}
 }
+
+func TestInlineEditHintsAndAutoCommitOnClick(t *testing.T) {
+	loc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := &coreclient.SchemaDocument{
+		CoreVersion:   "1.1.0",
+		SchemaVersion: 1,
+		Targets: []coreclient.TargetSchema{
+			{
+				ID:          "kv260",
+				DisplayName: "K26 SOM",
+				Params: []coreclient.ParamSchema{
+					{ID: "sample", Type: "path", LabelKey: "action.calib", DefaultLabel: "Sample", Default: ""},
+				},
+			},
+		},
+	}
+	client := &coreclient.Client{CoreBin: "dummy"}
+	m := NewModel(client, schema, loc, "", t.TempDir())
+	m.Session.WorkDir = t.TempDir()
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
+
+	// 1. Compile params inline edit shows Enter hint
+	m.compile.edit = true
+	m.compile.editBuf = "foo.npy"
+	cv := workbench.StripANSI(m.compile.RenderPane("compile_params", 70, 18, true))
+	if !strings.Contains(cv, "Enter 确认") {
+		t.Fatalf("expected inline Enter hint in compile_params, got:\n%s", cv)
+	}
+	m.compile.edit = false
+
+	// 2. Quantize setup inline edit shows Enter hint
+	m.quantize.cfgCursor = 3
+	m.quantize.cfgEdit = true
+	m.quantize.cfgBuf = "99.9"
+	qv := workbench.StripANSI(m.quantize.RenderPane("quant_setup", 80, 20, true))
+	if !strings.Contains(qv, "Enter 确认") {
+		t.Fatalf("expected inline Enter hint in quant_setup, got:\n%s", qv)
+	}
+	m.quantize.cfgEdit = false
+
+	// 3. Layer override modal inline edit shows Enter hint
+	m.quantize.ovrOpen = true
+	m.quantize.ovrCursor = 1
+	m.quantize.ovrEdit = true
+	m.quantize.ovrBuf = "99.5"
+	ov := workbench.StripANSI(m.quantize.RenderModal(120, 42))
+	if !strings.Contains(ov, "Enter 确认") {
+		t.Fatalf("expected inline Enter hint in layer override modal, got:\n%s", ov)
+	}
+	m.quantize.ovrOpen = false
+	m.quantize.ovrEdit = false
+
+	// 4. Risk thresholds modal: inline hint + click [应用阈值] WITHOUT pressing Enter auto-commits
+	m.quantize.riskOpen = true
+	m.quantize.riskDraft = defaultRiskThresholds()
+	m.quantize.riskCursor = 3
+	m.quantize.riskEdit = true
+	m.quantize.riskBuf = "19"
+	rv := workbench.StripANSI(m.quantize.RenderModal(120, 42))
+	if !strings.Contains(rv, "Enter 确认") {
+		t.Fatalf("expected inline Enter hint in risk thresholds modal, got:\n%s", rv)
+	}
+	mw, mh := minInt(66, maxInt(44, 120-6)), 16
+	mx, my := workbench.CenterBounds(120, 42, mw, mh)
+	// Row 12 inside modal box maps to row9 (Apply)
+	m.quantize.HandleModalMouse(tea.MouseMsg{X: mx + 6, Y: my + 12, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 120, 42)
+	if m.quantize.riskOpen {
+		t.Fatal("expected clicking Apply to close risk thresholds modal")
+	}
+	if m.quantize.riskThresh.PassSQNR != 19 {
+		t.Fatalf("expected auto-committed PassSQNR=19 without pressing Enter, got %v", m.quantize.riskThresh.PassSQNR)
+	}
+
+	// 5. New Project modal: inline hint + click [✓ 创建工程] WITHOUT pressing Enter auto-commits name
+	parentDir := t.TempDir()
+	m.OpenNewProjectModal()
+	m.projState.newParentDir = parentDir
+	m.projState.newCreateSubdir = true
+	m.projState.newCursor = 0
+	m.projState.newEdit = true
+	m.projState.newBuf = "AutoCommitDemo"
+	nv := workbench.StripANSI(m.View())
+	if !strings.Contains(nv, "Enter 确认") {
+		t.Fatalf("expected inline Enter hint in New Project modal, got:\n%s", nv)
+	}
+	pmw, pmh := projectNewBox(120, 42)
+	pmx, pmy := workbench.CenterBounds(120, 42, pmw, pmh)
+	// ly == 5 is Create/Save button
+	m.Update(tea.MouseMsg{X: pmx + 6, Y: pmy + 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if m.Session.ProjectName != "AutoCommitDemo" {
+		t.Fatalf("expected auto-committed project name 'AutoCommitDemo' without pressing Enter, got %q", m.Session.ProjectName)
+	}
+
+	// 6. Threads/OOC modal: edit OOC mem cap to "768" and click Done WITHOUT pressing Enter -> auto-commits
+	m.Update(keyRune('S'))
+	m.Update(keyRune('n'))
+	tmw, tmh := threadsModalSize(120, 42)
+	tmx, tmy := workbench.CenterBounds(120, 42, tmw, tmh)
+	m.Update(tea.MouseMsg{X: tmx + 6, Y: tmy + 1 + 9, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	for _, r := range "768" {
+		m.Update(keyRune(r))
+	}
+	// Click Done (relY == 11) directly WITHOUT Enter
+	m.Update(tea.MouseMsg{X: tmx + 6, Y: tmy + 1 + 11, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if m.Session.OOCMemMB != 768 {
+		t.Fatalf("expected auto-committed OOCMemMB=768 without pressing Enter, got %d", m.Session.OOCMemMB)
+	}
+	if strings.Contains(workbench.StripANSI(m.View()), "CPU 并行与 OOC 设置") {
+		t.Fatal("expected Threads/OOC modal closed after clicking Done")
+	}
+}

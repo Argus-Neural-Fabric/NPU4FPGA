@@ -552,7 +552,7 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	lblW := lipgloss.Width(pathLbl)
 	inputVal := p.Input
 	if p.EditingInput {
-		inputVal = TailFit(inputVal, max(4, innerW-lblW-1)) + "█"
+		inputVal = InlineEditValue(inputVal, max(4, innerW-lblW), p.tr("input.enter_confirm", "Enter"))
 	} else {
 		inputVal = TailFit(p.Dir, max(4, innerW-lblW))
 	}

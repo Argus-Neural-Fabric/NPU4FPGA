@@ -280,7 +280,7 @@ func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
 		return SliceColumns(line, 0, maxW)
 	}
 	plain := StripANSI(line)
-	if strings.Contains(plain, "█") || isDividerOnly(plain) {
+	if strings.Contains(plain, "█") || strings.Contains(plain, "▏") || isDividerOnly(plain) {
 		return SliceColumns(line, 0, maxW-1) + ellSty.Render("…")
 	}
 	if pinW := kvPinWidth(plain, maxW); pinW > 0 {
@@ -289,6 +289,28 @@ func MarqueeLine(line string, maxW, tick int, ellSty lipgloss.Style) string {
 		return prefix + marqueeWindow(val, maxW-pinW, tick, ellSty)
 	}
 	return marqueeWindow(line, maxW, tick, ellSty)
+}
+
+// InlineEditValue formats an active inline text/numeric input with a tail-fitted buffer,
+// block cursor ("█"), and an optional confirmation hint placed right after the cursor.
+// It is content-aware: short inputs always show the hint, while very long paths in narrow
+// columns prioritize keeping the filename tail readable and fall back gracefully.
+func InlineEditValue(buf string, avail int, hint string) string {
+	if avail < 5 {
+		return TailFit(buf, max(1, avail-1)) + "█"
+	}
+	bufW := lipgloss.Width(buf)
+	if hint != "" {
+		hintSuffix := "  (" + hint + ")"
+		if hw := lipgloss.Width(hintSuffix); bufW+1+hw <= avail || avail >= hw+22 {
+			return TailFit(buf, avail-hw-1) + "█" + hintSuffix
+		}
+		shortSuffix := " (Enter)"
+		if sw := lipgloss.Width(shortSuffix); bufW+1+sw <= avail || avail >= sw+22 {
+			return TailFit(buf, avail-sw-1) + "█" + shortSuffix
+		}
+	}
+	return TailFit(buf, max(4, avail-1)) + "█"
 }
 
 // TitledBox renders a rounded frame with title and right-aligned metadata embedded directly
