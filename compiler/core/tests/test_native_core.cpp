@@ -2191,6 +2191,7 @@ static void test_compact_store() {
     pixel[16]=42;
     compact::pack(d,2,3,pixel.data(),check);
     ANF_CHECK_EQ(count,1);
+    std::cout << "[PASS] test_compact_store\n";
 }
 
 static void test_npz_and_calib_loader() {
@@ -3038,6 +3039,338 @@ static void test_ooc_bit_exact_parity() {
     std::cout << "[PASS] test_ooc_bit_exact_parity (layers=" << r_on.report.layers.size() << ", cap64=PASS, 0.000E+000 exact)\n";
 }
 
+static void test_detection_add_relu_vm() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_det_add_relu";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "det_add_relu.onnx";
+    auto out_dir = tmp_dir / "bundle";
+    const int C = 16, H = 8, W = 8;
+
+    {
+        auto make_w = [&](int seed) {
+            std::vector<float> w(static_cast<size_t>(C) * C, 0.0f);
+            for (int oc = 0; oc < C; ++oc) {
+                for (int ic = 0; ic < C; ++ic) {
+                    int h = seed * 73 + oc * 29 + ic * 11;
+                    w[static_cast<size_t>(oc) * C + ic] = ((h % 19) - 9) * 0.03f;
+                }
+                w[static_cast<size_t>(oc) * C + oc] += (oc % 2 == 0) ? -0.45f : 0.35f;
+            }
+            return w;
+        };
+        std::vector<float> b0(C, -0.2f), b1(C, -0.1f);
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "det_add_relu_net");
+        auto t_w0 = pb_emit::make_float_tensor("w0", {C, C, 1, 1}, make_w(1));
+        auto t_b0 = pb_emit::make_float_tensor("b0", {C}, b0);
+        auto t_w1 = pb_emit::make_float_tensor("w1", {C, C, 1, 1}, make_w(2));
+        auto t_b1 = pb_emit::make_float_tensor("b1", {C}, b1);
+        pb_emit::write_bytes(graph, 5, t_w0.data(), t_w0.size());
+        pb_emit::write_bytes(graph, 5, t_b0.data(), t_b0.size());
+        pb_emit::write_bytes(graph, 5, t_w1.data(), t_w1.size());
+        pb_emit::write_bytes(graph, 5, t_b1.data(), t_b1.size());
+
+        auto push_node = [&](const std::vector<uint8_t>& n) {
+            pb_emit::write_bytes(graph, 1, n.data(), n.size());
+        };
+        // Branch 1: Conv -> TailAdd -> Relu
+        push_node(pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Add", "tail_add", {"c0", "x"}, {"ta_raw"}));
+        push_node(pb_emit::make_node("Relu", "tail_relu", {"ta_raw"}, {"ta_out"}));
+        // Branch 2: Conv -> MaxPool -> standalone Add -> Relu
+        push_node(pb_emit::make_node("Conv", "conv1", {"ta_out", "w1", "b1"}, {"c1"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("MaxPool", "mp1", {"c1"}, {"mp_out"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        }));
+        push_node(pb_emit::make_node("Add", "standalone_add", {"mp_out", "x"}, {"sa_raw"}));
+        push_node(pb_emit::make_node("Relu", "standalone_relu", {"sa_raw"}, {"y"}));
+
+        auto vi_out = pb_emit::make_value_info("y", {1, C, H, W});
+        pb_emit::write_bytes(graph, 12, vi_out.data(), vi_out.size());
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    CompileOptions opts;
+    opts.onnx_path = onnx_path.string();
+    opts.out_dir = out_dir.string();
+    opts.pipeline = "detection";
+    opts.target = "kv260";
+    register_builtin_targets();
+    const auto* backend = TargetRegistry::instance().find("kv260");
+    ANF_CHECK(backend != nullptr);
+    (void)backend->compile(opts, nullptr);
+
+    auto vres = verify_bundle_vm(out_dir.string());
+    ANF_CHECK(vres.at("passed").as_bool());
+
+    // Confirm golden output has no negative values (ReLU applied!)
+    {
+        std::ifstream ifs(out_dir / "golden.bin", std::ios::binary);
+        std::vector<int8_t> gold((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ANF_CHECK(!gold.empty());
+        for (int8_t v : gold) {
+            ANF_CHECK(v >= 0);
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_detection_add_relu_vm (TailAdd + standalone Add ReLU exact VM parity)\n";
+}
+
+static void test_audit_binary_and_quant_safety() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_audit_safety";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    // 1. Overflow shape .npy header
+    {
+        std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (10000000000, 10000000000), }";
+        while ((10 + hdr.size() + 1) % 64 != 0) hdr.push_back(' ');
+        hdr.push_back('\n');
+        std::vector<uint8_t> buf{0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                                 static_cast<uint8_t>(hdr.size() & 0xFF),
+                                 static_cast<uint8_t>((hdr.size() >> 8) & 0xFF)};
+        buf.insert(buf.end(), hdr.begin(), hdr.end());
+        bool threw = false;
+        try { (void)read_npy_bytes(buf.data(), buf.size()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_NPY_HEADER"); }
+        ANF_CHECK(threw);
+    }
+
+    // 2. Huge digit string shape .npy header (std::stoll out_of_range -> CompilerError)
+    {
+        std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (99999999999999999999999999999,), }";
+        while ((10 + hdr.size() + 1) % 64 != 0) hdr.push_back(' ');
+        hdr.push_back('\n');
+        std::vector<uint8_t> buf{0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                                 static_cast<uint8_t>(hdr.size() & 0xFF),
+                                 static_cast<uint8_t>((hdr.size() >> 8) & 0xFF)};
+        buf.insert(buf.end(), hdr.begin(), hdr.end());
+        bool threw = false;
+        try { (void)read_npy_bytes(buf.data(), buf.size()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_NPY_HEADER"); }
+        ANF_CHECK(threw);
+    }
+
+    // 3. Corrupt checkpoint h*w*c overflow / oversized ne -> clean false return (no bad_alloc)
+    {
+        auto cp = tmp_dir / "bad.ckpt";
+        std::string fp(64, 'a'), ph(64, 'b');
+        {
+            std::ofstream ofs(cp, std::ios::binary);
+            const char magic[8] = {'A', 'N', 'F', 'Q', 'C', 'K', 'P', 'T'};
+            const char emagic[8] = {'A', 'N', 'F', 'Q', 'E', 'N', 'D', '!'};
+            uint32_t ver = kQuantCacheVersion;
+            int32_t cut = 1;
+            uint64_t ns = 1;
+            ofs.write(magic, 8);
+            ofs.write(reinterpret_cast<const char*>(&ver), 4);
+            ofs.write(reinterpret_cast<const char*>(&cut), 4);
+            ofs.write(reinterpret_cast<const char*>(&ns), 8);
+            ofs.write(fp.data(), 64);
+            ofs.write(ph.data(), 64);
+            uint32_t n_fp = 1;
+            uint32_t name_len = 1;
+            int32_t h = 1000000, w = 1000000, c = 1000000;
+            uint64_t ne = static_cast<uint64_t>(h) * static_cast<uint64_t>(w) * static_cast<uint64_t>(c);
+            ofs.write(reinterpret_cast<const char*>(&n_fp), 4);
+            ofs.write(reinterpret_cast<const char*>(&name_len), 4);
+            ofs.write("t", 1);
+            ofs.write(reinterpret_cast<const char*>(&h), 4);
+            ofs.write(reinterpret_cast<const char*>(&w), 4);
+            ofs.write(reinterpret_cast<const char*>(&c), 4);
+            ofs.write(reinterpret_cast<const char*>(&ne), 8);
+            ofs.write(emagic, 8);
+            ofs.write(reinterpret_cast<const char*>(&ns), 8);
+        }
+        BoundaryCheckpointReader rdr;
+        ANF_CHECK(rdr.open(cp.string(), 1, 1, fp, ph));
+        std::map<std::string, TensorF32> fp_live;
+        std::map<std::string, TensorI8> q_live;
+        ANF_CHECK(!rdr.read_next_sample(fp_live, q_live));
+    }
+
+    // 4. Invalid quant_profile.json (shift > 40 and mismatched weight_scales)
+    {
+        QuantProfile base;
+        QuantLayerProfile lp;
+        lp.op_idx = 0;
+        lp.name = "c0";
+        lp.op_type = "Conv";
+        lp.out_name = "y0";
+        lp.has_conv_params = true;
+        lp.shift = 41;
+        lp.scales_u8 = {1};
+        lp.bias_i32 = {0};
+        lp.weight_scales = {0.1};
+        base.layers.push_back(lp);
+        bool threw = false;
+        try { (void)QuantProfile::from_json(base.to_json()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_PROFILE"); }
+        ANF_CHECK(threw);
+
+        base.layers[0].shift = 8;
+        base.layers[0].weight_scales = {0.1, 0.2};
+        threw = false;
+        try { (void)QuantProfile::from_json(base.to_json()); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_PROFILE"); }
+        ANF_CHECK(threw);
+    }
+
+    // 5. NaN calibration sample rejected
+    {
+        auto nan_npy = tmp_dir / "nan.npy";
+        std::vector<float> vals(1 * 3 * 4 * 4, 0.5f);
+        vals[7] = std::numeric_limits<float>::quiet_NaN();
+        write_npy(nan_npy.string(), "<f4", {1, 3, 4, 4}, vals.data(), vals.size() * sizeof(float));
+        bool threw = false;
+        try { (void)load_calibration_dataset(nan_npy.string(), {1, 3, 4, 4}, 0, 1, 1.0); }
+        catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_NONFINITE"); }
+        ANF_CHECK(threw);
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_audit_binary_and_quant_safety\n";
+}
+
+static void test_audit_split_sens_hist_and_profile() {
+    auto tmp_dir = std::filesystem::temp_directory_path() / "anf_test_audit_split_hist";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    auto onnx_path = tmp_dir / "split_out.onnx";
+    auto calib_path = tmp_dir / "calib.npy";
+    const int C = 32, H = 4, W = 4, N = 2;
+
+    {
+        std::vector<float> w0(static_cast<size_t>(C) * C, 0.0f);
+        for (int oc = 0; oc < C; ++oc) {
+            for (int ic = 0; ic < C; ++ic) {
+                w0[static_cast<size_t>(oc) * C + ic] = (((oc * 17 + ic * 9) % 15) - 7) * 0.02f;
+            }
+            w0[static_cast<size_t>(oc) * C + oc] += 0.35f;
+        }
+        std::vector<float> b0(C, 0.0f);
+        std::vector<int64_t> sp = {C / 2, C / 2};
+        std::vector<uint8_t> graph;
+        auto vi_in = pb_emit::make_value_info("x", {1, C, H, W});
+        pb_emit::write_bytes(graph, 11, vi_in.data(), vi_in.size());
+        pb_emit::write_str(graph, 2, "split_out_net");
+        auto make_attr_int = [](const std::string& name, int64_t v) {
+            std::vector<uint8_t> a;
+            pb_emit::write_str(a, 1, name);
+            pb_emit::write_int(a, 3, v);
+            pb_emit::write_int(a, 20, 2);
+            return a;
+        };
+        auto t_w0 = pb_emit::make_float_tensor("w0", {C, C, 1, 1}, w0);
+        auto t_b0 = pb_emit::make_float_tensor("b0", {C}, b0);
+        pb_emit::write_bytes(graph, 5, t_w0.data(), t_w0.size());
+        pb_emit::write_bytes(graph, 5, t_b0.data(), t_b0.size());
+        std::vector<uint8_t> t_sp;
+        pb_emit::write_int(t_sp, 1, 2);
+        pb_emit::write_int(t_sp, 2, 7);
+        pb_emit::write_str(t_sp, 8, "sp");
+        pb_emit::write_bytes(t_sp, 9, sp.data(), sp.size() * sizeof(int64_t));
+        pb_emit::write_bytes(graph, 5, t_sp.data(), t_sp.size());
+
+        auto cnode = pb_emit::make_node("Conv", "conv0", {"x", "w0", "b0"}, {"c0"}, {
+            pb_emit::make_attr_ints("kernel_shape", {1, 1}),
+            pb_emit::make_attr_ints("strides", {1, 1}),
+            pb_emit::make_attr_ints("pads", {0, 0, 0, 0}),
+        });
+        auto rnode = pb_emit::make_node("Relu", "relu0", {"c0"}, {"r0"});
+        auto snode = pb_emit::make_node("Split", "split0", {"r0", "sp"}, {"s0", "s1"}, {
+            make_attr_int("axis", 1),
+        });
+        pb_emit::write_bytes(graph, 1, cnode.data(), cnode.size());
+        pb_emit::write_bytes(graph, 1, rnode.data(), rnode.size());
+        pb_emit::write_bytes(graph, 1, snode.data(), snode.size());
+        // Expose NON-first Split output s1 as graph output!
+        auto vo1 = pb_emit::make_value_info("s1", {1, C / 2, H, W});
+        auto vo0 = pb_emit::make_value_info("s0", {1, C / 2, H, W});
+        pb_emit::write_bytes(graph, 12, vo0.data(), vo0.size());
+        pb_emit::write_bytes(graph, 12, vo1.data(), vo1.size());
+        std::vector<uint8_t> mb;
+        pb_emit::write_int(mb, 1, 8);
+        pb_emit::write_bytes(mb, 7, graph.data(), graph.size());
+        std::vector<uint8_t> oi;
+        pb_emit::write_int(oi, 2, 13);
+        pb_emit::write_bytes(mb, 8, oi.data(), oi.size());
+        std::ofstream ofs(onnx_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(mb.data()), static_cast<std::streamsize>(mb.size()));
+    }
+
+    std::vector<float> xs(static_cast<size_t>(N) * C * H * W);
+    for (size_t k = 0; k < xs.size(); ++k) xs[k] = std::sin(static_cast<float>(k) * 0.21f);
+    write_npy(calib_path.string(), "<f4", {N, C, H, W}, xs.data(), xs.size() * sizeof(float));
+
+    auto model = onnx::load_onnx(onnx_path.string());
+    std::map<std::string, std::vector<int64_t>> shapes;
+    onnx::infer_shapes(model, shapes);
+
+    QuantConfig cfg_off;
+    cfg_off.pipeline = "detection";
+    cfg_off.calib_path = calib_path.string();
+    cfg_off.act_method = ActCalibMethod::EntropyKL;
+    cfg_off.histogram_bins = 1000;  // non-256 multiple
+    cfg_off.sensitivity_scan = true;
+    cfg_off.sensitivity_top_k = 1;
+    cfg_off.ooc_parallel = false;
+    cfg_off.cache_dir = (tmp_dir / "cache").string();
+
+    QuantConfig cfg_on = cfg_off;
+    cfg_on.ooc_parallel = true;
+
+    auto r_off = run_quantization(model, shapes, cfg_off, onnx_path.string());
+    auto r_on = run_quantization(model, shapes, cfg_on, onnx_path.string());
+    ANF_CHECK(r_off.report.layers[0].has_sensitivity);
+    ANF_CHECK(r_on.report.layers[0].has_sensitivity);
+    ANF_CHECK(r_off.report.layers[0].sensitivity_sqnr_db == r_on.report.layers[0].sensitivity_sqnr_db);
+    ANF_CHECK(r_off.report.layers[0].sensitivity_cosine == r_on.report.layers[0].sensitivity_cosine);
+
+    // Check sensitivity_top_k == 1 is respected in markdown
+    std::string md = r_on.report.to_markdown();
+    ANF_CHECK(md.find("## Top-K Sensitive Layers") != std::string::npos);
+
+    // Check frozen_profile + --cle conflict is rejected
+    QuantConfig cfg_cle = cfg_off;
+    cfg_cle.cle = true;
+    bool threw = false;
+    try { (void)run_quantization(model, shapes, cfg_cle, onnx_path.string(), &r_off.profile); }
+    catch (const CompilerError& e) { threw = (e.diagnostic().code == "ANF_E_QUANT_CONFLICT"); }
+    ANF_CHECK(threw);
+
+    // Check non-256 multiple EntropyKL solver handles sparse tail without crash/NaN
+    std::vector<uint64_t> sparse_h(1000, 0);
+    sparse_h[10] = 300;
+    sparse_h[999] = 10;
+    double kl_sc = solve_activation_scale_from_hist(sparse_h, 4.0, ActCalibMethod::EntropyKL, 99.99);
+    ANF_CHECK(std::isfinite(kl_sc) && kl_sc > 0.0);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::cout << "[PASS] test_audit_split_sens_hist_and_profile\n";
+}
+
 int main() {
     test_compact_store();
     test_rint_even();
@@ -3051,6 +3384,9 @@ int main() {
     test_m4_qdq_symmetric_import_and_asymmetric_reject();
     test_sha256_and_incremental_quant_cache();
     test_ooc_bit_exact_parity();
+    test_detection_add_relu_vm();
+    test_audit_binary_and_quant_safety();
+    test_audit_split_sens_hist_and_profile();
     test_json_and_targets();
     test_compatibility_preflight();
     test_cost_model_rtl_calibration();

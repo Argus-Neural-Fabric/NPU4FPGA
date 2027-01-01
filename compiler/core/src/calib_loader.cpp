@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,20 +31,31 @@ std::string trim_ws(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-std::vector<float> convert_npy_to_f32(const NpyArray& arr) {
-    size_t n = static_cast<size_t>(arr.numel());
-    std::vector<float> out(n);
+std::vector<float> convert_npy_slice_to_f32(const NpyArray& arr,
+                                            size_t elem_offset,
+                                            size_t elem_count,
+                                            const std::string& label) {
+    std::vector<float> out(elem_count);
     if (arr.descr == "<f4") {
-        std::memcpy(out.data(), arr.data.data(), n * sizeof(float));
-        return out;
+        std::memcpy(out.data(), arr.data.data() + elem_offset * sizeof(float),
+                    elem_count * sizeof(float));
+    } else if (arr.descr == "<f8") {
+        for (size_t i = 0; i < elem_count; ++i) {
+            double v = 0.0;
+            std::memcpy(&v, arr.data.data() + (elem_offset + i) * sizeof(double), sizeof(double));
+            out[i] = static_cast<float>(v);
+        }
+    } else {
+        throw CompilerError("ANF_E_SAMPLE",
+                            "Calibration sample dtype must be float32 (<f4) or float64 (<f8), got " + arr.descr);
     }
-    if (arr.descr == "<f8") {
-        const double* src = reinterpret_cast<const double*>(arr.data.data());
-        for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(src[i]);
-        return out;
+    for (size_t i = 0; i < elem_count; ++i) {
+        if (!std::isfinite(out[i])) {
+            throw CompilerError("ANF_E_QUANT_NONFINITE",
+                                "Calibration sample '" + label + "' contains NaN or Inf at index " + std::to_string(i));
+        }
     }
-    throw CompilerError("ANF_E_SAMPLE",
-                        "Calibration sample dtype must be float32 (<f4) or float64 (<f8), got " + arr.descr);
+    return out;
 }
 
 void append_npy_samples(const NpyArray& arr,
@@ -51,32 +63,31 @@ void append_npy_samples(const NpyArray& arr,
                         const std::vector<int64_t>& expected_shape,
                         int max_samples,
                         std::vector<CalibrationSample>& dst) {
-    if (expected_shape.size() != 4 || expected_shape[0] != 1) {
-        throw CompilerError("ANF_E_SHAPE", "Expected 4D [1,C,H,W] calibration target shape");
+    if (expected_shape.size() != 4 || expected_shape[0] != 1 ||
+        expected_shape[1] <= 0 || expected_shape[2] <= 0 || expected_shape[3] <= 0) {
+        throw CompilerError("ANF_E_SHAPE", "Expected positive 4D [1,C,H,W] calibration target shape");
     }
     int64_t ec = expected_shape[1], eh = expected_shape[2], ew = expected_shape[3];
     size_t sample_elems = static_cast<size_t>(ec) * static_cast<size_t>(eh) * static_cast<size_t>(ew);
 
-    auto f32 = convert_npy_to_f32(arr);
-
     if (arr.shape.size() == 3 && arr.shape[0] == ec && arr.shape[1] == eh && arr.shape[2] == ew) {
         if (max_samples > 0 && static_cast<int>(dst.size()) >= max_samples) return;
-        dst.push_back({base_name, std::move(f32)});
+        dst.push_back({base_name, convert_npy_slice_to_f32(arr, 0, sample_elems, base_name)});
         return;
     }
     if (arr.shape.size() == 4 && arr.shape[1] == ec && arr.shape[2] == eh && arr.shape[3] == ew && arr.shape[0] >= 1) {
         int64_t batch = arr.shape[0];
         if (batch == 1) {
             if (max_samples > 0 && static_cast<int>(dst.size()) >= max_samples) return;
-            dst.push_back({base_name, std::move(f32)});
+            dst.push_back({base_name, convert_npy_slice_to_f32(arr, 0, sample_elems, base_name)});
             return;
         }
         for (int64_t bi = 0; bi < batch; ++bi) {
             if (max_samples > 0 && static_cast<int>(dst.size()) >= max_samples) break;
-            std::vector<float> slice(sample_elems);
-            std::memcpy(slice.data(), f32.data() + static_cast<size_t>(bi) * sample_elems,
-                        sample_elems * sizeof(float));
-            dst.push_back({base_name + "[" + std::to_string(bi) + "]", std::move(slice)});
+            std::string label = base_name + "[" + std::to_string(bi) + "]";
+            auto slice = convert_npy_slice_to_f32(
+                arr, static_cast<size_t>(bi) * sample_elems, sample_elems, label);
+            dst.push_back({std::move(label), std::move(slice)});
         }
         return;
     }
@@ -124,8 +135,9 @@ CalibrationDataset load_calibration_dataset(
     int max_samples,
     uint32_t fallback_seed,
     double fallback_std) {
-    if (expected_shape.size() != 4 || expected_shape[0] != 1) {
-        throw CompilerError("ANF_E_SHAPE", "Expected static batch-one 4D NCHW input shape");
+    if (expected_shape.size() != 4 || expected_shape[0] != 1 ||
+        expected_shape[1] <= 0 || expected_shape[2] <= 0 || expected_shape[3] <= 0) {
+        throw CompilerError("ANF_E_SHAPE", "Expected positive static batch-one 4D NCHW input shape");
     }
 
     CalibrationDataset ds;

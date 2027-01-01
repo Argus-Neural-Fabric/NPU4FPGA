@@ -279,6 +279,7 @@ struct QuantReport {
     bool bias_correction = false;
     bool cle = false;
     bool sensitivity_scanned = false;
+    int sensitivity_top_k = 10;
 
     double mean_sqnr_db = 0.0;
     double min_sqnr_db = 0.0;
@@ -342,7 +343,8 @@ QuantExecutionResult run_quantization(
     const QuantConfig& cfg,
     const std::string& model_path = "",
     const QuantProfile* frozen_profile = nullptr,
-    const EventCallback& on_event = nullptr);
+    const EventCallback& on_event = nullptr,
+    bool need_sample0_tensors = false);
 
 // Convenience high-level entrypoint for `anf-cc quantize`.
 JsonValue quantize_onnx_model(

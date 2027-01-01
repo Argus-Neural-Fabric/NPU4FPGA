@@ -77,6 +77,7 @@ struct QuantNodeDesc {
     bool conv_relu = false;
     bool conv_use_lut = false;
     std::array<int8_t, 256> conv_lut{};
+    bool add_relu = false;
     double orig_scale = 1.0;
     int8_t orig_pad_value = 0;
     int resize_sy = 1;

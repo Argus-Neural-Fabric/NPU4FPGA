@@ -142,6 +142,7 @@ public:
 
 private:
     std::ifstream ifs_;
+    std::streamoff payload_end_ = 0;
     uint64_t expected_samples_ = 0;
     uint64_t read_samples_ = 0;
     bool open_ = false;

@@ -427,7 +427,8 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
     auto qres = run_quantization(
         model, shapes, qcfg, opts.onnx_path,
         loaded_prof ? &(*loaded_prof) : nullptr,
-        quant_ev);
+        quant_ev,
+        /*need_sample0_tensors=*/true);
 
     const std::string& inp_name = qres.graph.input_name;
     const auto& inp_shape = qres.graph.input_shape;
@@ -691,11 +692,12 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
             std::set<std::string> prot = {op.in0, op.in1};
             int a_eff = a_sram;
             bool a_eff_reusable = a_dead;
+            bool self_add = (op.in0 == op.in1);
             if (op.scale_a != op.out_scale) {
                 auto tbl = rescale_table(op.scale_a, op.out_scale);
                 if (!is_identity_lut(tbl)) {
                     LutId lid = pb.register_lut(tbl);
-                    if (a_dead) {
+                    if (a_dead && !self_add) {
                         pb.emit_vector(isa::OP_G_ACT_LUT, a_sram, a_sram, op.h_in, op.w_in, op.c_in,
                                        -1, false, 0, false, false, lid);
                     } else {
@@ -711,9 +713,9 @@ JsonValue compile_resnet18(const CompileOptions& opts, const EventCallback& on_e
                 }
             }
 
-            int b_eff = b_sram;
-            bool b_eff_reusable = b_dead;
-            if (op.scale_b != op.out_scale) {
+            int b_eff = self_add ? a_eff : b_sram;
+            bool b_eff_reusable = self_add ? a_eff_reusable : b_dead;
+            if (!self_add && op.scale_b != op.out_scale) {
                 auto tbl = rescale_table(op.scale_b, op.out_scale);
                 if (!is_identity_lut(tbl)) {
                     LutId lid = pb.register_lut(tbl);

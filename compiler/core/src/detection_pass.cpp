@@ -272,6 +272,7 @@ struct DetOp {
     int sy = 1, sx = 1;
     struct SplitOut { std::string key; int offset; int cnt; DetTensor out_t; };
     std::vector<SplitOut> split_outs;
+    bool add_relu = false;
 };
 
 struct StageTrace {
@@ -1241,7 +1242,8 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
     auto qres = run_quantization(
         model, dims, qcfg, opts.onnx_path,
         loaded_prof ? &(*loaded_prof) : nullptr,
-        quant_ev);
+        quant_ev,
+        /*need_sample0_tensors=*/true);
 
     const std::string& cal_mode = qres.profile.calib_mode;
     const auto& raw = qres.sample0_fp32_nchw;
@@ -1351,6 +1353,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
             dop.in0 = qop.inputs[0];
             dop.in1 = qop.inputs[1];
             dop.out_name = qop.out_name;
+            dop.add_relu = qop.relu;
             dop.out_tensor.data = qres.sample0_int8_tensors.at(qop.out_name);
             dop.out_tensor.scale = lp.out_scale;
             dop.out_tensor.addr = -1;
@@ -1443,6 +1446,7 @@ JsonValue compile_detection(const CompileOptions& opts, const EventCallback& on_
         } else if (op.kind == "Add") {
             nd.out_name = op.out_name;
             nd.inputs = {op.in0, op.in1};
+            nd.add_relu = op.add_relu;
             nd.h = op.out_tensor.data.h;
             nd.w = op.out_tensor.data.w;
             nd.c = op.out_tensor.data.c;

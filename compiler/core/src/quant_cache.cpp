@@ -2,11 +2,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace anf {
 
@@ -34,7 +45,14 @@ inline uint32_t rotr32(uint32_t x, uint32_t n) {
 std::string make_temp_sibling(const std::string& dst_path) {
     static std::atomic<uint64_t> seq{0};
     uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
-    return dst_path + ".tmp." + std::to_string(id);
+    uint64_t ticks = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+#ifdef _WIN32
+    uint64_t pid = static_cast<uint64_t>(_getpid());
+#else
+    uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+    return dst_path + ".tmp." + std::to_string(pid) + "." + std::to_string(id) + "." + std::to_string(ticks);
 }
 
 std::string short_fp(const std::string& fp) {
@@ -266,21 +284,24 @@ bool atomic_replace_file(const std::string& tmp_path, const std::string& dst_pat
     if (dst.has_parent_path()) {
         fs::create_directories(dst.parent_path(), ec);
     }
-    // Remove existing destination first for Windows rename semantics.
-    if (fs::exists(dst, ec)) {
-        fs::remove(dst, ec);
-        if (ec) {
-            fs::remove(tmp, ec);
-            return false;
-        }
+#ifdef _WIN32
+    std::wstring wtmp = tmp.wstring();
+    std::wstring wdst = dst.wstring();
+    if (MoveFileExW(wtmp.c_str(), wdst.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
     }
-    fs::rename(tmp, dst, ec);
-    if (ec) {
-        std::error_code rm_ec;
-        fs::remove(tmp, rm_ec);
-        return false;
+    std::error_code rm_ec;
+    fs::remove(tmp, rm_ec);
+    return false;
+#else
+    if (std::rename(tmp_path.c_str(), dst_path.c_str()) == 0) {
+        return true;
     }
-    return true;
+    std::error_code rm_ec;
+    fs::remove(tmp, rm_ec);
+    return false;
+#endif
 }
 
 // =============================================================================
@@ -801,6 +822,7 @@ bool BoundaryCheckpointReader::open(const std::string& path,
         close();
         return false;
     }
+    payload_end_ = file_size - kFooterSize;
     expected_samples_ = expected_samples;
     read_samples_ = 0;
     open_ = true;
@@ -813,6 +835,29 @@ bool BoundaryCheckpointReader::read_next_sample(std::map<std::string, TensorF32>
     fp_live.clear();
     q_live.clear();
 
+    auto safe_elems = [](int32_t h, int32_t w, int32_t c, uint64_t& out) -> bool {
+        if (h < 0 || w < 0 || c < 0) return false;
+        uint64_t uh = static_cast<uint64_t>(h);
+        uint64_t uw = static_cast<uint64_t>(w);
+        uint64_t uc = static_cast<uint64_t>(c);
+        if (uh == 0 || uw == 0 || uc == 0) {
+            out = 0;
+            return true;
+        }
+        if (uh > std::numeric_limits<uint64_t>::max() / uw) return false;
+        uint64_t hw = uh * uw;
+        if (hw > std::numeric_limits<uint64_t>::max() / uc) return false;
+        out = hw * uc;
+        return true;
+    };
+
+    auto remaining_payload = [&]() -> uint64_t {
+        std::streamoff pos = ifs_.tellg();
+        if (pos < 0 || pos > payload_end_) return 0;
+        return static_cast<uint64_t>(payload_end_ - pos);
+    };
+
+    uint64_t total_alloc_bytes = 0;
     uint32_t n_fp = 0;
     if (!read_pod(ifs_, n_fp) || n_fp > 4096u) {
         close();
@@ -821,22 +866,38 @@ bool BoundaryCheckpointReader::read_next_sample(std::map<std::string, TensorF32>
     for (uint32_t i = 0; i < n_fp; ++i) {
         std::string name;
         int32_t h = 0, w = 0, c = 0;
-        uint64_t ne = 0;
+        uint64_t ne = 0, calc = 0;
         if (!read_str_bin(ifs_, name) || !read_pod(ifs_, h) || !read_pod(ifs_, w) ||
             !read_pod(ifs_, c) || !read_pod(ifs_, ne)) {
             close();
             return false;
         }
-        if (h < 0 || w < 0 || c < 0 || static_cast<uint64_t>(h) * w * c != ne) {
+        if (!safe_elems(h, w, c, calc) || calc != ne) {
             close();
             return false;
         }
+        if (ne > std::numeric_limits<uint64_t>::max() / sizeof(float)) {
+            close();
+            return false;
+        }
+        uint64_t nbytes = ne * sizeof(float);
+        if (nbytes > remaining_payload() ||
+            nbytes > kMaxCheckpointBytesPerCut ||
+            total_alloc_bytes > kMaxCheckpointBytesPerCut - nbytes) {
+            close();
+            return false;
+        }
+        total_alloc_bytes += nbytes;
         TensorF32 t;
         t.h = h; t.w = w; t.c = c;
         t.data.resize(static_cast<size_t>(ne));
         if (ne > 0) {
             ifs_.read(reinterpret_cast<char*>(t.data.data()),
-                      static_cast<std::streamsize>(ne * sizeof(float)));
+                      static_cast<std::streamsize>(nbytes));
+            if (static_cast<uint64_t>(ifs_.gcount()) != nbytes) {
+                close();
+                return false;
+            }
         }
         if (!ifs_) {
             close();
@@ -853,22 +914,33 @@ bool BoundaryCheckpointReader::read_next_sample(std::map<std::string, TensorF32>
     for (uint32_t i = 0; i < n_q; ++i) {
         std::string name;
         int32_t h = 0, w = 0, c = 0;
-        uint64_t ne = 0;
+        uint64_t ne = 0, calc = 0;
         if (!read_str_bin(ifs_, name) || !read_pod(ifs_, h) || !read_pod(ifs_, w) ||
             !read_pod(ifs_, c) || !read_pod(ifs_, ne)) {
             close();
             return false;
         }
-        if (h < 0 || w < 0 || c < 0 || static_cast<uint64_t>(h) * w * c != ne) {
+        if (!safe_elems(h, w, c, calc) || calc != ne) {
             close();
             return false;
         }
+        if (ne > remaining_payload() ||
+            ne > kMaxCheckpointBytesPerCut ||
+            total_alloc_bytes > kMaxCheckpointBytesPerCut - ne) {
+            close();
+            return false;
+        }
+        total_alloc_bytes += ne;
         TensorI8 t;
         t.h = h; t.w = w; t.c = c;
         t.data.resize(static_cast<size_t>(ne));
         if (ne > 0) {
             ifs_.read(reinterpret_cast<char*>(t.data.data()),
                       static_cast<std::streamsize>(ne));
+            if (static_cast<uint64_t>(ifs_.gcount()) != ne) {
+                close();
+                return false;
+            }
         }
         if (!ifs_) {
             close();
