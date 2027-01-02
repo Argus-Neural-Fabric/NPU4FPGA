@@ -436,53 +436,99 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 	sub := filepath.Join(root, "calib_imgs")
 	_ = os.MkdirAll(sub, 0o755)
 	loc := fakeLoc{
-		"picker.path_label":   "路径: ",
-		"picker.items_count":  "{count} 项",
-		"picker.btn_pick_dir": "[✓ 选择当前目录]",
-		"picker.btn_input":    "输入",
-		"picker.btn_clear":    "[× 清除]",
-		"picker.btn_complete": "Tab:补全",
-		"picker.btn_cancel":   "Esc:取消",
-		"picker.tag_pick":     "[选择]",
+		"picker.path_label":     "路径: ",
+		"picker.items_count":    "{count} 项",
+		"picker.btn_pick_dir":   "[✓ 选择当前目录(.)]",
+		"picker.btn_input":      "输入",
+		"picker.btn_clear":      "[× 清除]",
+		"picker.btn_complete":   "Tab:补全",
+		"picker.btn_cancel":     "Esc:取消",
+		"picker.tag_pick":       "[选择]",
+		"picker.tag_pick_focus": "[Space:选择]",
+		"picker.hint_space_dir": "当前项不可用 Space 选择：请按 . 选择当前目录，或高亮子目录按 Space",
 	}
+	sub2 := filepath.Join(root, "other_dir")
+	_ = os.MkdirAll(sub2, 0o755)
 	var p PathPicker
 	p.Loc = loc
 	p.Open("选择目录", root, PickerDir, nil, nil)
+	subIdx := -1
+	parentIdx := -1
+	for i, e := range p.Entries {
+		if e.Name == "calib_imgs" {
+			subIdx = i
+		} else if e.IsParent {
+			parentIdx = i
+		}
+	}
+	if subIdx < 0 {
+		t.Fatalf("expected calib_imgs entry in %+v", p.Entries)
+	}
+	mx, my, mw, _, _ := p.geometry(100, 30)
+	// Highlight calib_imgs so rendered view shows both [Space:选择] and [选择]
+	p.Cursor = subIdx
 	view := StripANSI(p.View(100, 30, th, false))
-	for _, want := range []string{"路径: ", "2 项", "[✓ 选择当前目录]", "[选择]", "Esc:取消"} {
+	for _, want := range []string{"路径: ", "3 项", "[✓ 选择当前目录(.)]", "[Space:选择]", "[选择]", "Esc:取消"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected localized %q in PathPicker view:\n%s", want, view)
 		}
 	}
-	mx, my, mw, _, _ := p.geometry(100, 30)
-	// Click right-aligned [选择] tag on calib_imgs row -> confirms sub in ONE click!
-	subIdx := -1
-	for i, e := range p.Entries {
-		if e.Name == "calib_imgs" {
-			subIdx = i
-			break
+	// Space on highlighted subdirectory confirms sub (NOT root)
+	confSp, selSp, cancSp := p.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	if !confSp || selSp != sub || cancSp {
+		t.Fatalf("expected Space on highlighted folder to confirm %q, got conf=%v sel=%q canc=%v", sub, confSp, selSp, cancSp)
+	}
+	// '.' confirms current directory (root) regardless of cursor position
+	confDot, selDot, cancDot := p.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'.'}})
+	if !confDot || selDot != root || cancDot {
+		t.Fatalf("expected '.' to confirm current dir %q, got conf=%v sel=%q canc=%v", root, confDot, selDot, cancDot)
+	}
+	// Space on [..] must NOT silently pick root or parent and must show hint
+	if parentIdx >= 0 {
+		p.Cursor = parentIdx
+		confPar, selPar, cancPar := p.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+		if confPar || selPar != "" || cancPar || p.ErrMsg == "" {
+			t.Fatalf("expected Space on [..] to stay open with hint, got conf=%v sel=%q canc=%v err=%q", confPar, selPar, cancPar, p.ErrMsg)
+		}
+		p.HandleKey(tea.KeyMsg{Type: tea.KeyDown})
+		if p.ErrMsg != "" {
+			t.Fatalf("expected navigation key to clear ErrMsg hint, got %q", p.ErrMsg)
 		}
 	}
+	// Mouse wheel and list row click must also clear ErrMsg hint
+	p.ErrMsg = "stale hint"
+	p.HandleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown}, 100, 30)
+	if p.ErrMsg != "" {
+		t.Fatalf("expected mouse wheel to clear ErrMsg hint, got %q", p.ErrMsg)
+	}
+	p.ErrMsg = "stale hint"
+	p.Cursor = 0
+	p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: my + 3 + subIdx, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if p.ErrMsg != "" {
+		t.Fatalf("expected mouse list click to clear ErrMsg hint, got %q", p.ErrMsg)
+	}
+	p.Cursor = subIdx
+	// Click right-aligned [Space:选择] tag on highlighted calib_imgs row -> confirms sub in ONE click!
 	conf, sel, _ := p.HandleMouse(tea.MouseMsg{X: mx + mw - 4, Y: my + 3 + subIdx, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
 	if !conf || sel != sub {
-		t.Fatalf("expected 1-click [选择] on directory row to confirm %q, got conf=%v sel=%q", sub, conf, sel)
+		t.Fatalf("expected 1-click [Space:选择] on directory row to confirm %q, got conf=%v sel=%q", sub, conf, sel)
 	}
-	// Click bottom [✓ 选择当前目录] button at the EXACT rendered row across even (30) and odd (31) heights!
+	// Click bottom [✓ 选择当前目录(.)] button at the EXACT rendered row across even (30) and odd (31) heights!
 	for _, vh := range []int{30, 31} {
 		v := StripANSI(p.View(100, vh, th, false))
 		btnRow := -1
 		for ri, ln := range strings.Split(v, "\n") {
-			if strings.Contains(ln, "[✓ 选择当前目录]") {
+			if strings.Contains(ln, "[✓ 选择当前目录(.)]") {
 				btnRow = ri
 				break
 			}
 		}
 		if btnRow < 0 {
-			t.Fatalf("H=%d: could not find rendered [✓ 选择当前目录] row:\n%s", vh, v)
+			t.Fatalf("H=%d: could not find rendered [✓ 选择当前目录(.)] row:\n%s", vh, v)
 		}
 		conf2, sel2, _ := p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: btnRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, vh)
 		if !conf2 || sel2 != root {
-			t.Fatalf("H=%d: clicking exact rendered [✓ 选择当前目录] row (%d) expected %q, got conf=%v sel=%q", vh, btnRow, root, conf2, sel2)
+			t.Fatalf("H=%d: clicking exact rendered [✓ 选择当前目录(.)] row (%d) expected %q, got conf=%v sel=%q", vh, btnRow, root, conf2, sel2)
 		}
 	}
 }

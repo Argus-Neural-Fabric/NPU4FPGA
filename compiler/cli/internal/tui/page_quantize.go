@@ -445,6 +445,16 @@ func (p *QuantizePlugin) historyBaseDir() string {
 	return p.outDir
 }
 
+func (p *QuantizePlugin) historyWriteBaseDir() string {
+	if p.s != nil && p.s.ProjectInMemoryOnly {
+		if p.outDir != "" {
+			return filepath.Dir(p.outDir)
+		}
+		return p.outDir
+	}
+	return p.historyBaseDir()
+}
+
 func (p *QuantizePlugin) pickDiffBaseline() {
 	p.histEntries = project.ListHistory(p.historyBaseDir())
 	p.histCursor = 0
@@ -1146,15 +1156,18 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
+	if p.outDir == "" {
+		p.outDir = "./quant_out"
+	}
+	if p.s.CheckInMemoryWriteGuard != nil && p.s.CheckInMemoryWriteGuard(p.outDir) {
+		return nil
+	}
 	if !fromUndo && p.s.CheckPrereqInspect != nil && p.s.CheckPrereqInspect(func() tea.Cmd { return p.startQuantizeInternal(forceFull, false) }) {
 		return nil
 	}
 	if !fromUndo {
 		p.pendingUndoToggle = false
 		p.undoIsRedo = false
-	}
-	if p.outDir == "" {
-		p.outDir = "./quant_out"
 	}
 
 	ctx, tid := p.host.BeginTask("quantize", "status.quantizing")
@@ -1168,7 +1181,7 @@ func (p *QuantizePlugin) startQuantizeInternal(forceFull, fromUndo bool) tea.Cmd
 	onnxPath := p.s.ONNXPath
 	targetOut := p.outDir
 	cacheDir := ""
-	if p.s != nil && p.s.ProjectDir != "" {
+	if p.s != nil && p.s.ProjectDir != "" && !p.s.ProjectInMemoryOnly {
 		cacheDir = filepath.Join(p.s.ProjectDir, ".anf_quant_cache")
 	} else if absOut, aerr := filepath.Abs(targetOut); aerr == nil {
 		cacheDir = filepath.Join(filepath.Dir(absOut), ".anf_quant_cache")
@@ -1353,7 +1366,7 @@ func (p *QuantizePlugin) HandleMsg(msg tea.Msg) tea.Cmd {
 		p.pendingStrategy = quantStrategySnapshot{}
 		p.s.MarkProjectDirty(p.host)
 		if m.report != nil {
-			if _, herr := project.SaveLightweightHistory(p.historyBaseDir(), m.report); herr != nil {
+			if _, herr := project.SaveLightweightHistory(p.historyWriteBaseDir(), m.report); herr != nil {
 				p.host.Log("Save history snapshot failed: " + herr.Error())
 			}
 		}

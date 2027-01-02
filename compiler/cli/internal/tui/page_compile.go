@@ -208,6 +208,9 @@ func (p *CompilePlugin) StartCompile() tea.Cmd {
 		p.host.SetError(p.host.Loc().T("error.core_not_found"))
 		return nil
 	}
+	if p.s.CheckInMemoryWriteGuard != nil && p.s.CheckInMemoryWriteGuard(p.s.OutDir) {
+		return nil
+	}
 	if p.s.CheckPrereqInspect != nil && p.s.CheckPrereqInspect(func() tea.Cmd { return p.StartCompile() }) {
 		return nil
 	}

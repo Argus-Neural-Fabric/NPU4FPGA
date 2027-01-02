@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -435,6 +436,153 @@ func TestExtractPackageSafeMergeAndSecurity(t *testing.T) {
 
 		if err := ExtractPackage(badZip, filepath.Join(t.TempDir(), "out")); err == nil {
 			t.Fatalf("expected error for malicious entry %q (mode=%v)", bad.name, bad.mode)
+		}
+	}
+}
+
+func TestVersionPrefixNormalizationAndAssetOnlySeverity(t *testing.T) {
+	dir := t.TempDir()
+	modelPath := filepath.Join(dir, "m.onnx")
+	if err := os.WriteFile(modelPath, []byte("onnx-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := FileSHA256(modelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"}
+
+	// Leading 'v' vs plain SemVer must match without warning
+	mPref := &Manifest{
+		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
+		CreatedBy:            CompilerMeta{FrontendVersion: "v1.1.0", CoreVersion: "V1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"},
+		Model:                ModelRef{Path: "m.onnx", SHA256: hash},
+	}
+	evPref := EvaluateCompat(dir, mPref, nil, cur)
+	if evPref.Overall != SeverityOK || evPref.HasVersionOrSchemaIssue {
+		t.Fatalf("expected v1.1.0 vs 1.1.0 to evaluate SeverityOK, got %+v", evPref)
+	}
+
+	// Missing model / calib / snapshot hash drift MUST NOT set HasVersionOrSchemaIssue
+	mAsset := &Manifest{
+		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
+		CreatedBy:            cur,
+		Model:                ModelRef{Path: "missing.onnx"},
+		Quantize:             QuantizeSpec{CalibPath: "missing_calib"},
+	}
+	evAsset := EvaluateCompat(dir, mAsset, nil, cur)
+	if evAsset.Overall != SeverityWarn || evAsset.HasVersionOrSchemaIssue {
+		t.Fatalf("expected asset-only warnings with HasVersionOrSchemaIssue=false, got %+v", evAsset)
+	}
+
+	// Version mismatch MUST set HasVersionOrSchemaIssue=true
+	mVer := *mPref
+	mVer.CreatedBy.CoreVersion = "1.2.0"
+	evVer := EvaluateCompat(dir, &mVer, nil, cur)
+	if evVer.Overall != SeverityWarn || !evVer.HasVersionOrSchemaIssue {
+		t.Fatalf("expected version diff to set HasVersionOrSchemaIssue=true, got %+v", evVer)
+	}
+}
+
+func TestLightweightExportRewritesExternalRelativePathsAndLightCopy(t *testing.T) {
+	ws := t.TempDir()
+	projDir := filepath.Join(ws, "proj")
+	if err := os.MkdirAll(filepath.Join(projDir, "quant_out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, HistoryDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, ".anf_quant_cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(projDir, "bundle_out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(projDir, "quant_out", "quant_profile.json"), []byte(`{"p":1}`), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, HistoryDirName, "h1.json"), []byte(`{"h":1}`), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, ".anf_quant_cache", "big.bin"), []byte("cache"), 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "bundle_out", "b.bin"), []byte("bundle"), 0o644)
+
+	onnxPath := filepath.Join(ws, "demo.onnx")
+	calibPath := filepath.Join(ws, "calib.npy")
+	_ = os.WriteFile(onnxPath, []byte("onnx-content"), 0o644)
+	_ = os.WriteFile(calibPath, []byte("calib-content"), 0o644)
+	onnxHash, _ := FileSHA256(onnxPath)
+
+	cur := CompilerMeta{FrontendVersion: "1.1.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"}
+	m := &Manifest{
+		ProjectSchemaVersion: ProjectSchemaVersion,
+		Tool:                 ToolName,
+		Name:                 "rel_demo",
+		CreatedBy:            cur,
+		Model:                ModelRef{Path: "../demo.onnx", SHA256: onnxHash, OriginalName: "demo.onnx"},
+		Quantize: QuantizeSpec{
+			OutDir:    "quant_out",
+			CalibPath: "../calib.npy",
+			Snapshot:  QuantSnapshotRef{ProfilePath: "quant_out/quant_profile.json"},
+		},
+		Compile: CompileSpec{
+			Params: map[string]any{"sample": "../calib.npy"},
+		},
+	}
+
+	// Lightweight export extracted into nested folder on same host must pass EvaluateCompat with SeverityOK
+	zipPath := filepath.Join(ws, "rel_demo"+ArchiveExt)
+	if _, err := ExportPackage(projDir, m, ExportOptions{Mode: ExportLightweight, OutputZipPath: zipPath}); err != nil {
+		t.Fatalf("lightweight ExportPackage failed: %v", err)
+	}
+	extDir := filepath.Join(ws, "extracted", "rel_demo")
+	if err := ExtractPackage(zipPath, extDir); err != nil {
+		t.Fatalf("ExtractPackage failed: %v", err)
+	}
+	_, lm, unk, err := LoadManifest(extDir)
+	if err != nil || len(unk) != 0 {
+		t.Fatalf("LoadManifest extracted failed: unk=%v err=%v", unk, err)
+	}
+	ev := EvaluateCompat(extDir, lm, unk, cur)
+	if ev.Overall != SeverityOK || len(ev.Findings) != 0 {
+		t.Fatalf("expected lightweight re-opened archive on same host to evaluate SeverityOK with 0 findings, got %+v", ev)
+	}
+
+	// CopyLightProjectArtifacts copies quant_out & .history, skips .anf_quant_cache & bundle_out
+	dstCopy := filepath.Join(ws, "copy_dst")
+	if err := CopyLightProjectArtifacts(projDir, dstCopy); err != nil {
+		t.Fatalf("CopyLightProjectArtifacts failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstCopy, "quant_out", "quant_profile.json")); err != nil {
+		t.Fatalf("expected quant_out copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstCopy, HistoryDirName, "h1.json")); err != nil {
+		t.Fatalf("expected .history copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstCopy, ".anf_quant_cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected .anf_quant_cache skipped, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstCopy, "bundle_out")); !os.IsNotExist(err) {
+		t.Fatalf("expected bundle_out skipped, got err=%v", err)
+	}
+
+	// Self-nesting guard must reject copying into quant_out/sub
+	if err := CopyLightProjectArtifacts(projDir, filepath.Join(projDir, "quant_out", "sub")); err == nil {
+		t.Fatal("expected CopyLightProjectArtifacts to reject copying into quant_out/sub")
+	}
+	if runtime.GOOS == "windows" {
+		upperSrc := strings.ToUpper(projDir)
+		lowerNested := filepath.Join(strings.ToLower(projDir), "QUANT_OUT", "sub")
+		if !SameDirPath(projDir, upperSrc) {
+			t.Fatalf("expected SameDirPath true for Windows case-variant %q vs %q", projDir, upperSrc)
+		}
+		if !PathWithinDir(lowerNested, filepath.Join(projDir, "quant_out")) {
+			t.Fatalf("expected PathWithinDir true for Windows case-variant nested path")
+		}
+		if err := CopyLightProjectArtifacts(upperSrc, lowerNested); err == nil {
+			t.Fatal("expected Windows case-variant nested copy to be rejected")
+		}
+		if err := CopyLightProjectArtifacts(projDir, upperSrc); err != nil {
+			t.Fatalf("expected Windows case-variant same-dir copy to no-op cleanly, got %v", err)
 		}
 	}
 }

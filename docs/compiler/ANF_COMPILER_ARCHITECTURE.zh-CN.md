@@ -44,7 +44,7 @@ compiler/core/ (anf-cc，零外部依赖 C++17)
 | 边界项 | 契约说明 |
 | --- | --- |
 | `ANF_CORE_BIN` | 可选 `anf-cc` 路径覆盖（查找顺序：`--core-bin` → `ANF_CORE_BIN` → 同目录 → `../core/build/` → `PATH`）。 |
-| `ANF_THREADS` | `1..32` 显式工作线程数；未设置或 `0` 表示 `min(16, hardware_concurrency)`。 |
+| `ANF_THREADS` | `1..32` 显式工作线程数；未设置或 `0` 表示 `min(16, max(1, hardware_concurrency - 2))`（预留 2 个逻辑核余量）。 |
 | `ANF_OOC` | `0`/`false`/`off`/`no` 关闭 OOC 多核并行；默认 `1`（开启）。 |
 | `ANF_OOC_MEM_MB` | `64..8192` 的 OOC 内存预算上限（MB），默认 `512`；CLI `--ooc-mem-mb` 优先级高于环境变量。 |
 | 配置 / 环境变量 / CLI 优先级 | `内置默认值 < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < 环境变量 < CLI 参数`（Go 前端对未显式覆盖的运行时环境变量原样透传给 `anf-cc`）。 |

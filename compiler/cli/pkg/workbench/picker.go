@@ -259,7 +259,7 @@ type pickerSeg struct {
 func (p *PathPicker) bottomSegments(th Theme) []pickerSeg {
 	var segs []pickerSeg
 	if p.Mode != PickerFile {
-		lbl := p.tr("picker.btn_pick_dir", "[✓ Pick This Dir]")
+		lbl := p.tr("picker.btn_pick_dir", "[✓ Pick This Dir(.)]")
 		segs = append(segs, pickerSeg{id: "pick_dir", text: lipgloss.NewStyle().Foreground(th.Green).Bold(true).Render(lbl)})
 	}
 	segs = append(segs,
@@ -275,6 +275,7 @@ func (p *PathPicker) bottomSegments(th Theme) []pickerSeg {
 func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed bool, selectedPath string, cancelled bool) {
 	mx, my, mw, mh, listH := p.geometry(viewW, viewH)
 	if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+		p.ErrMsg = ""
 		delta := -3
 		if msg.Button == tea.MouseButtonWheelDown {
 			delta = 3
@@ -314,11 +315,16 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 	// List rows start at localY == 3
 	if localY >= 3 && localY < 3+listH {
 		p.EditingInput = false
+		p.ErrMsg = ""
 		idx := p.Scroll + (localY - 3)
 		if idx >= 0 && idx < len(p.Entries) {
 			e := p.Entries[idx]
 			if p.Mode != PickerFile && e.IsDir && !e.IsParent {
-				tagW := lipgloss.Width(p.tr("picker.tag_pick", "[Pick]"))
+				tag := p.tr("picker.tag_pick", "[Pick]")
+				if idx == p.Cursor {
+					tag = p.tr("picker.tag_pick_focus", "[Space:Pick]")
+				}
+				tagW := lipgloss.Width(tag)
 				if localX >= mw-2-tagW-2 {
 					return true, e.Path, false
 				}
@@ -444,19 +450,23 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 
 	switch key {
 	case "up", "k":
+		p.ErrMsg = ""
 		if p.Cursor > 0 {
 			p.Cursor--
 		}
 	case "down", "j":
+		p.ErrMsg = ""
 		if p.Cursor+1 < len(p.Entries) {
 			p.Cursor++
 		}
 	case "pgup":
+		p.ErrMsg = ""
 		p.Cursor -= 8
 		if p.Cursor < 0 {
 			p.Cursor = 0
 		}
 	case "pgdown":
+		p.ErrMsg = ""
 		p.Cursor += 8
 		if p.Cursor >= len(p.Entries) && len(p.Entries) > 0 {
 			p.Cursor = len(p.Entries) - 1
@@ -473,9 +483,23 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 			p.Input = p.Dir
 			p.Reload()
 		}
-	case " ":
+	case ".":
 		if p.Mode != PickerFile {
 			return true, p.Dir, false
+		}
+	case " ":
+		if p.Mode != PickerFile {
+			if len(p.Entries) > 0 && p.Cursor >= 0 && p.Cursor < len(p.Entries) {
+				e := p.Entries[p.Cursor]
+				if e.IsDir && !e.IsParent {
+					return true, e.Path, false
+				}
+				if !e.IsDir && p.Mode == PickerAny {
+					return true, e.Path, false
+				}
+			}
+			p.ErrMsg = p.tr("picker.hint_space_dir", "Cannot pick this row with Space: press . for current dir, or highlight a folder")
+			return false, "", false
 		}
 	case "enter":
 		if conf, sel := p.activateCursor(); conf {
@@ -566,7 +590,7 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 	rows = append(rows, inputLine, div)
 
 	pickTag := p.tr("picker.tag_pick", "[Pick]")
-	pickTagW := lipgloss.Width(pickTag)
+	pickFocusTag := p.tr("picker.tag_pick_focus", "[Space:Pick]")
 	end := p.Scroll + listH
 	if end > len(p.Entries) {
 		end = len(p.Entries)
@@ -586,9 +610,14 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 			label = e.Name
 		}
 		showPick := p.Mode != PickerFile && e.IsDir && !e.IsParent
+		rowTag := pickTag
+		if i == p.Cursor {
+			rowTag = pickFocusTag
+		}
+		rowTagW := lipgloss.Width(rowTag)
 		maxLabelW := innerW - 4
 		if showPick {
-			maxLabelW -= pickTagW + 2
+			maxLabelW -= rowTagW + 2
 		}
 		label = Truncate(label, max(8, maxLabelW))
 		var sty lipgloss.Style
@@ -603,15 +632,15 @@ func (p *PathPicker) View(width, height int, th Theme, ascii bool) string {
 		if i == p.Cursor {
 			leftTxt := prefix + label
 			if showPick {
-				gap := max(1, innerW-lipgloss.Width(leftTxt)-pickTagW)
-				leftTxt += strings.Repeat(" ", gap) + pickTag
+				gap := max(1, innerW-lipgloss.Width(leftTxt)-rowTagW)
+				leftTxt += strings.Repeat(" ", gap) + rowTag
 			}
 			ln = lipgloss.NewStyle().Background(th.SelectionBg).Foreground(th.SelectionFg).Bold(true).Render(PadRight(leftTxt, innerW))
 		} else {
 			ln = prefix + sty.Render(label)
 			if showPick {
-				gap := max(1, innerW-lipgloss.Width(prefix+label)-pickTagW)
-				ln += strings.Repeat(" ", gap) + lipgloss.NewStyle().Foreground(th.Green).Render(pickTag)
+				gap := max(1, innerW-lipgloss.Width(prefix+label)-rowTagW)
+				ln += strings.Repeat(" ", gap) + lipgloss.NewStyle().Foreground(th.Green).Render(rowTag)
 			}
 		}
 		rows = append(rows, ln)

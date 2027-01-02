@@ -215,7 +215,9 @@ func ExportPackage(projectDir string, m *Manifest, opts ExportOptions) (ExportSu
 			if exp.Model.OriginalName == "" {
 				exp.Model.OriginalName = filepath.Base(onnxResolved)
 			}
-			if opts.Mode == ExportFullPortable {
+		}
+		if opts.Mode == ExportFullPortable {
+			if info, serr := os.Stat(onnxResolved); serr == nil && !info.IsDir() {
 				entry := "assets/" + filepath.Base(onnxResolved)
 				n, aerr := addFileToZip(zw, onnxResolved, entry, zip.Store)
 				if aerr != nil {
@@ -227,10 +229,21 @@ func ExportPackage(projectDir string, m *Manifest, opts ExportOptions) (ExportSu
 				sum.FileCount++
 				sum.TotalBytes += n
 				sum.IncludedONX = true
+			} else if absOnnx, aerr := filepath.Abs(onnxResolved); aerr == nil {
+				exp.Model.Path = filepath.ToSlash(absOnnx)
+			} else {
+				exp.Model.Path = filepath.ToSlash(onnxResolved)
+			}
+		} else {
+			if absOnnx, aerr := filepath.Abs(onnxResolved); aerr == nil {
+				exp.Model.Path = filepath.ToSlash(absOnnx)
+			} else {
+				exp.Model.Path = filepath.ToSlash(onnxResolved)
 			}
 		}
 	}
 
+	calibBundled := false
 	if opts.Mode == ExportFullPortable && opts.IncludeCalib && strings.TrimSpace(m.Quantize.CalibPath) != "" {
 		calibResolved := ResolvePath(projectDir, m.Quantize.CalibPath)
 		if info, serr := os.Stat(calibResolved); serr == nil {
@@ -246,6 +259,7 @@ func ExportPackage(projectDir string, m *Manifest, opts ExportOptions) (ExportSu
 				sum.FileCount += cnt
 				sum.TotalBytes += tot
 				sum.IncludedCal = true
+				calibBundled = true
 			} else {
 				entry := "assets/calib/" + filepath.Base(calibResolved)
 				n, aerr := addFileToZip(zw, calibResolved, entry, zip.Store)
@@ -258,10 +272,31 @@ func ExportPackage(projectDir string, m *Manifest, opts ExportOptions) (ExportSu
 				sum.FileCount++
 				sum.TotalBytes += n
 				sum.IncludedCal = true
+				calibBundled = true
 			}
 			if exp.Compile.Params != nil {
 				if s, ok := exp.Compile.Params["sample"].(string); ok && strings.TrimSpace(s) != "" {
 					exp.Compile.Params["sample"] = exp.Quantize.CalibPath
+				}
+			}
+		}
+	}
+	if !calibBundled {
+		if strings.TrimSpace(m.Quantize.CalibPath) != "" {
+			calibResolved := ResolvePath(projectDir, m.Quantize.CalibPath)
+			if absCalib, aerr := filepath.Abs(calibResolved); aerr == nil {
+				exp.Quantize.CalibPath = filepath.ToSlash(absCalib)
+			} else {
+				exp.Quantize.CalibPath = filepath.ToSlash(calibResolved)
+			}
+		}
+		if exp.Compile.Params != nil {
+			if s, ok := exp.Compile.Params["sample"].(string); ok && strings.TrimSpace(s) != "" {
+				sampleResolved := ResolvePath(projectDir, s)
+				if absSample, aerr := filepath.Abs(sampleResolved); aerr == nil {
+					exp.Compile.Params["sample"] = filepath.ToSlash(absSample)
+				} else {
+					exp.Compile.Params["sample"] = filepath.ToSlash(sampleResolved)
 				}
 			}
 		}
@@ -385,7 +420,12 @@ func copyFileAtomic(srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	inClosed := false
+	defer func() {
+		if !inClosed {
+			_ = in.Close()
+		}
+	}()
 	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".tmp.*")
 	if err != nil {
 		return err
@@ -398,6 +438,11 @@ func copyFileAtomic(srcPath, dstPath string) error {
 		}
 	}()
 	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	inClosed = true
+	if err := in.Close(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

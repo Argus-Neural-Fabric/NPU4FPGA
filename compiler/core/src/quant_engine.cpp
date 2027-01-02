@@ -191,13 +191,26 @@ private:
     }
 
     ConvThreadPool() {
+        auto auto_thread_cap = []() -> int {
+            unsigned hw = std::thread::hardware_concurrency();
+            return (hw > 2u) ? static_cast<int>(std::min<unsigned>(16u, hw - 2u)) : 1;
+        };
         int n = 1;
         const char* env_t = std::getenv("ANF_THREADS");
         if (env_t && env_t[0] != '\0') {
-            n = parse_env_clamped_int("ANF_THREADS", 1, 1, 32);
+            char* end = nullptr;
+            long parsed = std::strtol(env_t, &end, 10);
+            if (end != env_t && *end == '\0') {
+                if (parsed == 0) {
+                    n = auto_thread_cap();
+                } else {
+                    n = static_cast<int>(std::max<long>(1L, std::min<long>(32L, parsed)));
+                }
+            } else {
+                n = 1;
+            }
         } else {
-            unsigned hw = std::thread::hardware_concurrency();
-            if (hw > 1) n = static_cast<int>(std::min<unsigned>(16u, hw));
+            n = auto_thread_cap();
         }
         num_threads_ = n;
         try {
