@@ -31,14 +31,26 @@ const (
 	overwriteHard
 )
 
+type projectModalKind int
+
+const (
+	projModalNew projectModalKind = iota
+	projModalSaveAs
+	projModalSaveAsOpen
+)
+
 type projectModalState struct {
-	// New Project modal
+	// New / Save As Project modal
+	modalKind       projectModalKind
 	newCursor       int // 0=name, 1=parentDir, 2=createSubdir toggle, 3=create/save, 4=cancel
 	newName         string
 	newParentDir    string
 	newCreateSubdir bool
 	newEdit         bool
 	newBuf          string
+	pendingSrcDir   string
+	pendingMan      *project.Manifest
+	pendingEval     project.CompatEval
 
 	// Export Project modal
 	expCursor       int
@@ -158,8 +170,76 @@ func (m *Model) OpenNewProjectModal() {
 			defaultName = stem + "_proj"
 		}
 	}
+	m.projState.modalKind = projModalNew
+	m.projState.pendingSrcDir = ""
+	m.projState.pendingMan = nil
+	m.projState.pendingEval = project.CompatEval{}
 	m.projState.newName = defaultName
 	m.projState.newParentDir = base
+	m.projState.newCreateSubdir = true
+	m.projState.newCursor = 0
+	m.projState.newEdit = false
+	m.projState.newBuf = ""
+	m.WB.OpenCustomModal("project_new")
+}
+
+// OpenSaveProjectAsModal opens the Save Project As dialog targeting a new directory.
+func (m *Model) OpenSaveProjectAsModal() {
+	base := m.activeWorkDir()
+	if m.Session.ProjectDir != "" {
+		base = filepath.Dir(m.Session.ProjectDir)
+	}
+	if base == "" {
+		base = "."
+	}
+	defaultName := "anf_project"
+	if m.Session.ProjectName != "" {
+		defaultName = m.Session.ProjectName + "_copy"
+	} else if m.Session.ONNXPath != "" {
+		stem := strings.TrimSuffix(filepath.Base(m.Session.ONNXPath), filepath.Ext(m.Session.ONNXPath))
+		if stem != "" {
+			defaultName = stem + "_proj"
+		}
+	}
+	m.projState.modalKind = projModalSaveAs
+	m.projState.pendingSrcDir = ""
+	m.projState.pendingMan = nil
+	m.projState.pendingEval = project.CompatEval{}
+	m.projState.newName = defaultName
+	m.projState.newParentDir = base
+	m.projState.newCreateSubdir = true
+	m.projState.newCursor = 0
+	m.projState.newEdit = false
+	m.projState.newBuf = ""
+	m.WB.OpenCustomModal("project_new")
+}
+
+// OpenSaveAsFromWarning opens the Save As New Project & Open dialog from a compatibility warning modal.
+func (m *Model) OpenSaveAsFromWarning(srcDir string, man *project.Manifest, eval project.CompatEval) {
+	baseName := ""
+	if man != nil {
+		baseName = strings.TrimSpace(man.Name)
+	}
+	if baseName == "" {
+		baseName = filepath.Base(srcDir)
+	}
+	if baseName == "" || baseName == "." {
+		baseName = "anf_project"
+	}
+	suffix := "_copy"
+	if eval.HasVersionOrSchemaIssue {
+		suffix = "_migrated"
+	}
+	parent := filepath.Dir(srcDir)
+	if parent == "" {
+		parent = m.activeWorkDir()
+	}
+	m.projState.modalKind = projModalSaveAsOpen
+	m.projState.pendingSrcDir = srcDir
+	m.projState.pendingMan = man
+	m.projState.pendingEval = eval
+	m.projState.newName = baseName + suffix
+	m.projState.newParentDir = parent
 	m.projState.newCreateSubdir = true
 	m.projState.newCursor = 0
 	m.projState.newEdit = false
@@ -292,6 +372,43 @@ func (m *Model) CreateOrSaveProject(dir, name string, forceOverwrite bool) tea.C
 	return m.createOrSaveProjectMode(dir, name, mode)
 }
 
+func (m *Model) copyQuantSnapshotsIfMissing(srcOutDir, dstOutDir string) {
+	if strings.TrimSpace(srcOutDir) == "" || strings.TrimSpace(dstOutDir) == "" {
+		return
+	}
+	if filepath.Clean(srcOutDir) == filepath.Clean(dstOutDir) {
+		return
+	}
+	for _, fn := range []string{"quant_profile.json", "quant_report.json", "quant_report.html"} {
+		src := filepath.Join(srcOutDir, fn)
+		dst := filepath.Join(dstOutDir, fn)
+		if info, err := os.Stat(src); err != nil || info.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		_ = os.MkdirAll(dstOutDir, 0o755)
+		_ = copyFileStreamAtomic(src, dst)
+	}
+}
+
+func (m *Model) rebindCopiedQuantArtifacts(dstDir string) {
+	qout := filepath.Join(dstDir, "quant_out")
+	prof := filepath.Join(qout, "quant_profile.json")
+	if info, err := os.Stat(prof); err == nil && !info.IsDir() {
+		m.quantize.profPath = prof
+		m.Session.LatestQuantProfile = prof
+		if cur, ok := m.Session.Params["quant_profile"].(string); !ok || cur != "" {
+			m.Session.Params["quant_profile"] = prof
+		}
+	}
+	html := filepath.Join(qout, "quant_report.html")
+	if info, err := os.Stat(html); err == nil && !info.IsDir() {
+		m.quantize.htmlPath = html
+	}
+}
+
 func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) tea.Cmd {
 	dir = coreclient.SanitizeInputPath(dir)
 	if dir == "" {
@@ -309,6 +426,7 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 			return nil
 		}
 	}
+	prevQuantOut := m.quantize.outDir
 	if mode == overwriteHard {
 		m.WB.CancelActiveTask()
 		if err := project.CleanManagedEntries(dir); err != nil {
@@ -320,6 +438,10 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 		m.Session.ProjectManifest = nil
 		m.Session.LatestQuantProfile = ""
 		m.Session.Params["quant_profile"] = ""
+	} else if m.quantize.report != nil && prevQuantOut != "" &&
+		filepath.Clean(prevQuantOut) != filepath.Clean(filepath.Join(dir, "quant_out")) {
+		m.copyQuantSnapshotsIfMissing(prevQuantOut, filepath.Join(dir, "quant_out"))
+		m.rebindCopiedQuantArtifacts(dir)
 	}
 	// Bind quant/bundle output dirs strictly inside the project directory before writing manifest.
 	m.SetProjectOutDirs(dir)
@@ -333,11 +455,168 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 	m.Session.ProjectName = man.Name
 	m.Session.ProjectManifest = man
 	m.Session.ProjectDirty = false
+	m.Session.ProjectInMemoryOnly = false
 	m.Session.ProjectCompat = &project.CompatEval{Overall: project.SeverityOK}
 	m.WB.SetError("")
 	m.WB.SetStatus("status.project_saved")
 	m.WB.Log(m.Session.Loc.TFallback("log.project_saved", "Project saved: {path}", map[string]any{"path": filepath.Join(dir, project.ManifestFileName)}))
 	return nil
+}
+
+// SaveProjectAs saves the current session/project into dstDir copying lightweight artifacts
+// (quant_out and .history) while leaving the original project directory untouched.
+func (m *Model) SaveProjectAs(dstDir, name string, forceOverwrite bool) tea.Cmd {
+	mode := overwritePrompt
+	if forceOverwrite {
+		mode = overwriteSoft
+	}
+	return m.saveProjectAsMode(dstDir, name, mode)
+}
+
+func (m *Model) saveProjectAsMode(dstDir, name string, mode overwriteMode) tea.Cmd {
+	dstDir = coreclient.SanitizeInputPath(dstDir)
+	if dstDir == "" {
+		m.WB.SetError(m.Session.Loc.T("project.err_empty_dir"))
+		return nil
+	}
+	if mode == overwritePrompt {
+		if existing, ok := project.InspectExistingProject(dstDir); ok {
+			m.promptOverwriteDir(
+				dstDir,
+				existing,
+				func() tea.Cmd { return m.saveProjectAsMode(dstDir, name, overwriteSoft) },
+				func() tea.Cmd { return m.saveProjectAsMode(dstDir, name, overwriteHard) },
+			)
+			return nil
+		}
+	}
+	srcDir := m.Session.ProjectDir
+	prevQuantOut := m.quantize.outDir
+	if mode == overwriteHard {
+		m.WB.CancelActiveTask()
+		if err := project.CleanManagedEntries(dstDir); err != nil {
+			m.WB.SetError(err.Error())
+			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+			return nil
+		}
+		m.quantize.Reset()
+		m.Session.ProjectManifest = nil
+		m.Session.LatestQuantProfile = ""
+		m.Session.Params["quant_profile"] = ""
+	} else {
+		if srcDir != "" && filepath.Clean(srcDir) != filepath.Clean(dstDir) {
+			if err := project.CopyLightProjectArtifacts(srcDir, dstDir); err != nil {
+				m.WB.SetError(err.Error())
+				m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+				return nil
+			}
+		} else if srcDir == "" && m.quantize.report != nil && prevQuantOut != "" {
+			m.copyQuantSnapshotsIfMissing(prevQuantOut, filepath.Join(dstDir, "quant_out"))
+		}
+	}
+	m.SetProjectOutDirs(dstDir)
+	if mode != overwriteHard {
+		m.rebindCopiedQuantArtifacts(dstDir)
+	}
+	man := m.buildManifest(dstDir, name)
+	man.CreatedAt = ""
+	man.ProjectSchemaVersion = project.ProjectSchemaVersion
+	man.Tool = project.ToolName
+	man.CreatedBy = m.currentCompilerMeta()
+	man.UnknownFields = nil
+	if err := project.SaveManifest(dstDir, man, mode == overwriteSoft); err != nil {
+		m.WB.SetError(err.Error())
+		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+		return nil
+	}
+	m.Session.ProjectDir = dstDir
+	m.Session.ProjectName = man.Name
+	m.Session.ProjectManifest = man
+	m.Session.ProjectDirty = false
+	m.Session.ProjectInMemoryOnly = false
+	m.Session.ProjectCompat = &project.CompatEval{Overall: project.SeverityOK}
+	m.WB.SetError("")
+	m.WB.SetStatus("status.project_saved")
+	m.WB.Log(m.Session.Loc.TFallback("log.project_saved_as", "Project saved as: {path}", map[string]any{"path": filepath.Join(dstDir, project.ManifestFileName)}))
+	return nil
+}
+
+// SaveAsNewProjectAndOpen migrates a warned/older project into a new dstDir (copying lightweight
+// artifacts quant_out and .history), writes a clean current-version manifest, and opens it
+// without modifying srcDir on disk.
+func (m *Model) SaveAsNewProjectAndOpen(srcDir, dstDir, name string, man *project.Manifest, eval project.CompatEval, forceOverwrite bool) tea.Cmd {
+	mode := overwritePrompt
+	if forceOverwrite {
+		mode = overwriteSoft
+	}
+	return m.saveAsNewProjectAndOpenMode(srcDir, dstDir, name, man, eval, mode)
+}
+
+func (m *Model) saveAsNewProjectAndOpenMode(srcDir, dstDir, name string, man *project.Manifest, eval project.CompatEval, mode overwriteMode) tea.Cmd {
+	dstDir = coreclient.SanitizeInputPath(dstDir)
+	if dstDir == "" {
+		m.WB.SetError(m.Session.Loc.T("project.err_empty_dir"))
+		return nil
+	}
+	if mode == overwritePrompt {
+		if existing, ok := project.InspectExistingProject(dstDir); ok {
+			m.promptOverwriteDir(
+				dstDir,
+				existing,
+				func() tea.Cmd { return m.saveAsNewProjectAndOpenMode(srcDir, dstDir, name, man, eval, overwriteSoft) },
+				func() tea.Cmd { return m.saveAsNewProjectAndOpenMode(srcDir, dstDir, name, man, eval, overwriteHard) },
+			)
+			return nil
+		}
+	}
+	bgInspect := m.applyLoadedProject(srcDir, man, eval, false)
+	if mode == overwriteHard {
+		m.WB.CancelActiveTask()
+		if err := project.CleanManagedEntries(dstDir); err != nil {
+			m.WB.SetError(err.Error())
+			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+			return bgInspect
+		}
+		m.quantize.Reset()
+		m.Session.ProjectManifest = nil
+		m.Session.LatestQuantProfile = ""
+		m.Session.Params["quant_profile"] = ""
+	} else if srcDir != "" && filepath.Clean(srcDir) != filepath.Clean(dstDir) {
+		if err := project.CopyLightProjectArtifacts(srcDir, dstDir); err != nil {
+			m.WB.SetError(err.Error())
+			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+			return bgInspect
+		}
+	}
+	m.SetProjectOutDirs(dstDir)
+	if mode != overwriteHard {
+		m.rebindCopiedQuantArtifacts(dstDir)
+	}
+	newMan := m.buildManifest(dstDir, name)
+	newMan.CreatedAt = ""
+	newMan.ProjectSchemaVersion = project.ProjectSchemaVersion
+	newMan.Tool = project.ToolName
+	newMan.CreatedBy = m.currentCompilerMeta()
+	newMan.UnknownFields = nil
+	if err := project.SaveManifest(dstDir, newMan, mode == overwriteSoft); err != nil {
+		m.WB.SetError(err.Error())
+		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
+		return bgInspect
+	}
+	m.Session.ProjectDir = dstDir
+	m.Session.ProjectName = newMan.Name
+	m.Session.ProjectManifest = newMan
+	m.Session.ProjectDirty = false
+	m.Session.ProjectInMemoryOnly = false
+	newEval := project.EvaluateCompat(dstDir, newMan, nil, m.currentCompilerMeta())
+	m.Session.ProjectCompat = &newEval
+	m.WB.SetError("")
+	m.WB.SetStatus("status.project_saved")
+	m.WB.Log(m.Session.Loc.TFallback("log.project_saved_as", "Project saved as: {path}", map[string]any{"path": filepath.Join(dstDir, project.ManifestFileName)}))
+	for _, f := range newEval.Findings {
+		m.WB.Log(fmt.Sprintf("[PROJECT %s] %s", f.Code, f.Message))
+	}
+	return bgInspect
 }
 
 func copyFileStreamAtomic(srcPath, dstPath string) error {
@@ -399,7 +678,7 @@ func (m *Model) resetSessionForProjectSwitch() {
 }
 
 func (m *Model) autoSaveActiveProjectCmd() tea.Cmd {
-	if m.Session.ProjectDir == "" {
+	if m.Session.ProjectDir == "" || m.Session.ProjectInMemoryOnly {
 		return nil
 	}
 	dir := m.Session.ProjectDir
@@ -415,7 +694,7 @@ func (m *Model) autoSaveActiveProjectCmd() tea.Cmd {
 }
 
 func (m *Model) autoSaveActiveProject() {
-	if m.Session.ProjectDir == "" {
+	if m.Session.ProjectDir == "" || m.Session.ProjectInMemoryOnly {
 		return
 	}
 	man := m.buildManifest(m.Session.ProjectDir, m.Session.ProjectName)
@@ -430,10 +709,14 @@ func (m *Model) autoSaveActiveProject() {
 	}))
 }
 
-// SaveActiveProject saves the active project (or opens the New Project dialog if none is active).
+// SaveActiveProject saves the active project (or opens Save As / New Project if in-memory or none active).
 func (m *Model) SaveActiveProject() tea.Cmd {
 	if m.Session.ProjectDir == "" {
 		m.OpenNewProjectModal()
+		return nil
+	}
+	if m.Session.ProjectInMemoryOnly {
+		m.OpenSaveProjectAsModal()
 		return nil
 	}
 	return m.createOrSaveProjectMode(m.Session.ProjectDir, m.Session.ProjectName, overwriteSoft)
@@ -538,14 +821,16 @@ func (m *Model) openProjectDir(dirOrFile string) tea.Cmd {
 	}
 	eval := project.EvaluateCompat(projDir, man, unknownKeys, m.currentCompilerMeta())
 	if eval.Overall == project.SeverityOK {
-		return m.applyLoadedProject(projDir, man, eval)
+		return m.applyLoadedProject(projDir, man, eval, false)
 	}
 
 	loc := m.Session.Loc
 	severe := eval.Overall == project.SeveritySevere
-	titleKey := "project.warn_title"
+	titleKey := "project.asset_warn_title"
 	if severe {
 		titleKey = "project.severe_title"
+	} else if eval.HasVersionOrSchemaIssue {
+		titleKey = "project.warn_title"
 	}
 	var lines []string
 	lines = append(lines, fmt.Sprintf("%s : %s (%s)", loc.T("project.field_name"), valueOrDash(man.Name), projDir))
@@ -567,15 +852,19 @@ func (m *Model) openProjectDir(dirOrFile string) tea.Cmd {
 			"Recommendation: rebuild this project with the current compiler version. Unknown/version mismatches carry risk."))
 	}
 	lines = append(lines, loc.TFallback("project.mem_only_note",
-		"Continuing loads the project strictly in memory (anf_compiler.proj.json on disk is NOT modified)."))
+		"'Save As New Project' migrates to a new folder; 'In-Memory' never modifies disk anf_compiler.proj.json (Ctrl+S opens Save As)."))
 
 	m.openRiskModalButtons(
 		loc.T(titleKey),
 		lines,
 		severe,
 		[]riskModalButton{
+			{Label: loc.TFallback("project.btn_save_as_open", "Save As New Project & Open (Recommended)"), Run: func() tea.Cmd {
+				m.OpenSaveAsFromWarning(projDir, man, eval)
+				return nil
+			}},
 			{Label: loc.TFallback("project.btn_open_anyway", "Open Anyway (In-Memory)"), Danger: severe, Run: func() tea.Cmd {
-				return m.applyLoadedProject(projDir, man, eval)
+				return m.applyLoadedProject(projDir, man, eval, true)
 			}},
 			{Label: loc.TFallback("project.btn_cancel", "Cancel")},
 		},
@@ -583,12 +872,13 @@ func (m *Model) openProjectDir(dirOrFile string) tea.Cmd {
 	return nil
 }
 
-func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval project.CompatEval) tea.Cmd {
+func (m *Model) applyLoadedProject(projDir string, man *project.Manifest, eval project.CompatEval, inMemoryOnly bool) tea.Cmd {
 	m.resetSessionForProjectSwitch()
 	m.Session.ProjectDir = projDir
 	m.Session.ProjectName = man.Name
 	m.Session.ProjectManifest = man
 	m.Session.ProjectDirty = false
+	m.Session.ProjectInMemoryOnly = inMemoryOnly
 	ev := eval
 	m.Session.ProjectCompat = &ev
 
@@ -769,7 +1059,14 @@ func (m *Model) registerProjectModals() {
 				m.projState.newCursor = 3
 				target := m.projState.effectiveNewProjectDir()
 				m.WB.CloseModal()
-				return m.CreateOrSaveProject(target, m.projState.newName, false)
+				switch m.projState.modalKind {
+				case projModalSaveAs:
+					return m.SaveProjectAs(target, m.projState.newName, false)
+				case projModalSaveAsOpen:
+					return m.SaveAsNewProjectAndOpen(m.projState.pendingSrcDir, target, m.projState.newName, m.projState.pendingMan, m.projState.pendingEval, false)
+				default:
+					return m.CreateOrSaveProject(target, m.projState.newName, false)
+				}
 			case 6:
 				m.projState.newCursor = 4
 				m.WB.CloseModal()
@@ -834,7 +1131,14 @@ func (m *Model) registerProjectModals() {
 				case 3:
 					target := m.projState.effectiveNewProjectDir()
 					m.WB.CloseModal()
-					return true, m.CreateOrSaveProject(target, m.projState.newName, false)
+					switch m.projState.modalKind {
+					case projModalSaveAs:
+						return true, m.SaveProjectAs(target, m.projState.newName, false)
+					case projModalSaveAsOpen:
+						return true, m.SaveAsNewProjectAndOpen(m.projState.pendingSrcDir, target, m.projState.newName, m.projState.pendingMan, m.projState.pendingEval, false)
+					default:
+						return true, m.CreateOrSaveProject(target, m.projState.newName, false)
+					}
 				case 4:
 					m.WB.CloseModal()
 				}
@@ -881,17 +1185,27 @@ func (m *Model) registerProjectModals() {
 			previewPrefix := "  " + workbench.PadRight(loc.T("project.field_actual_dir"), 20) + " : "
 			previewLine := fg(th.Muted, false).Render(previewPrefix + workbench.TailFit(m.projState.effectiveNewProjectDir(), maxInt(10, innerW-lipgloss.Width(previewPrefix))))
 
+			titleKey := "project.new_title"
+			submitKey := "project.btn_create_save"
+			switch m.projState.modalKind {
+			case projModalSaveAs:
+				titleKey = "project.save_as_title"
+				submitKey = "project.btn_save_as"
+			case projModalSaveAsOpen:
+				titleKey = "project.save_as_open_title"
+				submitKey = "project.btn_save_as_open_submit"
+			}
 			lines := []string{
 				row(0, loc.T("project.field_name"), m.projState.newName),
 				row(1, loc.T("project.field_parent_dir"), m.projState.newParentDir),
 				row(2, loc.T("project.field_create_subdir"), subdirStr),
 				previewLine,
-				row(3, loc.T("project.btn_create_save"), "⏎"),
+				row(3, loc.T(submitKey), "⏎"),
 				row(4, loc.T("project.btn_cancel"), "Esc"),
 				"",
 				fg(th.Muted, false).Render(loc.T("project.modal_hint")),
 			}
-			box := workbench.TitledBox(loc.T("project.new_title"), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
+			box := workbench.TitledBox(loc.T(titleKey), "Esc", strings.Join(lines, "\n"), mw, mh, true, th, ascii)
 			return workbench.CenterOverlay(box, w, h)
 		},
 	})

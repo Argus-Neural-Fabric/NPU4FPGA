@@ -25,10 +25,11 @@ type Finding struct {
 
 // CompatEval summarizes all compatibility findings for opening a project.
 type CompatEval struct {
-	Overall            CompatSeverity
-	Findings           []Finding
-	RecommendRebuild   bool
-	EnableDiffBaseline bool
+	Overall                 CompatSeverity
+	Findings                []Finding
+	RecommendRebuild        bool
+	EnableDiffBaseline      bool
+	HasVersionOrSchemaIssue bool
 }
 
 func (e *CompatEval) add(sev CompatSeverity, code, msg string) {
@@ -62,8 +63,14 @@ func parseSemVer(v string) (major, minor, patch int, ok bool) {
 }
 
 func compareVersionPair(label, saved, current string, eval *CompatEval) {
-	saved = strings.TrimSpace(saved)
-	current = strings.TrimSpace(current)
+	normVer := func(v string) string {
+		v = strings.TrimSpace(v)
+		v = strings.TrimPrefix(v, "v")
+		v = strings.TrimPrefix(v, "V")
+		return v
+	}
+	saved = normVer(saved)
+	current = normVer(current)
 	if saved == "" || current == "" || saved == current {
 		return
 	}
@@ -74,6 +81,7 @@ func compareVersionPair(label, saved, current string, eval *CompatEval) {
 			fmt.Sprintf("%s version differs (project=%s, current=%s); behavior may vary.", label, saved, current))
 		eval.RecommendRebuild = true
 		eval.EnableDiffBaseline = true
+		eval.HasVersionOrSchemaIssue = true
 		return
 	}
 	if smaj != cmaj {
@@ -81,6 +89,7 @@ func compareVersionPair(label, saved, current string, eval *CompatEval) {
 			fmt.Sprintf("%s major version mismatch (project=%s, current=%s); breaking changes likely.", label, saved, current))
 		eval.RecommendRebuild = true
 		eval.EnableDiffBaseline = true
+		eval.HasVersionOrSchemaIssue = true
 		return
 	}
 	if smin != cmin || spat != cpat {
@@ -88,6 +97,7 @@ func compareVersionPair(label, saved, current string, eval *CompatEval) {
 			fmt.Sprintf("%s version differs (project=%s, current=%s); quantization/fusion output may differ.", label, saved, current))
 		eval.RecommendRebuild = true
 		eval.EnableDiffBaseline = true
+		eval.HasVersionOrSchemaIssue = true
 		return
 	}
 	// Exact string differs while numeric M.m.p matches -> prerelease/build metadata differs.
@@ -95,6 +105,7 @@ func compareVersionPair(label, saved, current string, eval *CompatEval) {
 		fmt.Sprintf("%s prerelease/build suffix differs (project=%s, current=%s); behavior may vary.", label, saved, current))
 	eval.RecommendRebuild = true
 	eval.EnableDiffBaseline = true
+	eval.HasVersionOrSchemaIssue = true
 }
 
 // EvaluateCompat evaluates schema, unknown fields, compiler/ISA versions, and asset integrity.
@@ -104,6 +115,7 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 	if m == nil {
 		eval.add(SeveritySevere, "MISSING_MANIFEST", "Project manifest is missing.")
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 		return eval
 	}
 
@@ -111,10 +123,12 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 		eval.add(SeveritySevere, "TOOL_MISSING",
 			fmt.Sprintf("Project manifest is missing required 'tool' field (expected %q).", ToolName))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	} else if m.Tool != ToolName {
 		eval.add(SeveritySevere, "TOOL_MISMATCH",
 			fmt.Sprintf("Project belongs to tool %q, not %q.", m.Tool, ToolName))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 
 	if m.ProjectSchemaVersion > ProjectSchemaVersion {
@@ -122,12 +136,14 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 			fmt.Sprintf("Project schema v%d is newer than supported v%d; unknown behavior/data loss risk.",
 				m.ProjectSchemaVersion, ProjectSchemaVersion))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	} else if m.ProjectSchemaVersion < ProjectSchemaVersion {
 		eval.add(SeveritySevere, "PROJECT_SCHEMA_OLDER",
 			fmt.Sprintf("Project schema v%d is older than current v%d; in-memory migration required.",
 				m.ProjectSchemaVersion, ProjectSchemaVersion))
 		eval.RecommendRebuild = true
 		eval.EnableDiffBaseline = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 
 	if len(unknownKeys) > 0 {
@@ -135,6 +151,7 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 			fmt.Sprintf("Unknown project configuration key(s): %s (compatibility cannot be guaranteed).",
 				strings.Join(unknownKeys, ", ")))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 
 	compareVersionPair("frontend", m.CreatedBy.FrontendVersion, cur.FrontendVersion, &eval)
@@ -145,24 +162,28 @@ func EvaluateCompat(projectDir string, m *Manifest, unknownKeys []string, cur Co
 			fmt.Sprintf("Core protocol schema mismatch (project=v%d, current=v%d).",
 				m.CreatedBy.CoreSchema, cur.CoreSchema))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 	if m.CreatedBy.BundleSchema != 0 && cur.BundleSchema != 0 && m.CreatedBy.BundleSchema != cur.BundleSchema {
 		eval.add(SeveritySevere, "BUNDLE_SCHEMA_MISMATCH",
 			fmt.Sprintf("Bundle schema mismatch (project=v%d, current=v%d).",
 				m.CreatedBy.BundleSchema, cur.BundleSchema))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 	if m.CreatedBy.ISA != "" && cur.ISA != "" && m.CreatedBy.ISA != cur.ISA {
 		eval.add(SeveritySevere, "ISA_MISMATCH",
 			fmt.Sprintf("Target ISA mismatch (project=%s, current=%s).",
 				m.CreatedBy.ISA, cur.ISA))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 	if m.CreatedBy.HWAbi != "" && cur.HWAbi != "" && m.CreatedBy.HWAbi != cur.HWAbi {
 		eval.add(SeverityWarn, "HW_ABI_DIFF",
 			fmt.Sprintf("HW ABI range differs (project=%s, current=%s).",
 				m.CreatedBy.HWAbi, cur.HWAbi))
 		eval.RecommendRebuild = true
+		eval.HasVersionOrSchemaIssue = true
 	}
 	if m.Quantize.Snapshot.GeneratedByCoreVersion != "" && cur.CoreVersion != "" &&
 		m.Quantize.Snapshot.GeneratedByCoreVersion != cur.CoreVersion {

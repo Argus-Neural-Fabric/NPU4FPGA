@@ -115,6 +115,8 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 			})
 		case "save_project":
 			return m.SaveActiveProject()
+		case "save_project_as":
+			m.OpenSaveProjectAsModal()
 		case "export_project":
 			m.OpenExportProjectModal()
 		}
@@ -135,10 +137,14 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 				base = ""
 			}
 			if s.ProjectName != "" {
+				ramSuffix := ""
+				if s.ProjectInMemoryOnly {
+					ramSuffix = " (RAM)"
+				}
 				if s.ProjectDirty {
-					label := "[" + s.ProjectName + "* Ctrl+S]"
+					label := "[" + s.ProjectName + "*" + ramSuffix + " Ctrl+S]"
 					if lipgloss.Width(label)+2 > maxW {
-						label = "[" + s.ProjectName + "*]"
+						label = "[" + s.ProjectName + "*" + ramSuffix + "]"
 					}
 					pill := lipgloss.NewStyle().Background(th.Amber).Foreground(lipgloss.Color("#0f172a")).Bold(true).Render(" " + label + " ")
 					if base != "" && lipgloss.Width(label)+4+len(base) <= maxW+8 {
@@ -146,7 +152,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					}
 					return pill
 				}
-				txt := "[" + s.ProjectName + "]"
+				txt := "[" + s.ProjectName + ramSuffix + "]"
 				if base != "" {
 					txt += " " + base
 				}
@@ -167,6 +173,9 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 				if s.ProjectDirty {
 					tag += "*"
 				}
+				if s.ProjectInMemoryOnly {
+					tag += " (RAM)"
+				}
 				tag += "]"
 				if base != "" {
 					return tag + " " + base
@@ -180,6 +189,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 				{Key: 'n', Label: loc.T("menu.item.new_project"), Run: func() tea.Cmd { return openGlobal("new_project") }},
 				{Key: 'p', Label: loc.T("menu.item.open_project"), Run: func() tea.Cmd { return openGlobal("open_project") }},
 				{Key: 's', Label: loc.T("menu.item.save_project"), Detail: "Ctrl+S", Run: func() tea.Cmd { return openGlobal("save_project") }},
+				{Key: 'a', Label: loc.T("menu.item.save_project_as"), Run: func() tea.Cmd { return openGlobal("save_project_as") }},
 				{Key: 'x', Label: loc.T("menu.item.export_project"), Run: func() tea.Cmd { return openGlobal("export_project") }},
 				{Key: 'o', Label: loc.T("menu.item.open_onnx"), Run: func() tea.Cmd { return openGlobal("onnx") }},
 				{Key: 'b', Label: loc.T("menu.item.open_bundle"), Run: func() tea.Cmd { return openGlobal("bundle") }},
@@ -241,7 +251,8 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 					return nil
 				}},
 				{Key: 'n', Label: loc.T("menu.item.cpu_threads"), Detail: func() string {
-					thTxt := loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+					hw := runtime.NumCPU()
+					thTxt := loc.T("cpu.auto", map[string]any{"cap": AutoThreadsCap(hw), "total": hw})
 					if s.Threads > 0 {
 						thTxt = loc.T("cpu.cores", map[string]any{"n": s.Threads})
 					}
@@ -325,7 +336,7 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 	}
 
 	m.WB.Bus().Subscribe("project.dirty", func(_ any) {
-		if m.Session.ProjectDir != "" && m.Session.AutoSaveProject {
+		if m.Session.ProjectDir != "" && m.Session.AutoSaveProject && !m.Session.ProjectInMemoryOnly {
 			// Flag pending async save; dispatched off the main render path in Update().
 			m.Session.ProjectDirty = true
 		}
@@ -392,7 +403,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	_, cmd := m.WB.Update(msg)
-	if m.Session.ProjectDir != "" && m.Session.AutoSaveProject && m.Session.ProjectDirty {
+	if m.Session.ProjectDir != "" && m.Session.AutoSaveProject && !m.Session.ProjectInMemoryOnly && m.Session.ProjectDirty {
 		if saveCmd := m.autoSaveActiveProjectCmd(); saveCmd != nil {
 			return m, tea.Batch(cmd, saveCmd)
 		}

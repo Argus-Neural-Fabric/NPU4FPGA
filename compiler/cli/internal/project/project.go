@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,6 +66,60 @@ func CleanManagedEntries(projectDir string) error {
 		}
 		if err := os.RemoveAll(target); err != nil {
 			return fmt.Errorf("remove managed entry %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+// CopyLightProjectArtifacts copies lightweight project artifacts (quant_out and .history)
+// from srcDir to dstDir while explicitly skipping heavy cache (.anf_quant_cache), bundle_out,
+// and manifest files. Symlinks are skipped and files are written atomically.
+func CopyLightProjectArtifacts(srcDir, dstDir string) error {
+	if strings.TrimSpace(srcDir) == "" || strings.TrimSpace(dstDir) == "" {
+		return nil
+	}
+	absSrc, err := filepath.Abs(srcDir)
+	if err != nil {
+		return err
+	}
+	absDst, err := filepath.Abs(dstDir)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(absSrc) == filepath.Clean(absDst) {
+		return nil
+	}
+	for _, sub := range []string{"quant_out", HistoryDirName} {
+		srcSub := filepath.Join(absSrc, sub)
+		info, serr := os.Lstat(srcSub)
+		if serr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		// Guard against copying a directory into itself.
+		dstPrefix := filepath.Clean(absDst)
+		srcPrefix := filepath.Clean(srcSub) + string(os.PathSeparator)
+		if dstPrefix == filepath.Clean(srcSub) || strings.HasPrefix(dstPrefix, srcPrefix) {
+			return fmt.Errorf("cannot copy %s into a subdirectory of itself (%s)", srcSub, absDst)
+		}
+		dstSub := filepath.Join(absDst, sub)
+		if err := filepath.WalkDir(srcSub, func(path string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			rel, rerr := filepath.Rel(srcSub, path)
+			if rerr != nil {
+				return rerr
+			}
+			target := filepath.Join(dstSub, rel)
+			if d.IsDir() {
+				return os.MkdirAll(target, 0o755)
+			}
+			return copyFileAtomic(path, target)
+		}); err != nil {
+			return fmt.Errorf("copy %s: %w", sub, err)
 		}
 	}
 	return nil

@@ -96,6 +96,7 @@ type CompilerSession struct {
 	// Active Project state
 	AutoSaveProject     bool
 	ProjectDirty        bool
+	ProjectInMemoryOnly bool
 	ProjectDir          string
 	ProjectName         string
 	ProjectManifest     *project.Manifest
@@ -576,6 +577,19 @@ func threadsModalSize(w, h int) (mw, mh int) {
 	return mw, mh
 }
 
+// AutoThreadsCap mirrors the native core automatic thread ceiling:
+// reserve 2 logical cores of system headroom and cap at 16.
+func AutoThreadsCap(hw int) int {
+	if hw <= 2 {
+		return 1
+	}
+	n := hw - 2
+	if n > 16 {
+		n = 16
+	}
+	return n
+}
+
 // ThreadsModal returns a floating selector modal for CPU worker threads, OOC mode, and OOC memory cap.
 func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.CustomModal {
 	presets := []int{0, 1, 2, 4, 8, 16}
@@ -601,7 +615,8 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 		s.Threads = n
 		syncClient()
 		if n <= 0 {
-			host.Log("CPU threads set to auto (" + strconv.Itoa(runtime.NumCPU()) + " logical cores)")
+			hw := runtime.NumCPU()
+			host.Log("CPU threads set to auto (up to " + strconv.Itoa(AutoThreadsCap(hw)) + " of " + strconv.Itoa(hw) + " logical cores)")
 		} else {
 			host.Log("CPU threads set to " + strconv.Itoa(n))
 		}
@@ -840,7 +855,8 @@ func (s *CompilerSession) ThreadsModal(host workbench.WorkbenchHost) workbench.C
 				isAct := (s.Threads == p) || (p == 0 && s.Threads <= 0)
 				label := s.Loc.T("cpu.cores", map[string]any{"n": p})
 				if p == 0 {
-					label = s.Loc.T("cpu.auto", map[string]any{"n": runtime.NumCPU()})
+					hw := runtime.NumCPU()
+					label = s.Loc.T("cpu.auto", map[string]any{"cap": AutoThreadsCap(hw), "total": hw})
 				}
 				lines = append(lines, styleRow(i, selMark(isAct)+" "+label, isAct))
 			}

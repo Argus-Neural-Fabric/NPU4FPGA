@@ -3,9 +3,11 @@ package tui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -1416,5 +1418,159 @@ func TestAuditConcurrencyZoomedPaneProjectResetAndDirty(t *testing.T) {
 	})
 	if !m.quantize.diffMode {
 		t.Fatal("expected clicking English Diff button on quant_summary top border to toggle diffMode")
+	}
+}
+
+func TestProjectAssetWarningSaveAsInMemoryAndAutoThreadsCap(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	m := NewModel(nil, testSchema(), zhLoc, "", "")
+	m.Session.WorkDir = wsDir
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
+
+	// 1. AutoThreadsCap formula: min(16, max(1, hw-2))
+	cases := map[int]int{1: 1, 2: 1, 3: 1, 4: 2, 8: 6, 16: 14, 18: 16, 28: 16, 64: 16}
+	for hw, want := range cases {
+		if got := AutoThreadsCap(hw); got != want {
+			t.Fatalf("AutoThreadsCap(%d) = %d, want %d", hw, got, want)
+		}
+	}
+	m.Update(keyRune('S'))
+	m.Update(keyRune('n'))
+	hw := runtime.NumCPU()
+	wantAuto := fmt.Sprintf("自动 (≤%d/%d 核)", AutoThreadsCap(hw), hw)
+	if !strings.Contains(workbench.StripANSI(m.View()), wantAuto) {
+		t.Fatalf("expected ThreadsModal to display %q, got:\n%s", wantAuto, workbench.StripANSI(m.View()))
+	}
+	m.WB.CloseModal()
+
+	// 2. Same-version lightweight export with external ONNX opens with NO warning modal
+	projDir := filepath.Join(wsDir, "same_ver_proj")
+	onnxPath := filepath.Join(wsDir, "ext_model.onnx")
+	_ = os.WriteFile(onnxPath, []byte("onnx-bytes"), 0o644)
+	m.Session.SetONNXPath(onnxPath)
+	m.CreateOrSaveProject(projDir, "SameVer", false)
+	_ = os.MkdirAll(filepath.Join(projDir, "quant_out"), 0o755)
+	_ = os.WriteFile(filepath.Join(projDir, "quant_out", "quant_profile.json"), []byte(`{"p":1}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(projDir, project.HistoryDirName), 0o755)
+	_ = os.WriteFile(filepath.Join(projDir, project.HistoryDirName, "h1.json"), []byte(`{"h":1}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(projDir, ".anf_quant_cache"), 0o755)
+	_ = os.WriteFile(filepath.Join(projDir, ".anf_quant_cache", "cache.bin"), []byte("big"), 0o644)
+
+	zipPath := filepath.Join(wsDir, "exports", "same_ver"+project.ArchiveExt)
+	m.ExecuteExportPackage(project.ExportOptions{Mode: project.ExportLightweight, OutputZipPath: zipPath}, true)
+	m.Session.ProjectDir = ""
+	m.Session.ProjectName = ""
+	m.OpenProjectPath(zipPath)
+	cleanView := workbench.StripANSI(m.View())
+	if strings.Contains(cleanView, "版本差异警告") || strings.Contains(cleanView, "工程资产与完整性提示") || strings.Contains(cleanView, "严重兼容警告") {
+		t.Fatalf("expected same-version lightweight archive to open cleanly without warning modal, got:\n%s", cleanView)
+	}
+	if m.Session.ProjectName != "SameVer" || m.Session.ProjectInMemoryOnly {
+		t.Fatalf("unexpected loaded state: name=%q inMem=%v", m.Session.ProjectName, m.Session.ProjectInMemoryOnly)
+	}
+
+	// 3. Asset-only warning (missing ONNX, matching version) shows asset title, NOT version diff title
+	assetDir := filepath.Join(wsDir, "asset_only_proj")
+	assetMan := &project.Manifest{
+		ProjectSchemaVersion: project.ProjectSchemaVersion,
+		Tool:                 project.ToolName,
+		Name:                 "AssetOnly",
+		CreatedBy:            m.currentCompilerMeta(),
+		Model:                project.ModelRef{Path: "gone.onnx"},
+	}
+	if err := project.SaveManifest(assetDir, assetMan, false); err != nil {
+		t.Fatal(err)
+	}
+	m.OpenProjectPath(assetDir)
+	av := workbench.StripANSI(m.View())
+	if !strings.Contains(av, "工程资产与完整性提示") || strings.Contains(av, "版本差异警告") {
+		t.Fatalf("expected asset-only warning title (not version diff), got:\n%s", av)
+	}
+	if !strings.Contains(av, "另存为新工程并打开") {
+		t.Fatalf("expected Save As New Project & Open option in warning modal, got:\n%s", av)
+	}
+	m.WB.CloseModal()
+
+	// 4. Version/unknown-key warning: Save As New Project & Open migrates to new dir without modifying original
+	manPath := filepath.Join(projDir, project.ManifestFileName)
+	origRaw, _ := os.ReadFile(manPath)
+	var rawMap map[string]any
+	_ = json.Unmarshal(origRaw, &rawMap)
+	rawMap["future_setting"] = "x"
+	rawMap["created_by"].(map[string]any)["frontend_version"] = "2.9.0"
+	patched, _ := json.MarshalIndent(rawMap, "", "  ")
+	_ = os.WriteFile(manPath, patched, 0o644)
+
+	m.OpenProjectPath(projDir)
+	// Move cursor from Cancel(2) -> Open Anyway(1) -> Save As & Open(0)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(workbench.StripANSI(m.View()), "另存为新工程并打开") {
+		t.Fatalf("expected Save As New Project & Open dialog, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	migratedDir := m.projState.effectiveNewProjectDir()
+	// Submit button row cursor=3
+	m.projState.newCursor = 3
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectDir != migratedDir || m.Session.ProjectInMemoryOnly {
+		t.Fatalf("expected active project switched to migrated dir %q (disk-backed), got dir=%q inMem=%v", migratedDir, m.Session.ProjectDir, m.Session.ProjectInMemoryOnly)
+	}
+	if _, err := os.Stat(filepath.Join(migratedDir, "quant_out", "quant_profile.json")); err != nil {
+		t.Fatalf("expected quant_out copied to migrated dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(migratedDir, project.HistoryDirName, "h1.json")); err != nil {
+		t.Fatalf("expected .history copied to migrated dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(migratedDir, ".anf_quant_cache")); !os.IsNotExist(err) {
+		t.Fatalf("expected .anf_quant_cache skipped on migration: %v", err)
+	}
+	if afterOrig, _ := os.ReadFile(manPath); string(afterOrig) != string(patched) {
+		t.Fatalf("original manifest MUST remain untouched after Save As New Project & Open")
+	}
+
+	// 5. Open Anyway (In-Memory) unbinds auto-save and redirects SaveActiveProject to Save As modal
+	m.Session.AutoSaveProject = true
+	m.OpenProjectPath(projDir)
+	m.Update(tea.KeyMsg{Type: tea.KeyUp}) // Open Anyway(1)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.Session.ProjectInMemoryOnly {
+		t.Fatal("expected ProjectInMemoryOnly=true after Open Anyway (In-Memory)")
+	}
+	if !strings.Contains(workbench.StripANSI(m.View()), "(RAM)") {
+		t.Fatalf("expected (RAM) badge for in-memory project, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	m.Session.MarkProjectDirty(m.WB)
+	if saveCmd := m.autoSaveActiveProjectCmd(); saveCmd != nil {
+		t.Fatal("expected autoSaveActiveProjectCmd to return nil for in-memory project")
+	}
+	m.SaveActiveProject()
+	if !strings.Contains(workbench.StripANSI(m.View()), "另存为工程") {
+		t.Fatalf("expected SaveActiveProject on in-memory project to open Save As modal, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	m.WB.CloseModal()
+	if afterOrig, _ := os.ReadFile(manPath); string(afterOrig) != string(patched) {
+		t.Fatalf("in-memory session MUST NOT overwrite original manifest on disk")
+	}
+
+	// 6. File -> a (save_project_as) works for normal projects
+	m.OpenProjectPath(migratedDir)
+	m.Update(keyRune('F'))
+	m.Update(keyRune('a'))
+	if !strings.Contains(workbench.StripANSI(m.View()), "另存为工程") {
+		t.Fatalf("expected File -> a to open Save Project As modal, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	copyDir := m.projState.effectiveNewProjectDir()
+	m.projState.newCursor = 3
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Session.ProjectDir != copyDir || m.Session.ProjectInMemoryOnly {
+		t.Fatalf("expected active project switched to %q after File -> Save As, got %q", copyDir, m.Session.ProjectDir)
+	}
+	if _, err := os.Stat(filepath.Join(copyDir, project.ManifestFileName)); err != nil {
+		t.Fatalf("expected manifest created in %q: %v", copyDir, err)
 	}
 }
