@@ -44,7 +44,7 @@ compiler/core/ (anf-cc, zero-dependency C++17)
 | Boundary | Contract |
 | --- | --- |
 | `ANF_CORE_BIN` | Optional path override for `anf-cc` (discovery order: `--core-bin` → `ANF_CORE_BIN` → sibling dir → `../core/build/` → `PATH`). |
-| `ANF_THREADS` | `1..32` explicit worker count; unset or `0` uses `min(16, hardware_concurrency)`. |
+| `ANF_THREADS` | `1..32` explicit worker count; unset or `0` uses `min(16, max(1, hardware_concurrency - 2))` (reserves 2 logical cores of headroom). |
 | `ANF_OOC` | `0`/`false`/`off`/`no` disables OOC multi-core parallelism; default `1` (enabled). |
 | `ANF_OOC_MEM_MB` | `64..8192` memory budget override for OOC passes; default `512` MB. CLI `--ooc-mem-mb` overrides env when set. |
 | Config / Env / CLI precedence | `Builtin Defaults < ~/.anf/compiler_cfg.json < ./.anf/compiler_cfg.json < Environment Variables < CLI Flags` (Go frontend passes unset runtime env vars through to `anf-cc`). |

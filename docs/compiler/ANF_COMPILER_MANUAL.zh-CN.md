@@ -256,7 +256,7 @@ anf tui --onnx model.onnx --out ./bundle_out
 
 - **全视口工作台框架：**
   - **顶栏下拉菜单（`F` / `E` / `V` / `T` / `S` / `H` + 上下文强调色菜单）：** 大写菜单支持连按两次关闭及 `←`/`→` 横滑切换。**编辑**汇总当前页全部操作；**视图**专注窗口与窗格布局；**设置**集中管理主题、语言、鼠标、ASCII、自动保存工程、**CPU 并行与 OOC（`n`）** 独立选择器弹窗以及工作区/全局 `.anf/compiler_cfg.json` 配置；上下文菜单（如量化页的 **`量化工具(X)`**）仅在对应页面亮起。
-  - **持久配置与工程化工作流：** 支持分层 JSONC 持久偏好（`~/.anf/compiler_cfg.json` 与 `./.anf/compiler_cfg.json`，`null` 表示继承默认）。工程（`anf_compiler.proj.json` / `.anfc.zip`）将产物隔离在 `quant_out/`、`bundle_out/` 与 `.anf_quant_cache/` 下，提供软/硬/取消三选一新建覆写与 `.anfc.zip` 撞名保护、**文件 → 另存为工程（`a`）**（轻量复制清单 + `quant_out/` + `.history/`）、兼容警告迁移（**另存为新工程并打开** vs 只读 `(RAM)` 内存打开，屏蔽自动保存并将 `Ctrl+S` 引导至另存为）、`.history/` 滚动历史快照 Diff、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、默认关闭的自动保存、`inspected_sha256` 前置检查门禁，以及量化策略单步 A↔B 撤回/重做（`u`）。
+  - **持久配置与工程化工作流：** 支持分层 JSONC 持久偏好（`~/.anf/compiler_cfg.json` 与 `./.anf/compiler_cfg.json`，`null` 表示继承默认）。工程（`anf_compiler.proj.json` / `.anfc.zip`）将产物隔离在 `quant_out/`、`bundle_out/` 与 `.anf_quant_cache/` 下，提供软/硬/取消三选一新建覆写与 `.anfc.zip` 撞名保护、**文件 → 另存为工程（`a`）**（轻量复制清单 + `quant_out/` + `.history/`）、兼容警告迁移（**另存为新工程并打开** vs 只读 `(RAM)` 内存打开，拦截向原工程目录的量化/编译写入、屏蔽自动保存并将 `Ctrl+S` 引导至另存为）、`.history/` 滚动历史快照 Diff、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、默认关闭的自动保存、`inspected_sha256` 前置检查门禁，以及量化策略单步 A↔B 撤回/重做（`u`）。
   - **一致的输入交互：** 所有文本/数值输入框均配备内容感知的 `(Enter 确认)` 提示（窄列长路径优先保留文件名尾部）；在同一表单/弹窗内未按 `Enter` 直接点击其他行或确认/应用/创建/导出/完成按钮时自动提交缓冲（`Esc` 或点外部取消）。
   - **可复用插件化壳层（`pkg/workbench`）：** 基于解耦的 `PagePlugin` 契约、`EventBus`、`SplitTree` 自适应磁贴布局（鼠标拖分割线/双击复原、`[` `]` / `Alt+方向键`、`z` 最大化窗格）、临时目录原子提交与可取消子进程上下文，供 ANF SDK 后续工具复用。
   - **一站式帮助与命令面板（`?` / `Ctrl+P`）：** 由 `ActionSpec` 单一真源自动生成，支持实时关键词搜索并按 `Enter` 直接执行。
