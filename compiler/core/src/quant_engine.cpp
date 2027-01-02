@@ -197,7 +197,8 @@ private:
             n = parse_env_clamped_int("ANF_THREADS", 1, 1, 32);
         } else {
             unsigned hw = std::thread::hardware_concurrency();
-            if (hw > 1) n = static_cast<int>(std::min<unsigned>(16u, hw));
+            int auto_n = (hw > 2u) ? static_cast<int>(std::min<unsigned>(16u, hw - 2u)) : 1;
+            n = std::max(1, auto_n);
         }
         num_threads_ = n;
         try {
