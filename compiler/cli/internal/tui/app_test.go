@@ -1574,3 +1574,139 @@ func TestProjectAssetWarningSaveAsInMemoryAndAutoThreadsCap(t *testing.T) {
 		t.Fatalf("expected manifest created in %q: %v", copyDir, err)
 	}
 }
+
+func TestPR28AuditRegressionFixes(t *testing.T) {
+	zhLoc, err := i18n.NewBundle("", "zh-CN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := t.TempDir()
+	m := NewModel(nil, testSchema(), zhLoc, "", "")
+	m.Session.WorkDir = wsDir
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 42})
+
+	// Build source project with quant_out, .history, custom quant config, and missing model metadata
+	srcDir := filepath.Join(wsDir, "src_old")
+	_ = os.MkdirAll(filepath.Join(srcDir, "quant_out"), 0o755)
+	_ = os.MkdirAll(filepath.Join(srcDir, project.HistoryDirName), 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "quant_out", "quant_profile.json"), []byte(`{"p":2}`), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, project.HistoryDirName, "snap1.json"), []byte(`{"h":2}`), 0o644)
+	srcMan := &project.Manifest{
+		ProjectSchemaVersion: project.ProjectSchemaVersion,
+		Tool:                 project.ToolName,
+		Name:                 "OldSrc",
+		CreatedBy:            project.CompilerMeta{FrontendVersion: "2.5.0", CoreVersion: "1.1.0", CoreSchema: 1, BundleSchema: 1, ISA: "ANF-ISA-v1"},
+		Target:               "kv260",
+		Model:                project.ModelRef{Path: "missing_model.onnx", OriginalName: "missing_model.onnx", SHA256: "abc123def456"},
+		Quantize: project.QuantizeSpec{
+			OutDir:    "quant_out",
+			ActMethod: "entropy",
+			CalibPath: "calib_dir",
+			Overrides: map[string]project.LayerOverrideSpec{"conv_0": {LayerName: "conv_0", ActMethod: "mse"}},
+			Snapshot:  project.QuantSnapshotRef{ProfilePath: "quant_out/quant_profile.json"},
+		},
+		Compile: project.CompileSpec{
+			OutDir:        "bundle_out",
+			ProfilePolicy: "auto_latest",
+		},
+	}
+	if err := project.SaveManifest(srcDir, srcMan, false); err != nil {
+		t.Fatal(err)
+	}
+	srcOrigRaw, _ := os.ReadFile(filepath.Join(srcDir, project.ManifestFileName))
+	srcEval := project.EvaluateCompat(srcDir, srcMan, []string{"future_k"}, m.currentCompilerMeta())
+
+	// P1-1: Failing SaveAsNewProjectAndOpen MUST NOT bind session as writable srcDir
+	m.Session.ProjectDir = ""
+	m.Session.ProjectName = ""
+	m.Session.ProjectInMemoryOnly = false
+	m.SaveAsNewProjectAndOpen(srcDir, filepath.Join(srcDir, "quant_out", "nested_fail"), "FailProj", srcMan, srcEval, true)
+	if m.Session.ProjectDir == srcDir && !m.Session.ProjectInMemoryOnly {
+		t.Fatal("failed SaveAsNewProjectAndOpen MUST NOT bind session as writable srcDir")
+	}
+	if afterRaw, _ := os.ReadFile(filepath.Join(srcDir, project.ManifestFileName)); string(afterRaw) != string(srcOrigRaw) {
+		t.Fatal("original manifest MUST remain untouched after failed SaveAsNewProjectAndOpen")
+	}
+
+	// P1-2 & P2-2(A): SaveAsNewProjectAndOpen with overwriteHard into another existing dir preserves source config/artifacts & missing model metadata
+	dstHard := filepath.Join(wsDir, "dst_hard")
+	_ = os.MkdirAll(dstHard, 0o755)
+	_ = os.WriteFile(filepath.Join(dstHard, "keep_user.txt"), []byte("keep"), 0o644)
+	_ = project.SaveManifest(dstHard, &project.Manifest{ProjectSchemaVersion: 1, Tool: project.ToolName, Name: "OldDst"}, false)
+	cmd := m.saveAsNewProjectAndOpenMode(srcDir, dstHard, "MigratedHard", srcMan, srcEval, overwriteHard)
+	if cmd != nil {
+		t.Fatal("expected no cancelled inspect cmd when model is missing / hard migrating")
+	}
+	if m.Session.ProjectDir != dstHard || m.Session.ProjectInMemoryOnly {
+		t.Fatalf("expected active project=%q (disk-backed), got %q inMem=%v", dstHard, m.Session.ProjectDir, m.Session.ProjectInMemoryOnly)
+	}
+	if m.quantize.actMethod != "entropy" || len(m.quantize.overrides) != 1 {
+		t.Fatalf("expected source quantize config preserved on cross-dir hard overwrite, got act=%q overrides=%v", m.quantize.actMethod, m.quantize.overrides)
+	}
+	if _, err := os.Stat(filepath.Join(dstHard, "quant_out", "quant_profile.json")); err != nil {
+		t.Fatalf("expected quant_out copied on cross-dir hard overwrite: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstHard, project.HistoryDirName, "snap1.json")); err != nil {
+		t.Fatalf("expected .history copied on cross-dir hard overwrite: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstHard, "keep_user.txt")); err != nil {
+		t.Fatalf("expected unrelated user file preserved on hard overwrite: %v", err)
+	}
+	_, migMan, _, err := project.LoadManifest(dstHard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migMan.Model.OriginalName != "missing_model.onnx" || migMan.Model.SHA256 != "abc123def456" {
+		t.Fatalf("expected missing model metadata preserved on migration, got %+v", migMan.Model)
+	}
+
+	// P1-2 (Path B) & P2-2 (Path B): SaveProjectAs with overwriteHard preserves source quantize config and external keep_manual quant_profile
+	extProf := filepath.Join(wsDir, "external_profile.json")
+	_ = os.WriteFile(extProf, []byte(`{"ext":true}`), 0o644)
+	m.compile.SetProfilePolicyByName("keep_manual")
+	m.Session.Params["quant_profile"] = extProf
+	dstHard2 := filepath.Join(wsDir, "dst_hard2")
+	_ = project.SaveManifest(dstHard2, &project.Manifest{ProjectSchemaVersion: 1, Tool: project.ToolName, Name: "OldDst2"}, false)
+	m.saveProjectAsMode(dstHard2, "CopyHard", overwriteHard)
+	if m.quantize.actMethod != "entropy" || len(m.quantize.overrides) != 1 {
+		t.Fatalf("expected SaveProjectAs hard overwrite into different dir to preserve source quant config, got act=%q ov=%v", m.quantize.actMethod, m.quantize.overrides)
+	}
+	if gotProf, _ := m.Session.Params["quant_profile"].(string); gotProf != extProf {
+		t.Fatalf("expected keep_manual external quant_profile preserved as %q, got %q", extProf, gotProf)
+	}
+	if _, err := os.Stat(filepath.Join(dstHard2, "quant_out", "quant_profile.json")); err != nil {
+		t.Fatalf("expected quant_out copied during SaveProjectAs hard overwrite: %v", err)
+	}
+
+	// P2-1: (RAM) in-memory mode blocks quantize/compile targeting inside ProjectDir and isolates history/cache when redirected
+	ramDir := filepath.Join(wsDir, "ram_proj")
+	onnxPath := filepath.Join(ramDir, "m.onnx")
+	_ = os.MkdirAll(ramDir, 0o755)
+	_ = os.WriteFile(onnxPath, []byte("onnx"), 0o644)
+	m.Session.Client = &coreclient.Client{CoreBin: "dummy-anf-cc"}
+	m.Session.ProjectDir = ramDir
+	m.Session.ProjectName = "RamProj"
+	m.Session.ProjectInMemoryOnly = true
+	m.Session.SetONNXPath(onnxPath)
+	m.SetProjectOutDirs(ramDir)
+
+	m.quantize.StartQuantize()
+	if !strings.Contains(workbench.StripANSI(m.View()), "只读内存模式") {
+		t.Fatalf("expected (RAM) guard modal when StartQuantize targets inside ProjectDir, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	m.WB.CloseModal()
+	m.compile.StartCompile()
+	if !strings.Contains(workbench.StripANSI(m.View()), "只读内存模式") {
+		t.Fatalf("expected (RAM) guard modal when StartCompile targets inside ProjectDir, got:\n%s", workbench.StripANSI(m.View()))
+	}
+	m.WB.CloseModal()
+
+	extOut := filepath.Join(wsDir, "external_out")
+	m.quantize.outDir = filepath.Join(extOut, "quant_out")
+	if m.Session.CheckInMemoryWriteGuard(m.quantize.outDir) {
+		t.Fatal("expected redirected external outDir to bypass RAM write guard")
+	}
+	if wb := m.quantize.historyWriteBaseDir(); wb == ramDir {
+		t.Fatalf("expected historyWriteBaseDir in RAM mode to avoid original ProjectDir %q", ramDir)
+	}
+}

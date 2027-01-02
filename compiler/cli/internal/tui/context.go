@@ -105,9 +105,10 @@ type CompilerSession struct {
 	OOCParallel         bool // true (default) = ANF_OOC=1; false = ANF_OOC=0
 	OOCMemMB            int  // 0 = default (512 MB); 64..8192 = explicit ANF_OOC_MEM_MB
 	InspectedSHA256     string
-	PendingAfterInspect func() tea.Cmd
-	CheckPrereqInspect  func(onContinue func() tea.Cmd) bool
-	shaCache            map[string]shaCacheEntry
+	PendingAfterInspect     func() tea.Cmd
+	CheckPrereqInspect      func(onContinue func() tea.Cmd) bool
+	CheckInMemoryWriteGuard func(targetOut string) bool
+	shaCache                map[string]shaCacheEntry
 	autoSaveGen         uint64
 
 	// Modal editing state for Compat modal

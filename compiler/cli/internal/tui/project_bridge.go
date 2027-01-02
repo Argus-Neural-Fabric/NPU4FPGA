@@ -393,13 +393,17 @@ func (m *Model) copyQuantSnapshotsIfMissing(srcOutDir, dstOutDir string) {
 	}
 }
 
-func (m *Model) rebindCopiedQuantArtifacts(dstDir string) {
+func (m *Model) rebindCopiedQuantArtifacts(dstDir, prevQuantOut string) {
 	qout := filepath.Join(dstDir, "quant_out")
 	prof := filepath.Join(qout, "quant_profile.json")
 	if info, err := os.Stat(prof); err == nil && !info.IsDir() {
 		m.quantize.profPath = prof
 		m.Session.LatestQuantProfile = prof
-		if cur, ok := m.Session.Params["quant_profile"].(string); !ok || cur != "" {
+		cur, ok := m.Session.Params["quant_profile"].(string)
+		keepManualExternal := m.compile.ProfilePolicyName() == "keep_manual" &&
+			ok && cur != "" &&
+			(prevQuantOut == "" || !project.PathWithinDir(cur, prevQuantOut))
+		if !keepManualExternal && (!ok || cur != "") {
 			m.Session.Params["quant_profile"] = prof
 		}
 	}
@@ -407,6 +411,107 @@ func (m *Model) rebindCopiedQuantArtifacts(dstDir string) {
 	if info, err := os.Stat(html); err == nil && !info.IsDir() {
 		m.quantize.htmlPath = html
 	}
+}
+
+func (m *Model) buildMigratedManifest(srcDir, dstDir, name string, srcMan *project.Manifest, hardSameDir bool) *project.Manifest {
+	if strings.TrimSpace(name) == "" {
+		name = filepath.Base(dstDir)
+	}
+	curMeta := m.currentCompilerMeta()
+	var man project.Manifest
+	if srcMan != nil {
+		man = *srcMan
+	}
+	man.ProjectSchemaVersion = project.ProjectSchemaVersion
+	man.Tool = project.ToolName
+	man.Name = name
+	man.CreatedAt = ""
+	man.CreatedBy = curMeta
+	man.UnknownFields = nil
+
+	// Preserve model metadata even when the ONNX file is missing on this host (MODEL_MISSING).
+	if strings.TrimSpace(man.Model.Path) != "" {
+		absM := project.ResolvePath(srcDir, man.Model.Path)
+		man.Model.Path = project.RelOrClean(dstDir, absM)
+		if info, err := os.Stat(absM); err == nil && !info.IsDir() {
+			if man.Model.OriginalName == "" {
+				man.Model.OriginalName = filepath.Base(absM)
+			}
+			if man.Model.SHA256 == "" {
+				if h, herr := m.Session.CachedFileSHA256(absM); herr == nil {
+					man.Model.SHA256 = h
+				}
+			}
+		}
+	}
+
+	// Copy overrides map so source manifest is never mutated.
+	if srcMan != nil && srcMan.Quantize.Overrides != nil {
+		ovs := make(map[string]project.LayerOverrideSpec, len(srcMan.Quantize.Overrides))
+		for k, v := range srcMan.Quantize.Overrides {
+			ovs[k] = v
+		}
+		man.Quantize.Overrides = ovs
+	}
+	man.Quantize.OutDir = "quant_out"
+	if strings.TrimSpace(man.Quantize.CalibPath) != "" {
+		man.Quantize.CalibPath = project.RelOrClean(dstDir, project.ResolvePath(srcDir, man.Quantize.CalibPath))
+	}
+	if hardSameDir {
+		man.Quantize.Snapshot = project.QuantSnapshotRef{}
+	} else {
+		qout := filepath.Join(dstDir, "quant_out")
+		snap := project.QuantSnapshotRef{}
+		hasSnap := false
+		if info, err := os.Stat(filepath.Join(qout, "quant_profile.json")); err == nil && !info.IsDir() {
+			snap.ProfilePath = "quant_out/quant_profile.json"
+			if h, herr := project.FileSHA256(filepath.Join(qout, "quant_profile.json")); herr == nil {
+				snap.ProfileSHA256 = h
+			}
+			hasSnap = true
+		}
+		if info, err := os.Stat(filepath.Join(qout, "quant_report.json")); err == nil && !info.IsDir() {
+			snap.ReportPath = "quant_out/quant_report.json"
+			if h, herr := project.FileSHA256(filepath.Join(qout, "quant_report.json")); herr == nil {
+				snap.ReportSHA256 = h
+			}
+			hasSnap = true
+		}
+		if info, err := os.Stat(filepath.Join(qout, "quant_report.html")); err == nil && !info.IsDir() {
+			snap.HTMLPath = "quant_out/quant_report.html"
+			hasSnap = true
+		}
+		if hasSnap {
+			snap.GeneratedByCoreVersion = curMeta.CoreVersion
+		}
+		man.Quantize.Snapshot = snap
+	}
+
+	paramsCopy := make(map[string]any)
+	if srcMan != nil {
+		for k, v := range srcMan.Compile.Params {
+			paramsCopy[k] = v
+		}
+	}
+	if s, ok := paramsCopy["sample"].(string); ok && strings.TrimSpace(s) != "" {
+		paramsCopy["sample"] = project.RelOrClean(dstDir, project.ResolvePath(srcDir, s))
+	}
+	if oldProf, ok := paramsCopy["quant_profile"].(string); ok && strings.TrimSpace(oldProf) != "" {
+		resolved := project.ResolvePath(srcDir, oldProf)
+		dstProf := filepath.Join(dstDir, "quant_out", "quant_profile.json")
+		srcQOut := filepath.Join(srcDir, "quant_out")
+		_, dstProfErr := os.Stat(dstProf)
+		keepManualExternal := man.Compile.ProfilePolicy == "keep_manual" &&
+			(srcDir == "" || !project.PathWithinDir(resolved, srcQOut))
+		if !hardSameDir && dstProfErr == nil && !keepManualExternal {
+			paramsCopy["quant_profile"] = "quant_out/quant_profile.json"
+		} else {
+			paramsCopy["quant_profile"] = project.RelOrClean(dstDir, resolved)
+		}
+	}
+	man.Compile.OutDir = "bundle_out"
+	man.Compile.Params = paramsCopy
+	return &man
 }
 
 func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) tea.Cmd {
@@ -439,9 +544,9 @@ func (m *Model) createOrSaveProjectMode(dir, name string, mode overwriteMode) te
 		m.Session.LatestQuantProfile = ""
 		m.Session.Params["quant_profile"] = ""
 	} else if m.quantize.report != nil && prevQuantOut != "" &&
-		filepath.Clean(prevQuantOut) != filepath.Clean(filepath.Join(dir, "quant_out")) {
+		!project.SameDirPath(prevQuantOut, filepath.Join(dir, "quant_out")) {
 		m.copyQuantSnapshotsIfMissing(prevQuantOut, filepath.Join(dir, "quant_out"))
-		m.rebindCopiedQuantArtifacts(dir)
+		m.rebindCopiedQuantArtifacts(dir, prevQuantOut)
 	}
 	// Bind quant/bundle output dirs strictly inside the project directory before writing manifest.
 	m.SetProjectOutDirs(dir)
@@ -492,6 +597,9 @@ func (m *Model) saveProjectAsMode(dstDir, name string, mode overwriteMode) tea.C
 	}
 	srcDir := m.Session.ProjectDir
 	prevQuantOut := m.quantize.outDir
+	sameDir := srcDir != "" && project.SameDirPath(srcDir, dstDir)
+	hardSameDir := mode == overwriteHard && sameDir
+
 	if mode == overwriteHard {
 		m.WB.CancelActiveTask()
 		if err := project.CleanManagedEntries(dstDir); err != nil {
@@ -499,12 +607,15 @@ func (m *Model) saveProjectAsMode(dstDir, name string, mode overwriteMode) tea.C
 			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 			return nil
 		}
-		m.quantize.Reset()
-		m.Session.ProjectManifest = nil
-		m.Session.LatestQuantProfile = ""
-		m.Session.Params["quant_profile"] = ""
-	} else {
-		if srcDir != "" && filepath.Clean(srcDir) != filepath.Clean(dstDir) {
+		if sameDir {
+			m.quantize.Reset()
+			m.Session.ProjectManifest = nil
+			m.Session.LatestQuantProfile = ""
+			m.Session.Params["quant_profile"] = ""
+		}
+	}
+	if !hardSameDir {
+		if srcDir != "" && !sameDir {
 			if err := project.CopyLightProjectArtifacts(srcDir, dstDir); err != nil {
 				m.WB.SetError(err.Error())
 				m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
@@ -514,17 +625,43 @@ func (m *Model) saveProjectAsMode(dstDir, name string, mode overwriteMode) tea.C
 			m.copyQuantSnapshotsIfMissing(prevQuantOut, filepath.Join(dstDir, "quant_out"))
 		}
 	}
+
+	// Snapshot mutable session/quantize paths so a SaveManifest failure rolls them back cleanly.
+	oldOutDir := m.Session.OutDir
+	oldQuantOut := m.quantize.outDir
+	oldProf := m.quantize.profPath
+	oldHTML := m.quantize.htmlPath
+	oldLatestProf := m.Session.LatestQuantProfile
+	oldParamProf, oldParamExists := m.Session.Params["quant_profile"]
+	oldManifest := m.Session.ProjectManifest
+
 	m.SetProjectOutDirs(dstDir)
-	if mode != overwriteHard {
-		m.rebindCopiedQuantArtifacts(dstDir)
+	if !hardSameDir {
+		m.rebindCopiedQuantArtifacts(dstDir, prevQuantOut)
 	}
 	man := m.buildManifest(dstDir, name)
+	if m.Session.ONNXPath == "" && oldManifest != nil && strings.TrimSpace(oldManifest.Model.Path) != "" {
+		man.Model = oldManifest.Model
+		if srcDir != "" {
+			man.Model.Path = project.RelOrClean(dstDir, project.ResolvePath(srcDir, oldManifest.Model.Path))
+		}
+	}
 	man.CreatedAt = ""
 	man.ProjectSchemaVersion = project.ProjectSchemaVersion
 	man.Tool = project.ToolName
 	man.CreatedBy = m.currentCompilerMeta()
 	man.UnknownFields = nil
 	if err := project.SaveManifest(dstDir, man, mode == overwriteSoft); err != nil {
+		m.Session.OutDir = oldOutDir
+		m.quantize.outDir = oldQuantOut
+		m.quantize.profPath = oldProf
+		m.quantize.htmlPath = oldHTML
+		m.Session.LatestQuantProfile = oldLatestProf
+		if oldParamExists {
+			m.Session.Params["quant_profile"] = oldParamProf
+		} else {
+			delete(m.Session.Params, "quant_profile")
+		}
 		m.WB.SetError(err.Error())
 		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
 		return nil
@@ -543,7 +680,7 @@ func (m *Model) saveProjectAsMode(dstDir, name string, mode overwriteMode) tea.C
 
 // SaveAsNewProjectAndOpen migrates a warned/older project into a new dstDir (copying lightweight
 // artifacts quant_out and .history), writes a clean current-version manifest, and opens it
-// without modifying srcDir on disk.
+// without modifying srcDir on disk. Disk migration completes strictly BEFORE mutating session state.
 func (m *Model) SaveAsNewProjectAndOpen(srcDir, dstDir, name string, man *project.Manifest, eval project.CompatEval, forceOverwrite bool) tea.Cmd {
 	mode := overwritePrompt
 	if forceOverwrite {
@@ -569,53 +706,34 @@ func (m *Model) saveAsNewProjectAndOpenMode(srcDir, dstDir, name string, man *pr
 			return nil
 		}
 	}
-	bgInspect := m.applyLoadedProject(srcDir, man, eval, false)
+	sameDir := srcDir != "" && project.SameDirPath(srcDir, dstDir)
+	hardSameDir := mode == overwriteHard && sameDir
 	if mode == overwriteHard {
 		m.WB.CancelActiveTask()
 		if err := project.CleanManagedEntries(dstDir); err != nil {
 			m.WB.SetError(err.Error())
 			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
-			return bgInspect
+			return nil
 		}
-		m.quantize.Reset()
-		m.Session.ProjectManifest = nil
-		m.Session.LatestQuantProfile = ""
-		m.Session.Params["quant_profile"] = ""
-	} else if srcDir != "" && filepath.Clean(srcDir) != filepath.Clean(dstDir) {
+	}
+	if !hardSameDir && srcDir != "" && !sameDir {
 		if err := project.CopyLightProjectArtifacts(srcDir, dstDir); err != nil {
 			m.WB.SetError(err.Error())
 			m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
-			return bgInspect
+			return nil
 		}
 	}
-	m.SetProjectOutDirs(dstDir)
-	if mode != overwriteHard {
-		m.rebindCopiedQuantArtifacts(dstDir)
-	}
-	newMan := m.buildManifest(dstDir, name)
-	newMan.CreatedAt = ""
-	newMan.ProjectSchemaVersion = project.ProjectSchemaVersion
-	newMan.Tool = project.ToolName
-	newMan.CreatedBy = m.currentCompilerMeta()
-	newMan.UnknownFields = nil
+	newMan := m.buildMigratedManifest(srcDir, dstDir, name, man, hardSameDir)
 	if err := project.SaveManifest(dstDir, newMan, mode == overwriteSoft); err != nil {
 		m.WB.SetError(err.Error())
 		m.WB.Log(m.Session.Loc.T("error.generic", map[string]any{"msg": err.Error()}))
-		return bgInspect
+		return nil
 	}
-	m.Session.ProjectDir = dstDir
-	m.Session.ProjectName = newMan.Name
-	m.Session.ProjectManifest = newMan
-	m.Session.ProjectDirty = false
-	m.Session.ProjectInMemoryOnly = false
 	newEval := project.EvaluateCompat(dstDir, newMan, nil, m.currentCompilerMeta())
-	m.Session.ProjectCompat = &newEval
+	bgInspect := m.applyLoadedProject(dstDir, newMan, newEval, false)
 	m.WB.SetError("")
 	m.WB.SetStatus("status.project_saved")
 	m.WB.Log(m.Session.Loc.TFallback("log.project_saved_as", "Project saved as: {path}", map[string]any{"path": filepath.Join(dstDir, project.ManifestFileName)}))
-	for _, f := range newEval.Findings {
-		m.WB.Log(fmt.Sprintf("[PROJECT %s] %s", f.Code, f.Message))
-	}
 	return bgInspect
 }
 
@@ -624,7 +742,12 @@ func copyFileStreamAtomic(srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	inClosed := false
+	defer func() {
+		if !inClosed {
+			_ = in.Close()
+		}
+	}()
 	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".tmp.*")
 	if err != nil {
 		return err
@@ -637,6 +760,11 @@ func copyFileStreamAtomic(srcPath, dstPath string) error {
 		}
 	}()
 	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	inClosed = true
+	if err := in.Close(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

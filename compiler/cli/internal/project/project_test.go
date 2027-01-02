@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -562,5 +563,26 @@ func TestLightweightExportRewritesExternalRelativePathsAndLightCopy(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(dstCopy, "bundle_out")); !os.IsNotExist(err) {
 		t.Fatalf("expected bundle_out skipped, got err=%v", err)
+	}
+
+	// Self-nesting guard must reject copying into quant_out/sub
+	if err := CopyLightProjectArtifacts(projDir, filepath.Join(projDir, "quant_out", "sub")); err == nil {
+		t.Fatal("expected CopyLightProjectArtifacts to reject copying into quant_out/sub")
+	}
+	if runtime.GOOS == "windows" {
+		upperSrc := strings.ToUpper(projDir)
+		lowerNested := filepath.Join(strings.ToLower(projDir), "QUANT_OUT", "sub")
+		if !SameDirPath(projDir, upperSrc) {
+			t.Fatalf("expected SameDirPath true for Windows case-variant %q vs %q", projDir, upperSrc)
+		}
+		if !PathWithinDir(lowerNested, filepath.Join(projDir, "quant_out")) {
+			t.Fatalf("expected PathWithinDir true for Windows case-variant nested path")
+		}
+		if err := CopyLightProjectArtifacts(upperSrc, lowerNested); err == nil {
+			t.Fatal("expected Windows case-variant nested copy to be rejected")
+		}
+		if err := CopyLightProjectArtifacts(projDir, upperSrc); err != nil {
+			t.Fatalf("expected Windows case-variant same-dir copy to no-op cleanly, got %v", err)
+		}
 	}
 }

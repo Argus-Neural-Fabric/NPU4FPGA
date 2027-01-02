@@ -11,6 +11,7 @@ import (
 
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/coreclient"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/i18n"
+	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/project"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/internal/quantreport"
 	"github.com/Argus-Neural-Fabric/NPU4FPGA/compiler/cli/pkg/workbench"
 )
@@ -332,6 +333,33 @@ func NewModel(client *coreclient.Client, schema *coreclient.SchemaDocument, loc 
 			},
 		)
 		m.projState.riskCursor = 0 // Default to convenient 1-click "Run Inspect & Continue"
+		return true
+	}
+
+	s.CheckInMemoryWriteGuard = func(targetOut string) bool {
+		if !s.ProjectInMemoryOnly || strings.TrimSpace(s.ProjectDir) == "" {
+			return false
+		}
+		if !project.PathWithinDir(targetOut, s.ProjectDir) {
+			return false
+		}
+		m.openRiskModalButtons(
+			loc.T("project.ram_guard_title"),
+			[]string{
+				loc.T("project.ram_guard_body"),
+				"  " + s.ProjectDir,
+				"  → " + targetOut,
+			},
+			false,
+			[]riskModalButton{
+				{Label: loc.T("project.btn_save_as"), Run: func() tea.Cmd {
+					m.OpenSaveProjectAsModal()
+					return nil
+				}},
+				{Label: loc.T("project.btn_cancel")},
+			},
+		)
+		m.projState.riskCursor = 0
 		return true
 	}
 

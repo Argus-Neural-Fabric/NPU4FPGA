@@ -420,7 +420,12 @@ func copyFileAtomic(srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	inClosed := false
+	defer func() {
+		if !inClosed {
+			_ = in.Close()
+		}
+	}()
 	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".tmp.*")
 	if err != nil {
 		return err
@@ -433,6 +438,11 @@ func copyFileAtomic(srcPath, dstPath string) error {
 		}
 	}()
 	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	inClosed = true
+	if err := in.Close(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

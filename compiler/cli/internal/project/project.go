@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,65 @@ func CleanManagedEntries(projectDir string) error {
 	return nil
 }
 
+// SameDirPath reports whether a and b refer to the same directory path,
+// using os.SameFile when both exist and case-folding on Windows.
+func SameDirPath(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil {
+		absA = a
+	}
+	if errB != nil {
+		absB = b
+	}
+	absA = filepath.Clean(absA)
+	absB = filepath.Clean(absB)
+	if ia, err1 := os.Stat(absA); err1 == nil {
+		if ib, err2 := os.Stat(absB); err2 == nil {
+			if os.SameFile(ia, ib) {
+				return true
+			}
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(absA, absB)
+	}
+	return absA == absB
+}
+
+// PathWithinDir reports whether target equals dir or resides strictly inside dir,
+// using case-insensitive comparison on Windows.
+func PathWithinDir(target, dir string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if SameDirPath(target, dir) {
+		return true
+	}
+	absT, errT := filepath.Abs(target)
+	absD, errD := filepath.Abs(dir)
+	if errT != nil {
+		absT = target
+	}
+	if errD != nil {
+		absD = dir
+	}
+	absT = filepath.Clean(absT)
+	absD = filepath.Clean(absD)
+	sep := string(os.PathSeparator)
+	prefix := absD
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(absT), strings.ToLower(prefix))
+	}
+	return strings.HasPrefix(absT, prefix)
+}
+
 // CopyLightProjectArtifacts copies lightweight project artifacts (quant_out and .history)
 // from srcDir to dstDir while explicitly skipping heavy cache (.anf_quant_cache), bundle_out,
 // and manifest files. Symlinks are skipped and files are written atomically.
@@ -86,7 +146,7 @@ func CopyLightProjectArtifacts(srcDir, dstDir string) error {
 	if err != nil {
 		return err
 	}
-	if filepath.Clean(absSrc) == filepath.Clean(absDst) {
+	if SameDirPath(absSrc, absDst) {
 		return nil
 	}
 	for _, sub := range []string{"quant_out", HistoryDirName} {
@@ -95,10 +155,8 @@ func CopyLightProjectArtifacts(srcDir, dstDir string) error {
 		if serr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		// Guard against copying a directory into itself.
-		dstPrefix := filepath.Clean(absDst)
-		srcPrefix := filepath.Clean(srcSub) + string(os.PathSeparator)
-		if dstPrefix == filepath.Clean(srcSub) || strings.HasPrefix(dstPrefix, srcPrefix) {
+		// Guard against copying a directory into itself (case-folded on Windows).
+		if PathWithinDir(absDst, srcSub) {
 			return fmt.Errorf("cannot copy %s into a subdirectory of itself (%s)", srcSub, absDst)
 		}
 		dstSub := filepath.Join(absDst, sub)
