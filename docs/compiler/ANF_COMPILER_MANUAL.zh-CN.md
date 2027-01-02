@@ -180,9 +180,9 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--compare <report.json>` | *（无）* | 与基线 `quant_report.json` 输出全局与逐层 ΔSQNR / ΔCosine / ΔRisk 对比 |
 | `--cache-dir <dir>` | *（自动）* | 持久化两级增量量化缓存目录 |
 | `--no-cache` | `false` | 跳过缓存读取，强制全量重算 |
-| `--threads <n>` | `0` | CPU 并行线程数（`0` = 自动硬件并发，`1..32` 显式指定；亦可设 `ANF_THREADS`） |
+| `--threads <n>` | `0` | CPU 并行线程数（`0` = 自动 `min(16, max(1, cores - 2))` 预留系统余量，`1..32` 显式指定；亦可设 `ANF_THREADS`） |
 | `--no-ooc` | `false` | 关闭敏感度扫描、多样本校准与求解器的 OOC 多核并行（亦可设 `ANF_OOC=0`） |
-| `--ooc-mem-mb <mb>` | `0` | OOC 内存预算上限 MB（`0` = 默认 `512` MB，`64..8192`；亦可设 `ANF_OOC_MEM_MB`） |
+| `--ooc-mem-mb <mb>` | `0` | OOC 内存预算上限 MB（`0` = 默认 `512` MB，`64..8192`；亦可设 `ANF_OOC_MEM_MB`）。OOC 实际并发度同时受内存预算与样本/层数约束 |
 | `--html <file>` | *（自动）* | 显式指定离线 HTML 报告输出路径（默认 `<out>/quant_report.html`） |
 | `--no-html` | `false` | 跳过生成单文件离线 SVG `quant_report.html`（纯静态文件，不启动任何 Web 服务） |
 | `--json` | `false` | 输出结构化 JSON |
@@ -256,13 +256,13 @@ anf tui --onnx model.onnx --out ./bundle_out
 
 - **全视口工作台框架：**
   - **顶栏下拉菜单（`F` / `E` / `V` / `T` / `S` / `H` + 上下文强调色菜单）：** 大写菜单支持连按两次关闭及 `←`/`→` 横滑切换。**编辑**汇总当前页全部操作；**视图**专注窗口与窗格布局；**设置**集中管理主题、语言、鼠标、ASCII、自动保存工程、**CPU 并行与 OOC（`n`）** 独立选择器弹窗以及工作区/全局 `.anf/compiler_cfg.json` 配置；上下文菜单（如量化页的 **`量化工具(X)`**）仅在对应页面亮起。
-  - **持久配置与工程化工作流：** 支持分层 JSONC 持久偏好（`~/.anf/compiler_cfg.json` 与 `./.anf/compiler_cfg.json`，`null` 表示继承默认）。工程（`anf_compiler.proj.json` / `.anfc.zip`）将产物隔离在 `quant_out/`、`bundle_out/` 与 `.anf_quant_cache/` 下，提供软/硬/取消三选一新建覆写与 `.anfc.zip` 撞名保护、`.history/` 滚动历史快照 Diff、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、默认关闭的自动保存、`inspected_sha256` 前置检查门禁，以及量化策略单步 A↔B 撤回/重做（`u`）。
+  - **持久配置与工程化工作流：** 支持分层 JSONC 持久偏好（`~/.anf/compiler_cfg.json` 与 `./.anf/compiler_cfg.json`，`null` 表示继承默认）。工程（`anf_compiler.proj.json` / `.anfc.zip`）将产物隔离在 `quant_out/`、`bundle_out/` 与 `.anf_quant_cache/` 下，提供软/硬/取消三选一新建覆写与 `.anfc.zip` 撞名保护、**文件 → 另存为工程（`a`）**（轻量复制清单 + `quant_out/` + `.history/`）、兼容警告迁移（**另存为新工程并打开** vs 只读 `(RAM)` 内存打开，屏蔽自动保存并将 `Ctrl+S` 引导至另存为）、`.history/` 滚动历史快照 Diff、`Ctrl+S` 快存与 `[工程名* Ctrl+S]` 脏标记、默认关闭的自动保存、`inspected_sha256` 前置检查门禁，以及量化策略单步 A↔B 撤回/重做（`u`）。
   - **一致的输入交互：** 所有文本/数值输入框均配备内容感知的 `(Enter 确认)` 提示（窄列长路径优先保留文件名尾部）；在同一表单/弹窗内未按 `Enter` 直接点击其他行或确认/应用/创建/导出/完成按钮时自动提交缓冲（`Esc` 或点外部取消）。
   - **可复用插件化壳层（`pkg/workbench`）：** 基于解耦的 `PagePlugin` 契约、`EventBus`、`SplitTree` 自适应磁贴布局（鼠标拖分割线/双击复原、`[` `]` / `Alt+方向键`、`z` 最大化窗格）、临时目录原子提交与可取消子进程上下文，供 ANF SDK 后续工具复用。
   - **一站式帮助与命令面板（`?` / `Ctrl+P`）：** 由 `ActionSpec` 单一真源自动生成，支持实时关键词搜索并按 `Enter` 直接执行。
   - **左侧流程导航（`1`–`6`）：** 按典型开发流程排列，并实时显示状态徽章（`○` 未开始 / `◐` 运行中 / `✓` 通过 / `!` 警告 / `✗` 失败）。选定的 ONNX、`quant_profile.json` 与部署包目录自动向下游步骤传递。
   - **底部可折叠日志抽屉（`L`）：** 在 `隐藏 (OFF)` → `折叠 (1L)` → `停靠 (7L)` → `展开 (MAX)` 间循环。任务启动自动弹出停靠窗口，正常完成后自动收起为 1 行摘要，出错时保持展开便于排查。
-  - **内置文件/目录选择器：** 浮层目录浏览、目标扩展名高亮、`Tab` 补全与直接输入路径。
+  - **内置文件/目录选择器：** 浮层目录浏览、目标扩展名高亮、`Tab` 补全与直接输入路径；在目录选择模式下，`Space` 选择光标高亮的子文件夹，`.` 选择当前已进入目录。
 - **六个流程页面：**
   1. **首页**：唯一居中展示 `ANF / Compiler` ASCII 横幅的页面，下方展示**快速开始**（最近文件与当前工作区）与**环境与兼容性**摘要卡。
   2. **模型检查**：展示 ONNX 元信息、输入输出形状、算子分布条图与全图兼容性预检及改图建议。

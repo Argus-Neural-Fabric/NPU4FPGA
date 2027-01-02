@@ -180,9 +180,9 @@ anf compile --onnx yolov5s_det_640.onnx --quant-profile ./q_yolo_v2/quant_profil
 | `--compare <report.json>` | *(none)* | Print global and per-layer ΔSQNR / ΔCosine / ΔRisk diff against a baseline report |
 | `--cache-dir <dir>` | *(auto)* | Persistent two-level incremental quantization cache directory |
 | `--no-cache` | `false` | Bypass cache reads and force full recomputation |
-| `--threads <n>` | `0` | CPU worker threads (`0` = auto hardware concurrency, `1..32` explicit; also via `ANF_THREADS`) |
+| `--threads <n>` | `0` | CPU worker threads (`0` = auto `min(16, max(1, cores - 2))` reserving headroom, `1..32` explicit; also via `ANF_THREADS`) |
 | `--no-ooc` | `false` | Disable OOC multi-core parallelism for sensitivity, multi-sample calib, and solvers (also via `ANF_OOC=0`) |
-| `--ooc-mem-mb <mb>` | `0` | OOC memory budget in MB (`0` = default `512` MB, `64..8192`; also via `ANF_OOC_MEM_MB`) |
+| `--ooc-mem-mb <mb>` | `0` | OOC memory budget in MB (`0` = default `512` MB, `64..8192`; also via `ANF_OOC_MEM_MB`). OOC workers are additionally bounded by memory budget and sample/layer count |
 | `--html <file>` | *(auto)* | Explicit output path for offline HTML report (default `<out>/quant_report.html`) |
 | `--no-html` | `false` | Skip generating the single-file offline SVG `quant_report.html` (no web server) |
 | `--json` | `false` | Emit machine-readable JSON output |
@@ -256,13 +256,13 @@ anf tui --onnx model.onnx --out ./bundle_out
 
 - **Full-Viewport Workbench Shell:**
   - **Top Menu Bar (`F` / `E` / `V` / `T` / `S` / `H` + contextual accent menu):** Uppercase toggleable dropdown menus (press the same key again to close, `←`/`→` to slide). **Edit** collects all current-page actions; **View** handles window/pane layout; **Settings** holds theme, language, mouse, ASCII, auto-save project, **CPU threads & OOC (`n`)** selector modal, and workspace/global `.anf/compiler_cfg.json` config actions; contextual accent menus (e.g. **Quantize (`X`)**) appear only on relevant pages.
-  - **Persistent Config & Project Workflow:** Layered JSONC preferences (`~/.anf/compiler_cfg.json` and `./.anf/compiler_cfg.json`, `null` = unset default). Projects (`anf_compiler.proj.json` / `.anfc.zip`) isolate outputs under `quant_out/`, `bundle_out/`, and `.anf_quant_cache/`, feature 3-choice Soft/Hard/Cancel overwrite and `.anfc.zip` overwrite safeguards, rolling `.history/` Diff snapshots, `Ctrl+S` quick-save with `[ProjName* Ctrl+S]` dirty indicator, optional auto-save, `inspected_sha256` prerequisite gate, and 1-step A↔B Undo/Redo (`u`) for quantization strategy edits.
+  - **Persistent Config & Project Workflow:** Layered JSONC preferences (`~/.anf/compiler_cfg.json` and `./.anf/compiler_cfg.json`, `null` = unset default). Projects (`anf_compiler.proj.json` / `.anfc.zip`) isolate outputs under `quant_out/`, `bundle_out/`, and `.anf_quant_cache/`, feature 3-choice Soft/Hard/Cancel overwrite and `.anfc.zip` overwrite safeguards, **File → Save Project As (`a`)** (lightweight copy of manifest + `quant_out/` + `.history/`), compatibility warning migration (**Save As New Project & Open** vs read-only `(RAM)` in-memory loading that redirects `Ctrl+S` to Save As and skips auto-save), rolling `.history/` Diff snapshots, `Ctrl+S` quick-save with `[ProjName* Ctrl+S]` dirty indicator, optional auto-save, `inspected_sha256` prerequisite gate, and 1-step A↔B Undo/Redo (`u`) for quantization strategy edits.
   - **Consistent Input UX:** Every inline text/numeric input shows a content-aware `(Enter confirm)` hint while preserving long path tails, and clicking another row or a Confirm/Apply/Create/Export/Done button inside the same form automatically commits the active buffer (`Esc` or clicking outside cancels).
   - **Reusable Plugin Shell (`pkg/workbench`):** Built around a decoupled `PagePlugin` contract, `EventBus`, `SplitTree` resizable tiling engine (drag dividers / double-click reset / `[` `]` / `Alt+Arrow` / `z` zoom), atomic staging commits on quantize/compile, and cancellable subprocess contexts.
   - **One-Stop Help & Command Palette (`?` / `Ctrl+P`):** Automatically generated from registered `ActionSpec`s — search by keyword and press `Enter` to execute immediately.
   - **Left Flow Navigator (`1`–`6`):** Sequential pipeline with live status glyphs (`○` idle, `◐` running, `✓` pass, `!` warn, `✗` fail). Active model, `quant_profile.json`, and output bundle directory flow automatically from step to step.
   - **Collapsible Log Drawer (`L`):** Cycles `Hidden (OFF)` → `Collapsed (1L)` → `Docked (7L)` → `Expanded (MAX)`. Auto-opens during running tasks, auto-collapses on clean success, and stays docked on failure.
-  - **Built-in Path Picker:** Floating file/directory browser with directory traversal, extension highlighting, `Tab` completion, and direct path input.
+  - **Built-in Path Picker:** Floating file/directory browser with directory traversal, extension highlighting, `Tab` completion, direct path input, `Space` to pick the highlighted folder, and `.` to pick the current directory.
 - **Six Flow Pages:**
   1. **Home** — The only page displaying the centered `ANF / Compiler` ASCII banner, paired with Quick Start actions (recent paths, workspace bindings) and Environment & Compatibility summary.
   2. **Inspect** — ONNX metadata, I/O shapes, operator distribution bars, and full-graph compatibility preflight issues with modification hints.
