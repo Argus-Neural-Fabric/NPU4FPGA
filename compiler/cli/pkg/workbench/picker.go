@@ -275,6 +275,7 @@ func (p *PathPicker) bottomSegments(th Theme) []pickerSeg {
 func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed bool, selectedPath string, cancelled bool) {
 	mx, my, mw, mh, listH := p.geometry(viewW, viewH)
 	if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown) {
+		p.ErrMsg = ""
 		delta := -3
 		if msg.Button == tea.MouseButtonWheelDown {
 			delta = 3
@@ -314,6 +315,7 @@ func (p *PathPicker) HandleMouse(msg tea.MouseMsg, viewW, viewH int) (confirmed 
 	// List rows start at localY == 3
 	if localY >= 3 && localY < 3+listH {
 		p.EditingInput = false
+		p.ErrMsg = ""
 		idx := p.Scroll + (localY - 3)
 		if idx >= 0 && idx < len(p.Entries) {
 			e := p.Entries[idx]
@@ -496,7 +498,7 @@ func (p *PathPicker) HandleKey(msg tea.KeyMsg) (confirmed bool, selectedPath str
 					return true, e.Path, false
 				}
 			}
-			p.ErrMsg = p.tr("picker.hint_space_dir", "Highlight a folder for Space, or press . to pick current dir")
+			p.ErrMsg = p.tr("picker.hint_space_dir", "Cannot pick this row with Space: press . for current dir, or highlight a folder")
 			return false, "", false
 		}
 	case "enter":

@@ -445,7 +445,7 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 		"picker.btn_cancel":     "Esc:取消",
 		"picker.tag_pick":       "[选择]",
 		"picker.tag_pick_focus": "[Space:选择]",
-		"picker.hint_space_dir": "光标在 [..]，请按 . 选择当前目录，或移至子目录按 Space",
+		"picker.hint_space_dir": "当前项不可用 Space 选择：请按 . 选择当前目录，或高亮子目录按 Space",
 	}
 	sub2 := filepath.Join(root, "other_dir")
 	_ = os.MkdirAll(sub2, 0o755)
@@ -464,6 +464,7 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 	if subIdx < 0 {
 		t.Fatalf("expected calib_imgs entry in %+v", p.Entries)
 	}
+	mx, my, mw, _, _ := p.geometry(100, 30)
 	// Highlight calib_imgs so rendered view shows both [Space:选择] and [选择]
 	p.Cursor = subIdx
 	view := StripANSI(p.View(100, 30, th, false))
@@ -494,8 +495,19 @@ func TestHistogramModesAndLocalizedFolderPicker(t *testing.T) {
 			t.Fatalf("expected navigation key to clear ErrMsg hint, got %q", p.ErrMsg)
 		}
 	}
+	// Mouse wheel and list row click must also clear ErrMsg hint
+	p.ErrMsg = "stale hint"
+	p.HandleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown}, 100, 30)
+	if p.ErrMsg != "" {
+		t.Fatalf("expected mouse wheel to clear ErrMsg hint, got %q", p.ErrMsg)
+	}
+	p.ErrMsg = "stale hint"
+	p.Cursor = 0
+	p.HandleMouse(tea.MouseMsg{X: mx + 4, Y: my + 3 + subIdx, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
+	if p.ErrMsg != "" {
+		t.Fatalf("expected mouse list click to clear ErrMsg hint, got %q", p.ErrMsg)
+	}
 	p.Cursor = subIdx
-	mx, my, mw, _, _ := p.geometry(100, 30)
 	// Click right-aligned [Space:选择] tag on highlighted calib_imgs row -> confirms sub in ONE click!
 	conf, sel, _ := p.HandleMouse(tea.MouseMsg{X: mx + mw - 4, Y: my + 3 + subIdx, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}, 100, 30)
 	if !conf || sel != sub {
